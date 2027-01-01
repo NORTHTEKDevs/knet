@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The table behind the live view: open connections, the last 100 that ended,
+// totals, 300 seconds of rates, and events. All raw memory, because spawn
+// copies everything else.
+//
+// A row is named two ways. The handle (from stats_open) holds the row's
+// address and generation, so stats_moved needs no lock and no global read.
+// The id (ConnRow.id) is small enough for JavaScript. Every function except
+// stats_moved takes either; stats_moved takes only what stats_open returned.
+use mem
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_add64(p: i64, v: i64) -> i64
+    fn kryos_mem_cas64(p: i64, expect: i64, value: i64) -> i64
+    fn kryos_net_ip_text(addr: i64, out: i64, room: i64) -> i64
+}
+
+struct ConnRow {
+    id: i64,
+    program: str,
+    host: str,
+    port: i64,
+    via: str,
+    why: str,
+    address: str,
+    up: i64,
+    down: i64,
+    since: i64,
+    ended: i64,
+    state: str,
+    says: str,
+}
+
+let STATS_ROWS = 2048
+let STATS_RECENT = 100
+let STATS_EVENTS = 200
+let STATS_SECONDS = 300
+
+// A counter word is generation (20 bits) over count (43 bits), so that adding
+// to a row and checking who owns it is one compare-and-swap.
+let STATS_GEN = 43
+let STATS_COUNT = 8796093022207
+let STATS_GENS = 1048575
+let STATS_MARK = 4611686018427387904
+let STATS_ADDR = 2199023255551
+
+// header
+let STATS_H_LOCK = 0
+let STATS_H_FREE_HEAD = 8
+let STATS_H_FREE = 16
+let STATS_H_OPEN = 24
+let STATS_H_SEQ = 32
+let STATS_H_UNCOUNTED = 40
+let STATS_H_TOTAL = 48
+let STATS_H_BLOCKED = 56
+let STATS_H_OLD_UP = 64
+let STATS_H_OLD_DOWN = 72
+let STATS_H_LATE_UP = 80
+let STATS_H_LATE_DOWN = 88
+let STATS_H_SEC = 96
+let STATS_H_SEEN_UP = 104
+let STATS_H_SEEN_DOWN = 112
+let STATS_H_RATE_UP = 120
+let STATS_H_RATE_DOWN = 128
+let STATS_H_SAMPLES = 136
+let STATS_H_HIST_NEXT = 144
+let STATS_H_ENDED = 152
+let STATS_H_ENDED_NEXT = 160
+let STATS_H_EVENT = 168
+let STATS_H_ROWS = 176
+let STATS_H_FREE_LIST = 192
+let STATS_H_DENSE = 16576
+let STATS_H_HIST_UP = 32960
+let STATS_H_HIST_DOWN = 35360
+let STATS_H_EVENTS = 37760
+let STATS_H_RECENT = 84160
+let STATS_H_BYTES = 180160
+
+// one event: number, time, kind, text
+let STATS_E_SIZE = 232
+
+// one row (and one ended row, which keeps plain counts in the first two words)
+let STATS_R_UP = 0
+let STATS_R_DOWN = 8
+let STATS_R_TABLE = 16
+let STATS_R_ID = 24
+let STATS_R_PORT = 32
+let STATS_R_SINCE = 40
+let STATS_R_ENDED = 48
+let STATS_R_LIVE = 56
+let STATS_R_TAKEN = 64
+let STATS_R_NSOCK = 72
+let STATS_R_SOCKS = 80
+let STATS_R_POS = 144
+let STATS_R_PROGRAM = 152
+let STATS_R_HOST = 288
+let STATS_R_VIA = 552
+let STATS_R_WHY = 568
+let STATS_R_ADDRESS = 672
+let STATS_R_STATE = 728
+let STATS_R_SAYS = 744
+let STATS_R_SIZE = 960
+
+let STATS: i64 = stats_new()
+
+@capabilities(ffi)
+fn stats_new() -> i64 {
+    let room = STATS_H_BYTES + STATS_ROWS * STATS_R_SIZE + 64
+    let g = mem_new(room)
+    let rows = (g + STATS_H_BYTES + 63) & (0 - 64)
+    write_i64(g + STATS_H_LOCK, lock_new())
+    write_i64(g + STATS_H_ROWS, rows)
+    write_i64(g + STATS_H_FREE, STATS_ROWS)
+    let mut i = 0
+    while i < STATS_ROWS {
+        write_i64(g + STATS_H_FREE_LIST + i * 8, i)
+        write_i64(rows + i * STATS_R_SIZE + STATS_R_TABLE, g)
+        i = i + 1
+    }
+    return g
+}
+
+// Text into a fixed slot, cut between characters, never inside one.
+@capabilities(ffi)
+fn stats_put(slot: i64, room: i64, s: str) {
+    let mut n = len(s)
+    let p = str_to_ptr(s)
+    if n > room {
+        n = room
+        while n > 0 and (get8(p + n) & 192) == 128 { n = n - 1 }
+    }
+    if n > 0 { kryos_mem_copy(slot + 8, p, n) }
+    write_i64(slot, n)
+}
+
+// --- the hot path ------------------------------------------------------------
+
+// One function on purpose: a call costs about 14 ns in this build, more than
+// everything else here together.
+@capabilities(ffi)
+fn stats_moved(row: i64, up: i64, down: i64) {
+    if row < STATS_MARK {
+        let g = STATS
+        if up > 0 { kryos_mem_add64(g + STATS_H_LATE_UP, up) }
+        if down > 0 { kryos_mem_add64(g + STATS_H_LATE_DOWN, down) }
+        return
+    }
+    let r = ((row >> 20) & STATS_ADDR) << 6
+    let gen = row & STATS_GENS
+    let mut word = r + STATS_R_UP
+    let mut n = up
+    let mut late = STATS_H_LATE_UP
+    loop {
+        while n > 0 {
+            let v = kryos_mem_add64(word, 0)
+            if (v >> STATS_GEN) != gen or (v & STATS_COUNT) > STATS_COUNT - n {
+                // the connection has ended: the bytes still belong to the totals
+                kryos_mem_add64(read_i64(r + STATS_R_TABLE) + late, n)
+                break
+            }
+            if kryos_mem_cas64(word, v, v + n) == 1 { break }
+        }
+        if late == STATS_H_LATE_DOWN { return }
+        word = r + STATS_R_DOWN
+        n = down
+        late = STATS_H_LATE_DOWN
+    }
+}
+
+// --- connections -------------------------------------------------------------
+
+// The row a handle or id stands for, or 0. Call with the lock held.
+@capabilities(ffi)
+fn stats_find(g: i64, x: i64) -> i64 {
+    if x <= 0 { return 0 }
+    let rows = read_i64(g + STATS_H_ROWS)
+    if x >= STATS_MARK {
+        let r = ((x >> 20) & STATS_ADDR) << 6
+        let off = r - rows
+        if off < 0 or off >= STATS_ROWS * STATS_R_SIZE or off % STATS_R_SIZE != 0 { return 0 }
+        if read_i64(r + STATS_R_LIVE) == 0 { return 0 }
+        if (kryos_mem_add64(r, 0) >> STATS_GEN) != (x & STATS_GENS) { return 0 }
+        return r
+    }
+    let r = rows + (x % STATS_ROWS) * STATS_R_SIZE
+    if read_i64(r + STATS_R_LIVE) == 0 or read_i64(r + STATS_R_ID) != x { return 0 }
+    return r
+}
+
+// -1 when 2048 are open. Call stats_end for it all the same.
+@capabilities(ffi)
+fn stats_open(program: str, host: str, port: i64, via: str, why: str) -> i64 {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    let now = time_now()
+    lock_take(l)
+    write_i64(g + STATS_H_TOTAL, read_i64(g + STATS_H_TOTAL) + 1)
+    if via == "blocked" { write_i64(g + STATS_H_BLOCKED, read_i64(g + STATS_H_BLOCKED) + 1) }
+    let free = read_i64(g + STATS_H_FREE)
+    if free == 0 {
+        write_i64(g + STATS_H_UNCOUNTED, read_i64(g + STATS_H_UNCOUNTED) + 1)
+        lock_give(l)
+        return -1
+    }
+    // first freed, first used again: a generation takes as long as possible to come round
+    let head = read_i64(g + STATS_H_FREE_HEAD)
+    let idx = read_i64(g + STATS_H_FREE_LIST + head * 8)
+    write_i64(g + STATS_H_FREE_HEAD, (head + 1) % STATS_ROWS)
+    write_i64(g + STATS_H_FREE, free - 1)
+
+    let r = read_i64(g + STATS_H_ROWS) + idx * STATS_R_SIZE
+    let gen = kryos_mem_add64(r, 0) >> STATS_GEN
+    let seq = read_i64(g + STATS_H_SEQ) + 1
+    write_i64(g + STATS_H_SEQ, seq)
+    write_i64(r + STATS_R_ID, seq * STATS_ROWS + idx)
+    write_i64(r + STATS_R_PORT, port)
+    write_i64(r + STATS_R_SINCE, now)
+    write_i64(r + STATS_R_ENDED, 0)
+    write_i64(r + STATS_R_TAKEN, 0)
+    write_i64(r + STATS_R_NSOCK, 0)
+    stats_put(r + STATS_R_PROGRAM, 128, program)
+    stats_put(r + STATS_R_HOST, 253, host)
+    stats_put(r + STATS_R_VIA, 8, via)
+    stats_put(r + STATS_R_WHY, 96, why)
+    write_i64(r + STATS_R_ADDRESS, 0)
+    stats_put(r + STATS_R_STATE, 8, "opening")
+    write_i64(r + STATS_R_SAYS, 0)
+    let n = read_i64(g + STATS_H_OPEN)
+    write_i64(g + STATS_H_DENSE + n * 8, idx)
+    write_i64(r + STATS_R_POS, n)
+    write_i64(g + STATS_H_OPEN, n + 1)
+    write_i64(r + STATS_R_LIVE, 1)
+    lock_give(l)
+    return STATS_MARK | ((r >> 6) << 20) | gen
+}
+
+// False when this handle has to be closed by the caller now: the window
+// already asked for that, or the connection is gone.
+@capabilities(ffi)
+fn stats_socket(row: i64, kind: i64, handle: i64) -> bool {
+    if row == -1 { return true }
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    lock_take(l)
+    let r = stats_find(g, row)
+    let mut kept = false
+    if r != 0 and read_i64(r + STATS_R_TAKEN) == 0 {
+        let n = read_i64(r + STATS_R_NSOCK)
+        if n < 4 {
+            write_i64(r + STATS_R_SOCKS + n * 16, kind)
+            write_i64(r + STATS_R_SOCKS + n * 16 + 8, handle)
+            write_i64(r + STATS_R_NSOCK, n + 1)
+            kept = true
+        }
+    }
+    lock_give(l)
+    return kept
+}
+
+// Writes up to 4 pairs (kind i64, handle i64) to `out`, which has 64 bytes.
+// Only the first call for a connection gets them.
+@capabilities(ffi)
+fn stats_take_sockets(row: i64, out: i64) -> i64 {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    lock_take(l)
+    let r = stats_find(g, row)
+    let mut n = 0
+    if r != 0 and read_i64(r + STATS_R_TAKEN) == 0 {
+        write_i64(r + STATS_R_TAKEN, 1)
+        n = read_i64(r + STATS_R_NSOCK)
+        if n > 0 { kryos_mem_copy(out, r + STATS_R_SOCKS, n * 16) }
+    }
+    lock_give(l)
+    return n
+}
+
+@capabilities(ffi)
+fn stats_address(row: i64, a: i64) {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    lock_take(l)
+    let r = stats_find(g, row)
+    if r != 0 {
+        let mut n = 0
+        // 16 zero bytes mean the server's own address: nothing to show
+        if a != 0 and (read_i64(a) != 0 or read_i64(a + 8) != 0) {
+            n = kryos_net_ip_text(a, r + STATS_R_ADDRESS + 8, 48)
+            if n < 0 { n = 0 }
+        }
+        write_i64(r + STATS_R_ADDRESS, n)
+    }
+    lock_give(l)
+}
+
+// state: "opening", "open", "ended" or "failed"
+@capabilities(ffi)
+fn stats_state(row: i64, state: str, says: str) {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    lock_take(l)
+    let r = stats_find(g, row)
+    if r != 0 {
+        stats_put(r + STATS_R_STATE, 8, state)
+        stats_put(r + STATS_R_SAYS, 200, says)
+    }
+    lock_give(l)
+}
+
+// Empties a counter word and moves it to the next generation in one step.
+@capabilities(ffi)
+fn stats_retire(word: i64) -> i64 {
+    loop {
+        let v = kryos_mem_add64(word, 0)
+        let next = (((v >> STATS_GEN) + 1) & STATS_GENS) << STATS_GEN
+        if kryos_mem_cas64(word, v, next) == 1 { return v & STATS_COUNT }
+    }
+    return 0
+}
+
+// An empty `says` keeps what stats_state set; "failed" stays "failed".
+@capabilities(ffi)
+fn stats_end(row: i64, says: str) {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    let now = time_now()
+    lock_take(l)
+    if row == -1 {
+        let u = read_i64(g + STATS_H_UNCOUNTED)
+        if u > 0 { write_i64(g + STATS_H_UNCOUNTED, u - 1) }
+        lock_give(l)
+        return
+    }
+    let r = stats_find(g, row)
+    if r == 0 {
+        lock_give(l)
+        return
+    }
+    let up = stats_retire(r + STATS_R_UP)
+    let down = stats_retire(r + STATS_R_DOWN)
+    write_i64(g + STATS_H_OLD_UP, read_i64(g + STATS_H_OLD_UP) + up)
+    write_i64(g + STATS_H_OLD_DOWN, read_i64(g + STATS_H_OLD_DOWN) + down)
+    if text_get(r + STATS_R_STATE) != "failed" { stats_put(r + STATS_R_STATE, 8, "ended") }
+    if len(says) > 0 { stats_put(r + STATS_R_SAYS, 200, says) }
+    write_i64(r + STATS_R_ENDED, now)
+    write_i64(r + STATS_R_LIVE, 0)
+
+    let at = read_i64(g + STATS_H_ENDED_NEXT)
+    let e = g + STATS_H_RECENT + at * STATS_R_SIZE
+    kryos_mem_copy(e, r, STATS_R_SIZE)
+    write_i64(e + STATS_R_UP, up)
+    write_i64(e + STATS_R_DOWN, down)
+    write_i64(g + STATS_H_ENDED_NEXT, (at + 1) % STATS_RECENT)
+    let c = read_i64(g + STATS_H_ENDED)
+    if c < STATS_RECENT { write_i64(g + STATS_H_ENDED, c + 1) }
+
+    // the last open row takes this one's place in the list
+    let n = read_i64(g + STATS_H_OPEN) - 1
+    let pos = read_i64(r + STATS_R_POS)
+    let last = read_i64(g + STATS_H_DENSE + n * 8)
+    write_i64(g + STATS_H_DENSE + pos * 8, last)
+    write_i64(read_i64(g + STATS_H_ROWS) + last * STATS_R_SIZE + STATS_R_POS, pos)
+    write_i64(g + STATS_H_OPEN, n)
+
+    let idx = (r - read_i64(g + STATS_H_ROWS)) / STATS_R_SIZE
+    let free = read_i64(g + STATS_H_FREE)
+    let tail = (read_i64(g + STATS_H_FREE_HEAD) + free) % STATS_ROWS
+    write_i64(g + STATS_H_FREE_LIST + tail * 8, idx)
+    write_i64(g + STATS_H_FREE, free + 1)
+    lock_give(l)
+}
+
+// The i-th open connection, or the i-th newest ended one. id 0 after the last.
+// Open ones are in no order: sort by since. While connections end, one walk
+// over i can miss an open row or show an ended one twice; it never mixes two.
+// "Close all" must miss none: walk the open ones from i = 2047 down to 0 and
+// skip id 0. An upward walk can miss one when another ends meanwhile.
+@capabilities(ffi)
+fn stats_row(i: i64, recent: bool) -> ConnRow {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    lock_take(l)
+    let mut r = 0
+    if recent {
+        if i >= 0 and i < read_i64(g + STATS_H_ENDED) {
+            let slot = (read_i64(g + STATS_H_ENDED_NEXT) + STATS_RECENT - 1 - i) % STATS_RECENT
+            r = g + STATS_H_RECENT + slot * STATS_R_SIZE
+        }
+    } elif i >= 0 and i < read_i64(g + STATS_H_OPEN) {
+        r = read_i64(g + STATS_H_ROWS) + read_i64(g + STATS_H_DENSE + i * 8) * STATS_R_SIZE
+    }
+    if r == 0 {
+        lock_give(l)
+        return ConnRow { id: 0, program: "", host: "", port: 0, via: "", why: "", address: "", up: 0, down: 0, since: 0, ended: 0, state: "", says: "" }
+    }
+    let mut up = 0
+    let mut down = 0
+    if recent {
+        up = read_i64(r + STATS_R_UP)
+        down = read_i64(r + STATS_R_DOWN)
+    } else {
+        up = kryos_mem_add64(r + STATS_R_UP, 0) & STATS_COUNT
+        down = kryos_mem_add64(r + STATS_R_DOWN, 0) & STATS_COUNT
+    }
+    let out = ConnRow {
+        id: read_i64(r + STATS_R_ID),
+        program: text_get(r + STATS_R_PROGRAM),
+        host: text_get(r + STATS_R_HOST),
+        port: read_i64(r + STATS_R_PORT),
+        via: text_get(r + STATS_R_VIA),
+        why: text_get(r + STATS_R_WHY),
+        address: text_get(r + STATS_R_ADDRESS),
+        up: up,
+        down: down,
+        since: read_i64(r + STATS_R_SINCE),
+        ended: read_i64(r + STATS_R_ENDED),
+        state: text_get(r + STATS_R_STATE),
+        says: text_get(r + STATS_R_SAYS),
+    }
+    lock_give(l)
+    return out
+}
+
+// --- totals and history ------------------------------------------------------
+
+// Every byte so far in one direction. Call with the lock held: bytes only move
+// from a row to the old total under it.
+@capabilities(ffi)
+fn stats_sum(g: i64, word: i64, old: i64, late: i64) -> i64 {
+    let mut sum = read_i64(g + old) + kryos_mem_add64(g + late, 0)
+    let mut p = read_i64(g + STATS_H_ROWS) + word
+    let mut i = 0
+    while i < STATS_ROWS {
+        sum = sum + (kryos_mem_add64(p, 0) & STATS_COUNT)
+        p = p + STATS_R_SIZE
+        i = i + 1
+    }
+    return sum
+}
+
+// `now` in seconds. A second call in the same second does nothing; after a gap
+// the bytes are spread evenly over the seconds that passed. A clock that was
+// set back counts as one second, so no second goes missing or holds several.
+@capabilities(ffi)
+fn stats_tick(now: i64) {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    lock_take(l)
+    let last = read_i64(g + STATS_H_SEC)
+    if now != last {
+        let mut secs = 1
+        if last != 0 and now > last { secs = now - last }
+        let up = stats_sum(g, STATS_R_UP, STATS_H_OLD_UP, STATS_H_LATE_UP)
+        let down = stats_sum(g, STATS_R_DOWN, STATS_H_OLD_DOWN, STATS_H_LATE_DOWN)
+        let du = up - read_i64(g + STATS_H_SEEN_UP)
+        let dd = down - read_i64(g + STATS_H_SEEN_DOWN)
+        let mut k = secs - STATS_SECONDS
+        if k < 0 { k = 0 }
+        let mut next = read_i64(g + STATS_H_HIST_NEXT)
+        let mut samples = read_i64(g + STATS_H_SAMPLES)
+        let mut ru = 0
+        let mut rd = 0
+        while k < secs {
+            // the remainder goes to the newest seconds, so the sum stays exact
+            ru = du / secs
+            if k >= secs - du % secs { ru = ru + 1 }
+            rd = dd / secs
+            if k >= secs - dd % secs { rd = rd + 1 }
+            write_i64(g + STATS_H_HIST_UP + next * 8, ru)
+            write_i64(g + STATS_H_HIST_DOWN + next * 8, rd)
+            next = (next + 1) % STATS_SECONDS
+            if samples < STATS_SECONDS { samples = samples + 1 }
+            k = k + 1
+        }
+        write_i64(g + STATS_H_HIST_NEXT, next)
+        write_i64(g + STATS_H_SAMPLES, samples)
+        write_i64(g + STATS_H_RATE_UP, ru)
+        write_i64(g + STATS_H_RATE_DOWN, rd)
+        write_i64(g + STATS_H_SEEN_UP, up)
+        write_i64(g + STATS_H_SEEN_DOWN, down)
+        write_i64(g + STATS_H_SEC, now)
+    }
+    lock_give(l)
+}
+
+// Seven i64 values: up, down, up_rate, down_rate, open, total, blocked.
+@capabilities(ffi)
+fn stats_totals(out: i64) {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    lock_take(l)
+    write_i64(out, stats_sum(g, STATS_R_UP, STATS_H_OLD_UP, STATS_H_LATE_UP))
+    write_i64(out + 8, stats_sum(g, STATS_R_DOWN, STATS_H_OLD_DOWN, STATS_H_LATE_DOWN))
+    write_i64(out + 16, read_i64(g + STATS_H_RATE_UP))
+    write_i64(out + 24, read_i64(g + STATS_H_RATE_DOWN))
+    write_i64(out + 32, read_i64(g + STATS_H_OPEN) + read_i64(g + STATS_H_UNCOUNTED))
+    write_i64(out + 40, read_i64(g + STATS_H_TOTAL))
+    write_i64(out + 48, read_i64(g + STATS_H_BLOCKED))
+    lock_give(l)
+}
+
+// Bytes per second, oldest first. Each buffer has room for 300 i64 values;
+// returns how many were written.
+@capabilities(ffi)
+fn stats_history(out_up: i64, out_down: i64) -> i64 {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    lock_take(l)
+    let n = read_i64(g + STATS_H_SAMPLES)
+    let start = (read_i64(g + STATS_H_HIST_NEXT) + STATS_SECONDS - n) % STATS_SECONDS
+    let mut i = 0
+    while i < n {
+        let at = (start + i) % STATS_SECONDS
+        write_i64(out_up + i * 8, read_i64(g + STATS_H_HIST_UP + at * 8))
+        write_i64(out_down + i * 8, read_i64(g + STATS_H_HIST_DOWN + at * 8))
+        i = i + 1
+    }
+    lock_give(l)
+    return n
+}
+
+// --- events ------------------------------------------------------------------
+
+// kind: 1 info, 2 good, 3 warning, 4 bad
+@capabilities(ffi)
+fn event_add(kind: i64, text: str) -> i64 {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    let now = time_now()
+    lock_take(l)
+    let number = read_i64(g + STATS_H_EVENT) + 1
+    let e = g + STATS_H_EVENTS + (number % STATS_EVENTS) * STATS_E_SIZE
+    write_i64(e, number)
+    write_i64(e + 8, now)
+    write_i64(e + 16, kind)
+    stats_put(e + 24, 200, text)
+    write_i64(g + STATS_H_EVENT, number)
+    lock_give(l)
+    return number
+}
+
+// (kind, time, text), or (0, 0, "") when that number is not kept.
+@capabilities(ffi)
+fn event_at(number: i64) -> (i64, i64, str) {
+    if number <= 0 { return (0, 0, "") }
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    lock_take(l)
+    let e = g + STATS_H_EVENTS + (number % STATS_EVENTS) * STATS_E_SIZE
+    let mut kind = 0
+    let mut at = 0
+    let mut text = ""
+    if read_i64(e) == number {
+        kind = read_i64(e + 16)
+        at = read_i64(e + 8)
+        text = text_get(e + 24)
+    }
+    lock_give(l)
+    return (kind, at, text)
+}
+
+@capabilities(ffi)
+fn event_last() -> i64 {
+    let g = STATS
+    let l = read_i64(g + STATS_H_LOCK)
+    lock_take(l)
+    let n = read_i64(g + STATS_H_EVENT)
+    lock_give(l)
+    return n
+}

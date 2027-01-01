@@ -1,0 +1,2440 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The process `knet tunnel` (docs/architecture.md): the tunnel to a server of another VPN
+// service, and connections through it for whoever knows the secret.
+//
+//   tunnel [--parent <pid>] [--port <n>] [--from <file>] [--names <port>]
+//
+// One thread does everything: the socket to the server, the tunnel's packets
+// (wg.kry or ovpn.kry), TCP and UDP inside it (far.kry), the listener on
+// 127.0.0.1 and its connections. It sleeps on one I/O completion port. Three
+// small threads only wait: for standard input to close, for the program to end,
+// for a name to be looked up.
+//
+// The socket to the server leaves by the real adapter (around.kry) and nothing
+// else ever leaves: without the tunnel a connection fails.
+//
+// A connection of the inner link is read by an overlapped read of nothing, which
+// ends when something is there; then the bytes go straight to where far.kry
+// sends them from. What came out of the tunnel is written from where far.kry
+// has it. So nothing is kept here, and a slow side slows the other one down.
+//
+// Only with KNET_TEST: --from is a file with the address of "the real adapter",
+// --names the port of a name server on 127.0.0.1 that knows the server's name.
+use mem
+use addr
+use netcfg
+use around
+use pump
+use wg
+use ovpn
+use far
+use std::ffi::{open, sym, call1, call2, call3, call4, call5, call6, read_i32, read_i64, write_i32, write_i64}
+
+extern {
+    fn kryos_ffi_last_error() -> i64
+    fn kryos_ffi_calln(f: i64, args: i64, n: i64) -> i64
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_net_resolve(host: i64, host_len: i64, out: i64, max: i64) -> i64
+}
+
+// --- the state, one block ----------------------------------------------------
+
+let TUN_IOCP = 0
+let TUN_FAR = 8
+let TUN_KIND = 16        // 1 WireGuard, 2 OpenVPN
+let TUN_S = 24           // its state
+let TUN_NET = 32         // the socket to the server (TN_*), 0 none
+let TUN_STAGE = 40
+let TUN_STAGE_AT = 48
+let TUN_UNTIL = 56       // stage 0: the next try
+let TUN_HOSTS = 64       // the servers of the file (TH_*)
+let TUN_HOST_N = 72
+let TUN_HOST = 80        // the one in use
+let TUN_ADDR = 88        // which of its addresses
+let TUN_FAILS = 96       // tries in a row that led nowhere
+let TUN_WHY = 104        // what the last one failed of
+let TUN_LOOKING = 112    // a name is being looked up
+let TUN_STARTED = 120    // since when it is waited for an answer
+let TUN_UP_AT = 128
+let TUN_LAST_UP = 136    // when it was up last, 0 never
+let TUN_HEARD = 144      // the last packet out of the tunnel
+let TUN_SENT = 152       // the last one into it that was not a question of ours
+let TUN_SAID = 160       // the state that was said last
+let TUN_MORE = 168       // there is something to do at once
+let TUN_TURNS = 176      // rounds of the loop, for the one who watches it
+let TUN_TIMER = 184      // the next look at the clocks
+// questions: is it still there, and how far
+let TUN_ASKED = 192      // since when one is without an answer, 0 none
+let TUN_ASK_AT = 200     // the last one
+let TUN_ASK_N = 208      // how many without an answer
+let TUN_ASK_NOW = 216
+let TUN_QUICK = 224      // the way may have changed: do not wait long
+let TUN_LOST = 232
+let TUN_FLOW = 240       // the flow for them
+let TUN_ID_AT = 248      // which place in TUN_IDS is next
+let TUN_MS = 256         // how far it was the last time, -1 not known
+let TUN_MS_SAID = 264
+// another network?
+let TUN_CHECK = 272      // when to look, 0 no need
+let TUN_CHECK_N = 280    // how often still
+let TUN_WATCH4 = 288
+let TUN_WATCH6 = 296
+// the inner link
+let TUN_LISTEN = 304
+let TUN_ACCEPT = 312     // AcceptEx
+let TUN_CONNECT = 320    // ConnectEx
+let TUN_SLOTS = 328
+let TUN_CONNS = 336      // how many records there are
+let TUN_MAP = 344
+let TUN_WAITING = 352    // list: have not shown the secret (first, last, how many)
+let TUN_HALF = 376       // list: the program has ended its side
+let TUN_AGAIN = 400      // list: stopped in the middle to let others have a turn
+// Windows functions
+let TUN_F_RECV = 424
+let TUN_F_SEND = 432
+let TUN_F_READ = 440
+let TUN_F_WRITE = 448
+let TUN_F_SOCKET = 456
+let TUN_F_CLOSE = 464
+let TUN_F_SHUT = 472
+let TUN_F_SETOPT = 480
+let TUN_F_IOCTL = 488
+let TUN_F_BIND = 496
+let TUN_F_PORT = 504     // CreateIoCompletionPort
+let TUN_F_MODES = 512
+let TUN_F_POST = 520
+let TUN_F_CLOCK = 528
+let TUN_F_WSAIOCTL = 536
+// buffers
+let TUN_CIPHER = 544     // a datagram from the server
+let TUN_PLAIN = 552      // the packet in it
+let TUN_PACKET = 560     // a packet for the tunnel
+let TUN_OUT = 568        // the datagram made of it
+let TUN_FRAMES = 576     // UDP frames of the inner link
+let TUN_FROM = 584       // text: tests, where the source address comes from
+let TUN_TMP = 640        // 128 bytes
+let TUN_ARGS = 768       // 16 numbers
+let TUN_V4 = 896
+let TUN_V6 = 912
+let TUN_DNS_N = 928
+let TUN_DNS = 936        // 8 addresses
+let TUN_IDS = 1064       // 8 questions: id, when
+let TUN_SECRET = 1192
+let TUN_STOP = 1224      // operation: somebody wants it to end
+let TUN_NET_SAID = 1280  // text: the line "net" as said last
+let TUN_WHY_SAID = 1800  // text: the sentence as said last
+let TUN_FROM_FILE = 2320
+let TUN_DEAD = 2840      // memory that is given back at the end of the round
+let TUN_MUTE = 2848      // nothing came back through the tunnel since then, 0: something did
+let TUN_F_CANCEL = 2856  // CancelIoEx
+let TUN_MS_TWO = 2864    // how far the two times before that
+let TUN_DOUBT = 2872     // a new session after one that was lost: up when something comes back through it
+// does anything get through to the other side of the server?
+let TUN_REACH = 2880     // 0 not known, 1 yes, 2 no
+let TUN_REACH_SAID = 2888
+let TUN_KNOCKS = 2896    // 3 connections of our own to somebody outside, 0 none
+let TUN_KNOCK_AT = 2920  // since when they wait for an answer, 0 there are none
+let TUN_KNOCK_HEARD = 2928 // when the tunnel itself first answered after that, 0 not yet
+let TUN_KNOCK_NEXT = 2936 // nothing got through: when to try again
+let TUN_KNOCKED = 2944   // when one of them was answered last
+let TUN_OPENING = 2952   // since when programs have had no answer from outside, 0 nobody waits
+let TUN_SIZE = 2960
+
+// stages of getting to the server
+let TUN_WAITS = 0
+let TUN_LOOKS = 1        // its name is being looked up
+let TUN_CONNECTS = 2     // TCP
+let TUN_STARTS = 3       // handshake
+let TUN_UP = 4
+
+// why a try failed
+let TUN_SILENT = 0
+let TUN_NO_NETWORK = 1
+let TUN_NO_NAME = 2
+let TUN_REFUSED = 3
+let TUN_NOTHING_BACK = 4
+
+// An operation Windows is busy with: OVERLAPPED (32 bytes), what it is, whose.
+let TUN_OP_KIND = 32
+let TUN_OP_OWNER = 40
+let TUN_OP_SIZE = 48
+let TUN_OP_NET_READ = 1
+let TUN_OP_NET_WRITE = 2
+let TUN_OP_ACCEPT = 3
+let TUN_OP_READ = 4
+let TUN_OP_WRITE = 5
+let TUN_OP_ADDRESS = 6
+let TUN_OP_NAME = 7
+let TUN_OP_STOP = 8
+
+// The socket to the server. It outlives its use until Windows is done with it.
+let TN_READ = 0          // operation
+let TN_WRITE = 48        // operation
+let TN_SOCK = 96
+let TN_TCP = 104
+let TN_OPEN = 112        // 0 connecting, 1 open, 2 closed
+let TN_PENDING = 120
+let TN_IN = 128          // UDP: the first datagram of a run. TCP: what is not a whole packet yet
+let TN_HAVE = 136
+let TN_FILL = 144        // TCP: packets being gathered, UDP: one that had to wait
+let TN_BUSY = 152        // TCP: packets being written
+let TN_FILLED = 160
+let TN_WRITING = 168
+let TN_MORE = 176        // the last run ended before everything was read
+let TN_REFUSED = 184     // "port unreachable" came
+let TN_SRC = 192
+let TN_ADDR = 208
+let TN_PORT = 224
+let TN_SIZE = 232
+let TUN_IN_ROOM = 131072
+let TUN_OUT_ROOM = 65536
+// the largest datagram that is ever made here
+let TUN_DATAGRAM = 4096
+
+// A server of the file
+let TH_PORT = 0
+let TH_TCP = 8
+let TH_N = 16            // known addresses
+let TH_AT = 24           // when they were looked up, 0: the file has the address itself
+let TH_ADDRS = 32        // 8 addresses
+let TH_NAME = 160        // text
+let TH_SIZE = 480
+let TUN_HOST_MAX = 64
+
+// A connection of the inner link
+let TR_READ = 0          // operation
+let TR_WRITE = 48        // operation
+let TR_SOCK = 96
+let TR_PHASE = 104
+let TR_KIND = 112        // 1 TCP, 2 UDP
+let TR_ID = 120          // in far.kry: c, or -u
+let TR_READING = 128     // operations under way
+let TR_WRITING = 136
+let TR_IN_END = 144      // the program has ended its side
+let TR_OUT_END = 152     // the other side has, and the program knows
+let TR_SINCE = 160
+let TR_HAVE = 168        // bytes of the head
+let TR_HEAD = 176        // 53 bytes
+let TR_LINKS = 232       // place in TUN_WAITING or TUN_HALF: list, before, after
+let TR_AGAIN = 256       // place in TUN_AGAIN
+let TR_REST = 280        // UDP: the beginning of a frame that is not whole yet
+let TR_REST_N = 288
+let TR_LEFT = 296        // UDP: frames the program was too slow for
+let TR_LEFT_N = 304
+let TR_NAMES = 312       // UDP: it asks the tunnel's name servers and hears nobody else
+let TR_SIZE = 320
+
+let TR_HEADING = 1       // phases
+let TR_OPENING = 2
+let TR_OPEN = 3
+let TR_LEAVING = 4       // it has its answer, which was no
+let TR_OVER = 5
+
+let TUN_MAP_SIZE = 8192
+let TUN_ACCEPTS = 16
+let TUN_WAITING_MAX = 512
+let TUN_WAITING_MS = 3000
+let TUN_HALF_MS = 120000
+// datagrams, packets or pieces before somebody else gets a turn
+let TUN_BATCH = 64
+let TUN_PIECE = 262144
+let TUN_U32 = 4294967295
+let TUN_WOULD_BLOCK = 10035
+let TUN_UNREACHABLE = 3221226047
+
+// --- start -------------------------------------------------------------------
+
+// 0 told to stop, 2 failed for good, 3 the program is gone, 5 no socket.
+@capabilities(all)
+fn tunnel_main(argv: [str]) -> i64 {
+    pump_dlls()
+    pump_full_speed()
+    let t = tun_new()
+    let mut parent = 0
+    let mut port = 0
+    let mut i = 0
+    while i + 1 < len(argv) {
+        if argv[i] == "--parent" {
+            parent = pump_number(argv[i + 1])
+        } elif argv[i] == "--port" {
+            port = pump_number(argv[i + 1])
+        } elif argv[i] == "--from" and env_get("KNET_TEST") != "" {
+            text_put(t + TUN_FROM_FILE, 520, argv[i + 1])
+        } elif argv[i] == "--names" and env_get("KNET_TEST") != "" {
+            net_parse("127.0.0.1", t + TUN_TMP)
+            around_test(t + TUN_TMP, 1, pump_number(argv[i + 1]))
+        }
+        i = i + 2
+    }
+    let k = open("kernel32.dll")
+    if parent <= 0 { parent = pump_parent() }
+    let handle = call3(sym(k, "OpenProcess"), 1048576, 0, parent)
+    if handle == 0 { return 3 }
+    spawn tun_watch(t, handle)
+    let says = tun_begin(t, call1(sym(k, "GetStdHandle"), -10))
+    if says != "" {
+        tun_tell("state 4 " + says)
+        return 2
+    }
+    spawn tun_listen_end(t, call1(sym(k, "GetStdHandle"), -10))
+    let mine = tun_listen(t, port)
+    if mine == 0 {
+        tun_tell("state 4 No port on this PC could be opened for the tunnel.")
+        return 5
+    }
+    tun_tell("port " + to_string(mine))
+    tun_watch_addresses(t, TUN_WATCH4, 2)
+    tun_watch_addresses(t, TUN_WATCH6, 23)
+    // all that opens a socket for the first time has done so
+    pump_harden()
+    tun_run(t)
+    return 0
+}
+
+// A line for the program that started this process. That one may have been ended a moment
+// ago: println would then end this process with a crash report, before it said goodbye.
+@capabilities(all)
+fn tun_tell(line: str) { tun_tell_all(line + "\n") }
+@capabilities(all)
+fn tun_tell_all(line: str) {
+    let k = open("kernel32.dll")
+    let n = mem_new(8)
+    call5(sym(k, "WriteFile"), call1(sym(k, "GetStdHandle"), -11), str_to_ptr(line), len(line), n, 0)
+    free_bytes(n, 8)
+}
+
+@capabilities(all)
+fn tun_new() -> i64 {
+    let t = mem_new(TUN_SIZE)
+    let k = open("kernel32.dll")
+    let ws = open("ws2_32.dll")
+    let tmp = mem_new(512)
+    call3(sym(ws, "WSAStartup"), 514, tmp, 0)
+    free_bytes(tmp, 512)
+    write_i64(t + TUN_F_RECV, sym(ws, "recv"))
+    write_i64(t + TUN_F_SEND, sym(ws, "send"))
+    write_i64(t + TUN_F_READ, sym(k, "ReadFile"))
+    write_i64(t + TUN_F_WRITE, sym(k, "WriteFile"))
+    write_i64(t + TUN_F_SOCKET, sym(ws, "socket"))
+    write_i64(t + TUN_F_CLOSE, sym(ws, "closesocket"))
+    write_i64(t + TUN_F_SHUT, sym(ws, "shutdown"))
+    write_i64(t + TUN_F_SETOPT, sym(ws, "setsockopt"))
+    write_i64(t + TUN_F_IOCTL, sym(ws, "ioctlsocket"))
+    write_i64(t + TUN_F_BIND, sym(ws, "bind"))
+    write_i64(t + TUN_F_PORT, sym(k, "CreateIoCompletionPort"))
+    write_i64(t + TUN_F_MODES, sym(k, "SetFileCompletionNotificationModes"))
+    write_i64(t + TUN_F_POST, sym(k, "PostQueuedCompletionStatus"))
+    write_i64(t + TUN_F_CLOCK, sym(k, "GetSystemTimeAsFileTime"))
+    write_i64(t + TUN_F_WSAIOCTL, sym(ws, "WSAIoctl"))
+    write_i64(t + TUN_F_CANCEL, sym(k, "CancelIoEx"))
+    write_i64(t + TUN_IOCP, call4(sym(k, "CreateIoCompletionPort"), -1, 0, 0, 1))
+    write_i64(t + TUN_FAR, far_new())
+    write_i64(t + TUN_HOSTS, mem_new(TUN_HOST_MAX * TH_SIZE))
+    write_i64(t + TUN_MAP, mem_new(TUN_MAP_SIZE * 16))
+    write_i64(t + TUN_CIPHER, mem_new(65536))
+    write_i64(t + TUN_PLAIN, mem_new(65536))
+    write_i64(t + TUN_PACKET, mem_new(65536))
+    write_i64(t + TUN_OUT, mem_new(65536))
+    write_i64(t + TUN_FRAMES, mem_new(262144))
+    write_i64(t + TUN_MS, -1)
+    write_i64(t + TUN_MS_SAID, -1)
+    write_i64(t + TUN_STOP + TUN_OP_KIND, TUN_OP_STOP)
+    write_i64(t + TUN_STARTED, mem_ms())
+    return t
+}
+
+// n bytes from a pipe, or false.
+@capabilities(all)
+fn tun_input(h: i64, p: i64, n: i64) -> bool {
+    let read = sym(open("kernel32.dll"), "ReadFile")
+    let got = mem_new(8)
+    let mut have = 0
+    while have < n {
+        write_i64(got, 0)
+        if (call5(read, h, p + have, n - have, got, 0) & TUN_U32) == 0 { break }
+        let more = read_i64(got) & TUN_U32
+        if more == 0 { break }
+        have = have + more
+    }
+    free_bytes(got, 8)
+    return have == n
+}
+
+// The secret, the file and the login from standard input. "" or a sentence.
+@capabilities(all)
+fn tun_begin(t: i64, h: i64) -> str {
+    let head = mem_new(48)
+    if not tun_input(h, head, 44) { return "The tunnel was started without a server." }
+    kryos_mem_copy(t + TUN_SECRET, head, 32)
+    let kind = get8(head + 32)
+    let n = get32(head + 36)
+    let user_n = get16(head + 40)
+    let pass_n = get16(head + 42)
+    mem_zero(head, 48)
+    free_bytes(head, 48)
+    if n < 1 or n > 1048576 or (kind != 1 and kind != 2) { return "The tunnel was started without a server." }
+    let all = n + user_n + pass_n
+    let p = mem_new(all + 1)
+    let mut says = "The tunnel was started without a server."
+    if tun_input(h, p, all) {
+        write_i64(t + TUN_KIND, kind)
+        says = if kind == 1 { tun_begin_wg(t, p, n) } else { tun_begin_ovpn(t, p, n, user_n, pass_n) }
+    }
+    mem_zero(p, all)
+    free_bytes(p, all + 1)
+    return says
+}
+
+@capabilities(all)
+fn tun_host_add(t: i64, name: str, port: i64, tcp: bool) {
+    let i = read_i64(t + TUN_HOST_N)
+    if i == TUN_HOST_MAX or len(name) == 0 or len(name) > 300 or port < 1 or port > 65535 { return }
+    let h = read_i64(t + TUN_HOSTS) + i * TH_SIZE
+    write_i64(h + TH_PORT, port)
+    write_i64(h + TH_TCP, if tcp { 1 } else { 0 })
+    text_put(h + TH_NAME, 312, name)
+    if net_parse(name, h + TH_ADDRS) { write_i64(h + TH_N, 1) }
+    write_i64(t + TUN_HOST_N, i + 1)
+}
+
+@capabilities(all)
+fn tun_begin_wg(t: i64, p: i64, n: i64) -> str {
+    let conf = wg_conf_read(p, n)
+    if conf.error != "" { return conf.error }
+    let s = wg_new(conf)
+    if s == 0 { return "The keys in the file cannot be used." }
+    write_i64(t + TUN_S, s)
+    tun_host_add(t, conf.host, conf.port, false)
+    let a = t + TUN_TMP
+    let mut i = 0
+    while i < wg_conf_addresses(conf) {
+        wg_conf_address(conf, i, a)
+        let at = if net_is_v4(a) { t + TUN_V4 } else { t + TUN_V6 }
+        if net_is_zero(at) { kryos_mem_copy(at, a, 16) }
+        i = i + 1
+    }
+    i = 0
+    while i < wg_conf_dns_count(conf) and i < 8 {
+        if wg_conf_dns(conf, i, a) { tun_dns_add(t, a) }
+        i = i + 1
+    }
+    far_net(read_i64(t + TUN_FAR), t + TUN_V4, t + TUN_V6, conf.mtu)
+    wg_conf_free(conf)
+    if read_i64(t + TUN_HOST_N) == 0 { return "The file names no server." }
+    return ""
+}
+
+@capabilities(all)
+fn tun_begin_ovpn(t: i64, p: i64, n: i64, user_n: i64, pass_n: i64) -> str {
+    let text = buf_to_str(p, n)
+    let user = if user_n > 0 { buf_to_str(p + n, user_n) } else { "" }
+    let pass = if pass_n > 0 { buf_to_str(p + n + user_n, pass_n) } else { "" }
+    let conf = ovpn_conf_text(text)
+    let mut says = conf.error
+    if says == "" and conf.login and (user_n == 0 or pass_n == 0) { says = "This server wants a user name and a password." }
+    if says == "" {
+        let mut i = 0
+        while i < conf.remotes {
+            let (host, port, tcp) = ovpn_conf_remote(conf, i)
+            tun_host_add(t, host, port, tcp)
+            i = i + 1
+        }
+        if read_i64(t + TUN_HOST_N) == 0 { says = "The file names no server." }
+    }
+    if says == "" {
+        let s = ovpn_new(conf, user, pass)
+        if s == 0 { says = ovpn_why() }
+        write_i64(t + TUN_S, s)
+    }
+    tun_wipe(text)
+    tun_wipe(user)
+    tun_wipe(pass)
+    return says
+}
+
+// Text that held a secret: zeros in its place.
+@capabilities(all)
+fn tun_wipe(s: str) {
+    if len(s) > 0 { mem_zero(str_to_ptr(s), len(s)) }
+}
+
+@capabilities(all)
+fn tun_dns_add(t: i64, a: i64) {
+    let n = read_i64(t + TUN_DNS_N)
+    if n == 8 or net_is_zero(a) { return }
+    kryos_mem_copy(t + TUN_DNS + n * 16, a, 16)
+    write_i64(t + TUN_DNS_N, n + 1)
+}
+
+// Waits for standard input to close: whoever started us does not want us any more.
+@capabilities(all)
+fn tun_listen_end(t: i64, h: i64) {
+    let b = mem_new(64)
+    while tun_input(h, b, 1) {}
+    call4(read_i64(t + TUN_F_POST), read_i64(t + TUN_IOCP), 0, 0, t + TUN_STOP)
+    sleep(2000)
+    exit(0)
+}
+
+// Waits for the program to end, and looks whether the one thread still goes round.
+@capabilities(all)
+fn tun_watch(t: i64, handle: i64) {
+    let wait = sym(open("kernel32.dll"), "WaitForSingleObject")
+    let mut last = -1
+    let mut same = 0
+    while (call2(wait, handle, 10000) & TUN_U32) == 258 {
+        let turns = read_i64(t + TUN_TURNS)
+        same = if turns == last and turns > 0 { same + 1 } else { 0 }
+        // half a minute without a round: better a new start than a dead tunnel
+        if same == 3 { exit(7) }
+        last = turns
+    }
+    call4(read_i64(t + TUN_F_POST), read_i64(t + TUN_IOCP), 0, 0, t + TUN_STOP)
+    sleep(2000)
+    exit(0)
+}
+
+// --- the loop ----------------------------------------------------------------
+
+@capabilities(all)
+fn tun_run(t: i64) {
+    let k = open("kernel32.dll")
+    let next = sym(k, "GetQueuedCompletionStatusEx")
+    let iocp = read_i64(t + TUN_IOCP)
+    let entries = mem_new(64 * 32)
+    let count = mem_new(8)
+    let mut now = mem_ms()
+    tun_say(t, now)
+    loop {
+        let before = now
+        let wait = if read_i64(t + TUN_MORE) != 0 { 0 } else { tun_wait(t, mem_ms()) }
+        write_i64(count, 0)
+        let some = call6(next, iocp, entries, 64, count, wait, 0) & TUN_U32
+        now = mem_ms()
+        write_i64(t + TUN_TURNS, read_i64(t + TUN_TURNS) + 1)
+        write_i64(t + TUN_MORE, 0)
+        // the PC slept, while this thread waited or in the middle of a round
+        if now - before > wait + 5000 { tun_woke(t, now, now - before) }
+        let n = if some != 0 { read_i64(count) & TUN_U32 } else { 0 }
+        let mut i = 0
+        while i < n {
+            tun_event(t, entries + i * 32, now)
+            i = i + 1
+        }
+        let net = read_i64(t + TUN_NET)
+        if net != 0 and read_i64(net + TN_MORE) != 0 { tun_net_read(t, net, now) }
+        tun_again(t, now)
+        tun_changes(t, now)
+        if now >= read_i64(t + TUN_TIMER) { tun_timers(t, now) }
+        tun_flush(t, now)
+        if tun_changes(t, now) { write_i64(t + TUN_MORE, 1) }
+        if read_i64(t + TUN_DEAD) != 0 { tun_clear(t) }
+    }
+}
+
+// How long nothing needs to be done unless something happens.
+@capabilities(all)
+fn tun_wait(t: i64, now: i64) -> i64 {
+    if read_i64(t + TUN_STAGE) != TUN_UP or not tun_can(t) { return 100 }
+    let due = far_due(read_i64(t + TUN_FAR), now)
+    // quiet: once a second is enough for every clock there is
+    let quiet = read_i64(t + TUN_ASKED) == 0 and read_i64(t + TUN_ASK_NOW) == 0 and read_i64(t + TUN_KNOCK_AT) == 0 and now - read_i64(t + TUN_SENT) > 2000 and now - read_i64(t + TUN_HEARD) > 2000
+    let most = if quiet and read_i64(t + TUN_CHECK) == 0 { 1000 } else { 100 }
+    return if due < 0 { 0 } elif due < most { due } else { most }
+}
+
+@capabilities(all)
+fn tun_event(t: i64, e: i64, now: i64) {
+    let op = read_i64(e + 8)
+    let status = read_i64(e + 16) & TUN_U32
+    let bytes = read_i64(e + 24) & TUN_U32
+    let kind = read_i64(op + TUN_OP_KIND)
+    let owner = read_i64(op + TUN_OP_OWNER)
+    if kind == TUN_OP_READ {
+        write_i64(owner + TR_READING, 0)
+        let phase = read_i64(owner + TR_PHASE)
+        if phase == TR_OVER {
+            tun_free(t, owner, now)
+        } elif phase == TR_LEAVING {
+            tun_over(t, owner, false, now)
+        } elif status != 0 {
+            tun_over(t, owner, true, now)
+        } else {
+            tun_readable(t, owner, now)
+        }
+    } elif kind == TUN_OP_WRITE {
+        write_i64(owner + TR_WRITING, 0)
+        if read_i64(owner + TR_PHASE) == TR_OVER {
+            tun_free(t, owner, now)
+        } elif status != 0 {
+            tun_over(t, owner, true, now)
+        } else {
+            tun_written(t, owner, bytes, now)
+        }
+    } elif kind == TUN_OP_NET_READ {
+        tun_net_event(t, owner, status, bytes, now)
+    } elif kind == TUN_OP_NET_WRITE {
+        tun_net_wrote(t, owner, status, now)
+    } elif kind == TUN_OP_ACCEPT {
+        tun_accepted(t, op, status, now)
+    } elif kind == TUN_OP_ADDRESS {
+        // the PC has other addresses than before
+        write_i64(t + TUN_CHECK, now)
+        write_i64(t + TUN_CHECK_N, 4)
+        write_i64(t + TUN_TIMER, 0)
+        if status == 0 { tun_watch_again(t, op) }
+    } elif kind == TUN_OP_NAME {
+        tun_looked(t, op, now)
+    } elif kind == TUN_OP_STOP {
+        tun_bye(t)
+    }
+}
+
+// Tells the server, then ends.
+@capabilities(all)
+fn tun_bye(t: i64) {
+    let n = read_i64(t + TUN_NET)
+    if n != 0 and read_i64(n + TN_OPEN) == 1 and read_i64(t + TUN_KIND) == 2 and read_i64(t + TUN_STAGE) >= TUN_STARTS {
+        // a full pipe to the server: then it hears it by our silence
+        if tun_can(t) {
+            let size = ovpn_bye(read_i64(t + TUN_S), tun_place(t, n))
+            if size > 0 { tun_sent(t, n, size) }
+            tun_net_write(t, n)
+        }
+        // what was written still leaves after this
+        call1(read_i64(t + TUN_F_CLOSE), read_i64(n + TN_SOCK))
+    }
+    exit(0)
+}
+
+// --- the socket to the server ------------------------------------------------
+
+// sockaddr_in or sockaddr_in6 at p; its size.
+@capabilities(ffi)
+fn tun_sockaddr(p: i64, a: i64, port: i64) -> i64 {
+    mem_zero(p, 28)
+    put16(p + 2, port)
+    if net_is_v4(a) {
+        put8(p, 2)
+        kryos_mem_copy(p + 4, a + 12, 4)
+        return 16
+    }
+    put8(p, 23)
+    kryos_mem_copy(p + 8, a, 16)
+    return 28
+}
+
+@capabilities(ffi)
+fn tun_option(t: i64, sock: i64, level: i64, name: i64, value: i64) {
+    write_i64(t + TUN_TMP, value)
+    call5(read_i64(t + TUN_F_SETOPT), sock, level, name, t + TUN_TMP, 4)
+}
+
+// The address of the real adapter to leave by. False: no way there.
+@capabilities(all)
+fn tun_source(t: i64, dest: i64, out: i64) -> bool {
+    if read_i64(t + TUN_FROM_FILE) == 0 { return around_source(dest, out) }
+    mem_zero(out, 16)
+    return addr_read(trim(tun_test_file(t)), out)
+}
+
+@capabilities(all)
+fn tun_test_file(t: i64) -> str {
+    let path = text_get(t + TUN_FROM_FILE)
+    return if file_exists(path) == 1 { file_read(path) } else { "" }
+}
+
+// Does this PC (still) have the address?
+@capabilities(all)
+fn tun_has(t: i64, a: i64) -> bool {
+    if read_i64(t + TUN_FROM_FILE) != 0 {
+        let b = t + TUN_TMP + 64
+        return tun_source(t, a, b) and mem_same(a, b, 16)
+    }
+    let s = call3(read_i64(t + TUN_F_SOCKET), if net_is_v4(a) { 2 } else { 23 }, 2, 17)
+    if s == -1 { return false }
+    let sa = t + TUN_TMP + 64
+    let ok = (call3(read_i64(t + TUN_F_BIND), s, sa, tun_sockaddr(sa, a, 0)) & TUN_U32) == 0
+    call1(read_i64(t + TUN_F_CLOSE), s)
+    return ok
+}
+
+// A socket to the server's address, leaving by `src` (zeros: as Windows likes).
+// UDP: ready. TCP: connecting. 0: it cannot be done.
+@capabilities(all)
+fn tun_open(t: i64, a: i64, port: i64, src: i64, tcp: bool) -> i64 {
+    let v4 = net_is_v4(a)
+    let s = call3(read_i64(t + TUN_F_SOCKET), if v4 { 2 } else { 23 }, if tcp { 1 } else { 2 }, if tcp { 6 } else { 17 })
+    if s == -1 { return 0 }
+    let n = mem_new(TN_SIZE)
+    write_i64(n + TN_SOCK, s)
+    write_i64(n + TN_TCP, if tcp { 1 } else { 0 })
+    write_i64(n + TN_READ + TUN_OP_KIND, TUN_OP_NET_READ)
+    write_i64(n + TN_READ + TUN_OP_OWNER, n)
+    write_i64(n + TN_WRITE + TUN_OP_KIND, TUN_OP_NET_WRITE)
+    write_i64(n + TN_WRITE + TUN_OP_OWNER, n)
+    kryos_mem_copy(n + TN_SRC, src, 16)
+    kryos_mem_copy(n + TN_ADDR, a, 16)
+    write_i64(n + TN_PORT, port)
+    write_i64(n + TN_IN, alloc(if tcp { TUN_IN_ROOM } else { 65536 }))
+    write_i64(n + TN_FILL, alloc(if tcp { TUN_OUT_ROOM } else { TUN_DATAGRAM }))
+    if tcp { write_i64(n + TN_BUSY, alloc(TUN_OUT_ROOM)) }
+    write_i64(t + TUN_TMP, 1)
+    call3(read_i64(t + TUN_F_IOCTL), s, 2147772030, t + TUN_TMP)
+    if tcp {
+        tun_option(t, s, 6, 1, 1)
+    } else {
+        // SO_RCVBUF, SO_SNDBUF
+        tun_option(t, s, 65535, 4098, 8388608)
+        tun_option(t, s, 65535, 4097, 4194304)
+    }
+    call4(read_i64(t + TUN_F_PORT), s, read_i64(t + TUN_IOCP), n, 0)
+    let sa = t + TUN_TMP + 64
+    let mut ok = true
+    if tcp or not net_is_zero(src) {
+        let any = t + TUN_TMP + 32
+        kryos_mem_copy(any, src, 16)
+        if net_is_zero(src) and v4 { put16(any + 10, 65535) }
+        ok = (call3(read_i64(t + TUN_F_BIND), s, sa, tun_sockaddr(sa, any, 0)) & TUN_U32) == 0
+    }
+    if ok {
+        let size = tun_sockaddr(sa, a, port)
+        if tcp {
+            call2(read_i64(t + TUN_F_MODES), s, 1)
+            let v = t + TUN_ARGS
+            write_i64(v, s)
+            write_i64(v + 8, sa)
+            write_i64(v + 16, size)
+            mem_zero(v + 24, 24)
+            write_i64(v + 48, n + TN_WRITE)
+            let done = kryos_ffi_calln(read_i64(t + TUN_CONNECT), v, 7) & TUN_U32
+            ok = done != 0 or kryos_ffi_last_error() == 997
+            if ok { write_i64(n + TN_PENDING, 1) }
+            // done at once and so without an event: make it one
+            if done != 0 { call4(read_i64(t + TUN_F_POST), read_i64(t + TUN_IOCP), 0, n, n + TN_WRITE) }
+        } else {
+            ok = (call3(sym(open("ws2_32.dll"), "connect"), s, sa, size) & TUN_U32) == 0
+            write_i64(n + TN_OPEN, 1)
+        }
+    }
+    if not ok {
+        call1(read_i64(t + TUN_F_CLOSE), s)
+        write_i64(n + TN_OPEN, 2)
+        tun_net_free(t, n)
+        return 0
+    }
+    return n
+}
+
+@capabilities(ffi)
+fn tun_net_free(t: i64, n: i64) {
+    if read_i64(n + TN_PENDING) > 0 { return }
+    let tcp = read_i64(n + TN_TCP) == 1
+    free_bytes(read_i64(n + TN_IN), if tcp { TUN_IN_ROOM } else { 65536 })
+    free_bytes(read_i64(n + TN_FILL), if tcp { TUN_OUT_ROOM } else { TUN_DATAGRAM })
+    if tcp { free_bytes(read_i64(n + TN_BUSY), TUN_OUT_ROOM) }
+    tun_bury(t, n, TN_SIZE)
+}
+
+// Memory whose users may still be on their way back: given back at the end of
+// the round.
+@capabilities(ffi)
+fn tun_bury(t: i64, p: i64, size: i64) {
+    write_i64(p, read_i64(t + TUN_DEAD))
+    write_i64(p + 8, size)
+    write_i64(t + TUN_DEAD, p)
+}
+
+@capabilities(ffi)
+fn tun_clear(t: i64) {
+    let mut p = read_i64(t + TUN_DEAD)
+    write_i64(t + TUN_DEAD, 0)
+    while p != 0 {
+        let next = read_i64(p)
+        free_bytes(p, read_i64(p + 8))
+        p = next
+    }
+}
+
+// Away with the socket to the server, when there is one.
+@capabilities(all)
+fn tun_shut(t: i64) {
+    let n = read_i64(t + TUN_NET)
+    if n == 0 { return }
+    write_i64(t + TUN_NET, 0)
+    write_i64(n + TN_OPEN, 2)
+    call1(read_i64(t + TUN_F_CLOSE), read_i64(n + TN_SOCK))
+    // what Windows was still busy with comes back as an event
+    tun_net_free(t, n)
+}
+
+// Wakes us when something is there. True: it already is (TCP only).
+@capabilities(ffi)
+fn tun_net_bell(t: i64, n: i64) -> bool {
+    let tcp = read_i64(n + TN_TCP) == 1
+    let mut tries = 0
+    while tries < 8 {
+        mem_zero(n + TN_READ, 32)
+        let done = call5(read_i64(t + TUN_F_READ), read_i64(n + TN_SOCK), read_i64(n + TN_IN), if tcp { 0 } else { 65536 }, 0, n + TN_READ) & TUN_U32
+        if done != 0 and tcp { return true }
+        let code = if done != 0 { 0 } else { kryos_ffi_last_error() }
+        if done != 0 or code == 997 {
+            write_i64(n + TN_PENDING, read_i64(n + TN_PENDING) + 1)
+            return false
+        }
+        // UDP says here what became of an earlier datagram
+        if tcp { break }
+        write_i64(n + TN_REFUSED, 1)
+        tries = tries + 1
+    }
+    // the read that fails says why
+    write_i64(n + TN_MORE, 1)
+    write_i64(t + TUN_MORE, 1)
+    return false
+}
+
+@capabilities(all)
+fn tun_net_event(t: i64, n: i64, status: i64, bytes: i64, now: i64) {
+    write_i64(n + TN_PENDING, read_i64(n + TN_PENDING) - 1)
+    if read_i64(n + TN_OPEN) == 2 {
+        tun_net_free(t, n)
+        return
+    }
+    if read_i64(n + TN_TCP) == 0 {
+        if status == 0 { tun_in(t, read_i64(n + TN_IN), bytes, now) } elif status == TUN_UNREACHABLE { write_i64(n + TN_REFUSED, 1) }
+        // the state may have moved on to another socket
+        if read_i64(t + TUN_NET) != n { return }
+    }
+    tun_net_read(t, n, now)
+}
+
+// Reads what is there, then waits for more.
+@capabilities(all)
+fn tun_net_read(t: i64, n: i64, now: i64) {
+    write_i64(n + TN_MORE, 0)
+    if read_i64(n + TN_TCP) == 1 {
+        tun_net_stream(t, n, now)
+        return
+    }
+    let receive = read_i64(t + TUN_F_RECV)
+    let sock = read_i64(n + TN_SOCK)
+    let p = read_i64(t + TUN_CIPHER)
+    let mut i = 0
+    while i < TUN_BATCH {
+        let got = call4(receive, sock, p, 65536, 0) & TUN_U32
+        if got == TUN_U32 {
+            if kryos_ffi_last_error() == TUN_WOULD_BLOCK {
+                tun_net_bell(t, n)
+                return
+            }
+            // "port unreachable" and the like, about something sent before
+            write_i64(n + TN_REFUSED, 1)
+        } else {
+            tun_in(t, p, got, now)
+        }
+        i = i + 1
+    }
+    write_i64(n + TN_MORE, 1)
+    write_i64(t + TUN_MORE, 1)
+}
+
+// OpenVPN over TCP: two bytes of length before each packet.
+@capabilities(all)
+fn tun_net_stream(t: i64, n: i64, now: i64) {
+    let receive = read_i64(t + TUN_F_RECV)
+    let sock = read_i64(n + TN_SOCK)
+    let b = read_i64(n + TN_IN)
+    let mut have = read_i64(n + TN_HAVE)
+    let mut i = 0
+    while i < 8 {
+        let got = call4(receive, sock, b + have, TUN_IN_ROOM - have, 0) & TUN_U32
+        if got == TUN_U32 and kryos_ffi_last_error() == TUN_WOULD_BLOCK {
+            write_i64(n + TN_HAVE, have)
+            if not tun_net_bell(t, n) { return }
+        } elif got == TUN_U32 or got == 0 {
+            tun_broke(t, now)
+            return
+        } else {
+            have = have + got
+            let mut at = 0
+            while have - at >= 2 {
+                let size = get16(b + at)
+                if size == 0 {
+                    // not OpenVPN
+                    tun_broke(t, now)
+                    return
+                }
+                if have - at - 2 < size { break }
+                tun_in(t, b + at + 2, size, now)
+                at = at + 2 + size
+            }
+            have = have - at
+            if at > 0 and have > 0 { kryos_mem_copy(b, b + at, have) }
+        }
+        i = i + 1
+    }
+    write_i64(n + TN_HAVE, have)
+    write_i64(n + TN_MORE, 1)
+    write_i64(t + TUN_MORE, 1)
+}
+
+// One packet from the server.
+@capabilities(all)
+fn tun_in(t: i64, p: i64, n: i64, now: i64) {
+    let s = read_i64(t + TUN_S)
+    let out = read_i64(t + TUN_PLAIN)
+    let made = if read_i64(t + TUN_KIND) == 1 { wg_from_network(s, p, n, out, now) } else { ovpn_from_network(s, p, n, out, now) }
+    if made > 0 {
+        write_i64(t + TUN_HEARD, now)
+        far_input(read_i64(t + TUN_FAR), out, made, now)
+    }
+}
+
+// Is there room for one more datagram?
+@capabilities(ffi)
+fn tun_can(t: i64) -> bool {
+    let n = read_i64(t + TUN_NET)
+    if n == 0 or read_i64(n + TN_OPEN) != 1 { return false }
+    if read_i64(n + TN_TCP) == 1 { return read_i64(n + TN_FILLED) + 2 + TUN_DATAGRAM <= TUN_OUT_ROOM }
+    return read_i64(n + TN_WRITING) == 0
+}
+
+// Where the next datagram is to be made.
+@capabilities(ffi)
+fn tun_place(t: i64, n: i64) -> i64 {
+    return if read_i64(n + TN_TCP) == 1 { read_i64(n + TN_FILL) + read_i64(n + TN_FILLED) + 2 } else { read_i64(t + TUN_OUT) }
+}
+
+// It was made there: off with it.
+@capabilities(all)
+fn tun_sent(t: i64, n: i64, size: i64) {
+    if read_i64(n + TN_TCP) == 1 {
+        let filled = read_i64(n + TN_FILLED)
+        put16(read_i64(n + TN_FILL) + filled, size)
+        write_i64(n + TN_FILLED, filled + 2 + size)
+        return
+    }
+    let p = read_i64(t + TUN_OUT)
+    let sock = read_i64(n + TN_SOCK)
+    let mut tries = 0
+    while tries < 3 {
+        if (call4(read_i64(t + TUN_F_SEND), sock, p, size, 0) & TUN_U32) != TUN_U32 { return }
+        let code = kryos_ffi_last_error()
+        if code == TUN_WOULD_BLOCK {
+            // the adapter is behind: this one goes when there is room, and
+            // everything after it waits in far.kry
+            let keep = read_i64(n + TN_FILL)
+            kryos_mem_copy(keep, p, size)
+            mem_zero(n + TN_WRITE, 32)
+            let done = call5(read_i64(t + TUN_F_WRITE), sock, keep, size, 0, n + TN_WRITE) & TUN_U32
+            if done != 0 or kryos_ffi_last_error() == 997 {
+                write_i64(n + TN_PENDING, read_i64(n + TN_PENDING) + 1)
+                write_i64(n + TN_WRITING, size)
+            }
+            return
+        }
+        if code != 10054 {
+            // our address or the way there is gone
+            if read_i64(t + TUN_CHECK) == 0 {
+                write_i64(t + TUN_CHECK, mem_ms())
+                write_i64(t + TUN_CHECK_N, 4)
+            }
+            return
+        }
+        // about an earlier datagram; this one did not leave yet
+        write_i64(n + TN_REFUSED, 1)
+        tries = tries + 1
+    }
+}
+
+// TCP: what was gathered, in one piece.
+@capabilities(all)
+fn tun_net_write(t: i64, n: i64) {
+    let filled = read_i64(n + TN_FILLED)
+    if read_i64(n + TN_TCP) == 0 or filled == 0 or read_i64(n + TN_WRITING) != 0 { return }
+    let p = read_i64(n + TN_FILL)
+    write_i64(n + TN_FILL, read_i64(n + TN_BUSY))
+    write_i64(n + TN_BUSY, p)
+    write_i64(n + TN_FILLED, 0)
+    mem_zero(n + TN_WRITE, 32)
+    let done = call5(read_i64(t + TUN_F_WRITE), read_i64(n + TN_SOCK), p, filled, 0, n + TN_WRITE) & TUN_U32
+    if done != 0 { return }
+    if kryos_ffi_last_error() == 997 {
+        write_i64(n + TN_PENDING, read_i64(n + TN_PENDING) + 1)
+        write_i64(n + TN_WRITING, filled)
+    }
+    // else it is broken, which the reading side finds too
+}
+
+@capabilities(all)
+fn tun_net_wrote(t: i64, n: i64, status: i64, now: i64) {
+    write_i64(n + TN_PENDING, read_i64(n + TN_PENDING) - 1)
+    write_i64(n + TN_WRITING, 0)
+    let is = read_i64(n + TN_OPEN)
+    if is == 2 {
+        tun_net_free(t, n)
+    } elif is == 0 {
+        // connected, or not. 3221226038: refused
+        if status != 0 {
+            tun_failed(t, if status == 3221226038 { TUN_REFUSED } else { TUN_SILENT }, now)
+            return
+        }
+        // SO_UPDATE_CONNECT_CONTEXT
+        call5(read_i64(t + TUN_F_SETOPT), read_i64(n + TN_SOCK), 65535, 28688, 0, 0)
+        write_i64(n + TN_OPEN, 1)
+        tun_session(t, now)
+        tun_net_read(t, n, now)
+    }
+}
+
+// What the tunnel itself has to say, then packets from far.kry, as long as the
+// socket takes them.
+@capabilities(all)
+fn tun_flush(t: i64, now: i64) {
+    if read_i64(t + TUN_STAGE) < TUN_STARTS { return }
+    let n = read_i64(t + TUN_NET)
+    if n == 0 { return }
+    let s = read_i64(t + TUN_S)
+    let wire_guard = read_i64(t + TUN_KIND) == 1
+    let sec = time_now()
+    let mut nanos = 0
+    if wire_guard {
+        call1(read_i64(t + TUN_F_CLOCK), t + TUN_TMP)
+        nanos = (read_i64(t + TUN_TMP) % 10000000) * 100
+    }
+    let mut i = 0
+    while i < TUN_BATCH and tun_can(t) {
+        let to = tun_place(t, n)
+        let size = if wire_guard { wg_tick(s, now, sec, nanos, to) } else { ovpn_tick(s, now, sec, to) }
+        if size <= 0 { break }
+        tun_sent(t, n, size)
+        i = i + 1
+    }
+    if read_i64(t + TUN_STAGE) == TUN_UP {
+        let f = read_i64(t + TUN_FAR)
+        let p = read_i64(t + TUN_PACKET)
+        i = 0
+        while tun_can(t) {
+            if i == TUN_BATCH {
+                write_i64(t + TUN_MORE, 1)
+                break
+            }
+            let size = far_output(f, p, now)
+            if size <= 0 { break }
+            let to = tun_place(t, n)
+            let made = if wire_guard { wg_from_adapter(s, p, size, to, now) } else { ovpn_from_inner(s, p, size, to, now) }
+            if made > 0 { tun_sent(t, n, made) }
+            i = i + 1
+        }
+        if i > 0 and read_i64(t + TUN_ASKED) == 0 { write_i64(t + TUN_SENT, now) }
+    }
+    tun_net_write(t, n)
+}
+
+// --- getting to the server ---------------------------------------------------
+
+@capabilities(ffi)
+fn tun_host(t: i64) -> i64 { return read_i64(t + TUN_HOSTS) + read_i64(t + TUN_HOST) * TH_SIZE }
+
+@capabilities(ffi)
+fn tun_stage(t: i64, stage: i64, now: i64) {
+    write_i64(t + TUN_STAGE, stage)
+    write_i64(t + TUN_STAGE_AT, now)
+}
+
+// From the beginning with the server that is chosen now.
+@capabilities(all)
+fn tun_dial(t: i64, now: i64) {
+    tun_shut(t)
+    let h = tun_host(t)
+    let at = read_i64(h + TH_AT)
+    if read_i64(h + TH_N) > 0 and (at == 0 or now - at < 600000) {
+        tun_go(t, now)
+        return
+    }
+    tun_stage(t, TUN_LOOKS, now)
+    if read_i64(t + TUN_LOOKING) != 0 { return }
+    write_i64(t + TUN_LOOKING, 1)
+    // operation, how many, which server, addresses (8), name
+    let job = mem_new(512)
+    write_i64(job + TUN_OP_KIND, TUN_OP_NAME)
+    write_i64(job + 56, read_i64(t + TUN_HOST))
+    kryos_mem_copy(job + 192, h + TH_NAME, 312)
+    spawn tun_look(read_i64(t + TUN_F_POST), read_i64(t + TUN_IOCP), job)
+}
+
+// The name of the server, asked past knet's own adapter. Windows is asked only
+// when that adapter is not there, else it would ask through the tunnel.
+@capabilities(all)
+fn tun_look(post: i64, iocp: i64, job: i64) {
+    let name = text_get(job + 192)
+    let mut n = around_resolve(name, job + 64, 8)
+    if n <= 0 and around_luid() == 0 { n = tun_look_windows(name, job + 64) }
+    write_i64(job + 48, n)
+    call4(post, iocp, 0, 0, job)
+}
+
+@capabilities(all)
+fn tun_look_windows(name: str, out: i64) -> i64 { return kryos_net_resolve(str_to_ptr(name), len(name), out, 8) }
+
+@capabilities(all)
+fn tun_looked(t: i64, job: i64, now: i64) {
+    write_i64(t + TUN_LOOKING, 0)
+    let i = read_i64(job + 56)
+    let h = read_i64(t + TUN_HOSTS) + i * TH_SIZE
+    let n = read_i64(job + 48)
+    if n > 0 {
+        kryos_mem_copy(h + TH_ADDRS, job + 64, 128)
+        write_i64(h + TH_N, n)
+        write_i64(h + TH_AT, now)
+    } elif read_i64(h + TH_N) > 0 {
+        // the old ones may still be right; in a minute it is asked again
+        write_i64(h + TH_AT, now - 540000)
+    }
+    free_bytes(job, 512)
+    if read_i64(t + TUN_STAGE) != TUN_LOOKS { return }
+    if i != read_i64(t + TUN_HOST) {
+        tun_dial(t, now)
+    } elif read_i64(h + TH_N) > 0 {
+        tun_go(t, now)
+    } else {
+        // any address on the internet
+        put32(t + TUN_TMP + 96, 0)
+        mem_zero(t + TUN_TMP + 96, 16)
+        put16(t + TUN_TMP + 106, 65535)
+        put32(t + TUN_TMP + 108, 16843009)
+        tun_failed(t, if tun_source(t, t + TUN_TMP + 96, t + TUN_TMP + 112) { TUN_NO_NAME } else { TUN_NO_NETWORK }, now)
+    }
+}
+
+// The address is known: a socket, then the handshake.
+@capabilities(all)
+fn tun_go(t: i64, now: i64) {
+    let h = tun_host(t)
+    let a = h + TH_ADDRS + (read_i64(t + TUN_ADDR) % read_i64(h + TH_N)) * 16
+    let src = t + TUN_TMP + 96
+    let tcp = read_i64(h + TH_TCP) == 1
+    tun_stage(t, TUN_CONNECTS, now)
+    let n = if tun_source(t, a, src) { tun_open(t, a, read_i64(h + TH_PORT), src, tcp) } else { 0 }
+    write_i64(t + TUN_NET, n)
+    if n == 0 {
+        tun_failed(t, TUN_NO_NETWORK, now)
+        return
+    }
+    if read_i64(t + TUN_WHY) == TUN_NO_NETWORK or read_i64(t + TUN_WHY) == TUN_NO_NAME { write_i64(t + TUN_WHY, TUN_SILENT) }
+    if not tcp {
+        tun_session(t, now)
+        tun_net_read(t, n, now)
+    }
+}
+
+@capabilities(all)
+fn tun_session(t: i64, now: i64) {
+    tun_stage(t, TUN_STARTS, now)
+    let s = read_i64(t + TUN_S)
+    if read_i64(t + TUN_KIND) == 1 { wg_want(s) } else { ovpn_start(s, read_i64(read_i64(t + TUN_NET) + TN_TCP) == 1, now) }
+}
+
+// This server did not work: the next address, the next server of the file, after
+// a pause that grows when all of them had their turn. For ever.
+@capabilities(all)
+fn tun_failed(t: i64, why: i64, now: i64) {
+    let took = now - read_i64(t + TUN_STAGE_AT)
+    tun_shut(t)
+    write_i64(t + TUN_WHY, why)
+    let h = tun_host(t)
+    let hosts = read_i64(t + TUN_HOST_N)
+    let mut pause = 1000
+    if why != TUN_NO_NETWORK {
+        let fails = read_i64(t + TUN_FAILS) + 1
+        write_i64(t + TUN_FAILS, fails)
+        write_i64(t + TUN_ADDR, read_i64(t + TUN_ADDR) + 1)
+        if read_i64(t + TUN_ADDR) >= read_i64(h + TH_N) {
+            write_i64(t + TUN_ADDR, 0)
+            write_i64(t + TUN_HOST, (read_i64(t + TUN_HOST) + 1) % hosts)
+        }
+        // a name may lead elsewhere by now
+        if read_i64(h + TH_AT) != 0 and now - read_i64(h + TH_AT) > 30000 { write_i64(h + TH_AT, now - 600000) }
+        pause = 300 - took
+        if fails >= hosts { pause = pause + (fails / hosts) * 500 }
+    }
+    tun_stage(t, TUN_WAITS, now)
+    write_i64(t + TUN_UNTIL, now + (if pause < 0 { 0 } elif pause > 5000 { 5000 } else { pause }))
+}
+
+// The handshake is done.
+@capabilities(all)
+fn tun_up(t: i64, now: i64) {
+    let s = read_i64(t + TUN_S)
+    let f = read_i64(t + TUN_FAR)
+    if read_i64(t + TUN_KIND) == 2 {
+        ovpn_net(s, t + TUN_V4, t + TUN_V6)
+        write_i64(t + TUN_DNS_N, 0)
+        let mut i = 0
+        while i < 8 {
+            if ovpn_dns(s, i, t + TUN_TMP) { tun_dns_add(t, t + TUN_TMP) }
+            i = i + 1
+        }
+        far_net(f, t + TUN_V4, t + TUN_V6, ovpn_mtu(s))
+    }
+    tun_stage(t, TUN_UP, now)
+    write_i64(t + TUN_UP_AT, now)
+    write_i64(t + TUN_ASKED, 0)
+    write_i64(t + TUN_ASK_N, 0)
+    write_i64(t + TUN_QUICK, 0)
+    write_i64(t + TUN_LOST, 0)
+    if read_i64(t + TUN_MUTE) == 0 { write_i64(t + TUN_MUTE, now) }
+    // not the first time: being let in is not enough any more
+    if read_i64(t + TUN_LAST_UP) != 0 { write_i64(t + TUN_DOUBT, 1) }
+    let dash = "-"
+    let mut names = ""
+    let mut i = 0
+    while i < read_i64(t + TUN_DNS_N) {
+        names = names + (if i > 0 { "," } else { "" }) + addr_text(t + TUN_DNS + i * 16)
+        i = i + 1
+    }
+    let line = "net " + (if net_is_zero(t + TUN_V4) { dash } else { addr_text(t + TUN_V4) }) + " "
+        + (if net_is_zero(t + TUN_V6) { dash } else { addr_text(t + TUN_V6) }) + " " + (if names == "" { dash } else { names })
+    if line != text_get(t + TUN_NET_SAID) {
+        text_put(t + TUN_NET_SAID, 512, line)
+        tun_tell(line)
+    }
+    write_i64(t + TUN_REACH, 0)
+    tun_knock(t, now)
+    tun_ask(t, now)
+}
+
+// The connection to the server ended. At once again, unless that is how it
+// always goes.
+@capabilities(all)
+fn tun_broke(t: i64, now: i64) {
+    if read_i64(t + TUN_STAGE) == TUN_UP and now - read_i64(t + TUN_UP_AT) > 5000 { tun_dial(t, now) } else { tun_failed(t, TUN_SILENT, now) }
+}
+
+// --- another network, sleep --------------------------------------------------
+
+// Windows ends this operation when the PC's addresses change.
+@capabilities(all)
+fn tun_watch_addresses(t: i64, at: i64, family: i64) {
+    let s = call3(read_i64(t + TUN_F_SOCKET), family, 2, 17)
+    if s == -1 { return }
+    // operation, then the socket
+    let op = mem_new(TUN_OP_SIZE + 8)
+    write_i64(op + TUN_OP_KIND, TUN_OP_ADDRESS)
+    write_i64(op + TUN_OP_SIZE, s)
+    write_i64(t + at, op)
+    call4(read_i64(t + TUN_F_PORT), s, read_i64(t + TUN_IOCP), op, 0)
+    tun_watch_again(t, op)
+}
+
+@capabilities(all)
+fn tun_watch_again(t: i64, op: i64) {
+    mem_zero(op, 32)
+    let v = t + TUN_ARGS
+    mem_zero(v, 72)
+    write_i64(v, read_i64(op + TUN_OP_SIZE))
+    // SIO_ADDRESS_LIST_CHANGE
+    write_i64(v + 8, 671088663)
+    write_i64(v + 48, t + TUN_TMP)
+    write_i64(v + 56, op)
+    kryos_ffi_calln(read_i64(t + TUN_F_WSAIOCTL), v, 9)
+}
+
+// The PC's addresses may be others now. One that is still there and works
+// is kept, whatever else has changed.
+@capabilities(all)
+fn tun_check(t: i64, now: i64) {
+    let left = read_i64(t + TUN_CHECK_N) - 1
+    write_i64(t + TUN_CHECK_N, left)
+    write_i64(t + TUN_CHECK, if left > 0 { now + 500 } else { 0 })
+    let stage = read_i64(t + TUN_STAGE)
+    let n = read_i64(t + TUN_NET)
+    if stage == TUN_WAITS and read_i64(t + TUN_WHY) == TUN_NO_NETWORK { write_i64(t + TUN_UNTIL, now) }
+    if n == 0 or net_is_zero(n + TN_SRC) { return }
+    let src = t + TUN_TMP + 96
+    let way = tun_source(t, n + TN_ADDR, src)
+    if tun_has(t, n + TN_SRC) {
+        if way and not mem_same(src, n + TN_SRC, 16) and read_i64(t + TUN_ASKED) == 0 {
+            // the traffic goes another way now: does ours still?
+            write_i64(t + TUN_ASK_NOW, 1)
+            write_i64(t + TUN_QUICK, 1)
+        }
+        return
+    }
+    write_i64(t + TUN_STARTED, now)
+    if stage != TUN_UP or not way or read_i64(n + TN_TCP) == 1 {
+        tun_dial(t, now)
+        return
+    }
+    // the same session from the new address: the server learns it from the first
+    // packet. When it does not, a new session follows after two seconds.
+    let a = t + TUN_TMP + 112
+    kryos_mem_copy(a, n + TN_ADDR, 16)
+    let port = read_i64(n + TN_PORT)
+    tun_shut(t)
+    let m = tun_open(t, a, port, src, false)
+    write_i64(t + TUN_NET, m)
+    if m == 0 {
+        tun_dial(t, now)
+        return
+    }
+    write_i64(t + TUN_ASKED, 0)
+    write_i64(t + TUN_ASK_NOW, 1)
+    write_i64(t + TUN_QUICK, 1)
+    tun_net_read(t, m, now)
+}
+
+// Nothing ran for `gap` milliseconds.
+@capabilities(all)
+fn tun_woke(t: i64, now: i64, gap: i64) {
+    write_i64(t + TUN_STARTED, now)
+    // an answer to a question from before says nothing about how far it is
+    mem_zero(t + TUN_IDS, 128)
+    write_i64(t + TUN_CHECK, now)
+    write_i64(t + TUN_CHECK_N, 8)
+    write_i64(t + TUN_TIMER, 0)
+    if read_i64(t + TUN_MUTE) != 0 {
+        write_i64(t + TUN_MUTE, now)
+        write_i64(t + TUN_UP_AT, now)
+    }
+    // nobody could answer meanwhile
+    if read_i64(t + TUN_KNOCK_AT) != 0 { tun_knock(t, now) }
+    if read_i64(t + TUN_OPENING) != 0 { write_i64(t + TUN_OPENING, now) }
+    let stage = read_i64(t + TUN_STAGE)
+    if stage == TUN_UP and gap < 60000 {
+        write_i64(t + TUN_ASKED, 0)
+        write_i64(t + TUN_ASK_NOW, 1)
+        write_i64(t + TUN_QUICK, 1)
+    } elif stage != TUN_LOOKS {
+        // the server has long forgotten us
+        tun_dial(t, now)
+    }
+}
+
+// --- is it still there, and how far ------------------------------------------
+
+// When the server was heard last. For WireGuard a handshake counts, and else
+// only packets that carried something.
+@capabilities(all)
+fn tun_heard(t: i64) -> i64 {
+    let s = read_i64(t + TUN_S)
+    if read_i64(t + TUN_KIND) == 2 { return ovpn_heard(s) }
+    let a = read_i64(t + TUN_HEARD)
+    let b = wg_handshake_at(s)
+    return if a > b { a } else { b }
+}
+
+// A question through the tunnel that every name server answers: who is
+// responsible for the root. The second one goes to somebody else, and an echo
+// to the first.
+@capabilities(all)
+fn tun_ask(t: i64, now: i64) {
+    let f = read_i64(t + TUN_FAR)
+    let n = read_i64(t + TUN_ASK_N)
+    if read_i64(t + TUN_ASKED) == 0 { write_i64(t + TUN_ASKED, now) }
+    write_i64(t + TUN_ASK_AT, now)
+    write_i64(t + TUN_ASK_N, n + 1)
+    write_i64(t + TUN_ASK_NOW, 0)
+    let a = t + TUN_TMP + 32
+    tun_name_server(t, n + 1, a)
+    if read_i64(t + TUN_FLOW) == 0 { write_i64(t + TUN_FLOW, far_udp(f)) }
+    if read_i64(t + TUN_FLOW) > 0 {
+        let q = t + TUN_TMP
+        mem_zero(q, 32)
+        net_random(q, 2)
+        put8(q + 2, 1)
+        put8(q + 5, 1)
+        put8(q + 14, 2)
+        put8(q + 16, 1)
+        let i = read_i64(t + TUN_ID_AT)
+        write_i64(t + TUN_IDS + i * 16, get16(q))
+        write_i64(t + TUN_IDS + i * 16 + 8, now)
+        write_i64(t + TUN_ID_AT, (i + 1) % 8)
+        far_udp_send(f, read_i64(t + TUN_FLOW), a, 53, q, 17, now)
+    }
+    if n > 0 {
+        tun_name_server(t, n, a)
+        tun_echo(t, a, now)
+    }
+}
+
+// The tunnel's name server number i, 1 the first. After its own come two that
+// everybody can reach.
+@capabilities(ffi)
+fn tun_name_server(t: i64, i: i64, out: i64) {
+    let own = read_i64(t + TUN_DNS_N)
+    let n = (i - 1) % (own + 2)
+    if n < own { kryos_mem_copy(out, t + TUN_DNS + n * 16, 16) } else { tun_everybody(t, n - own, out) }
+}
+
+// Three addresses that everybody can reach, each somebody else's: 0 Quad9, 1
+// Cloudflare, 2 Google. They answer questions for names, and connections at 443.
+@capabilities(ffi)
+fn tun_everybody(t: i64, i: i64, out: i64) {
+    mem_zero(out, 16)
+    if net_is_zero(t + TUN_V4) {
+        // 2620:fe::fe, 2606:4700:4700::1111, 2001:4860:4860::8888
+        put16(out, if i == 0 { 9760 } elif i == 1 { 9734 } else { 8193 })
+        put16(out + 2, if i == 0 { 254 } elif i == 1 { 18176 } else { 18528 })
+        put16(out + 4, if i == 0 { 0 } elif i == 1 { 18176 } else { 18528 })
+        put16(out + 14, if i == 0 { 254 } elif i == 1 { 4369 } else { 34952 })
+        return
+    }
+    put16(out + 10, 65535)
+    put32(out + 12, if i == 0 { 151587081 } elif i == 1 { 16843009 } else { 134744072 })
+}
+
+// An ICMP echo. That something came back is all that counts.
+@capabilities(all)
+fn tun_echo(t: i64, a: i64, now: i64) {
+    let n = read_i64(t + TUN_NET)
+    if not net_is_v4(a) or net_is_zero(t + TUN_V4) or not tun_can(t) { return }
+    let p = read_i64(t + TUN_PACKET)
+    mem_zero(p, 40)
+    put8(p, 69)
+    put16(p + 2, 36)
+    net_random(p + 4, 2)
+    put8(p + 8, 64)
+    put8(p + 9, 1)
+    kryos_mem_copy(p + 12, t + TUN_V4 + 12, 4)
+    kryos_mem_copy(p + 16, a + 12, 4)
+    put16(p + 10, tun_sum(p, 20))
+    put8(p + 20, 8)
+    net_random(p + 24, 12)
+    put16(p + 22, tun_sum(p + 20, 16))
+    let s = read_i64(t + TUN_S)
+    let to = tun_place(t, n)
+    let made = if read_i64(t + TUN_KIND) == 1 { wg_from_adapter(s, p, 36, to, now) } else { ovpn_from_inner(s, p, 36, to, now) }
+    if made > 0 { tun_sent(t, n, made) }
+}
+
+// The checksum of IP and ICMP over an even number of bytes.
+@capabilities(ffi)
+fn tun_sum(p: i64, n: i64) -> i64 {
+    let mut sum = 0
+    let mut i = 0
+    while i < n {
+        sum = sum + get16(p + i)
+        i = i + 2
+    }
+    while sum > 65535 { sum = (sum & 65535) + (sum >> 16) }
+    return 65535 - sum
+}
+
+// Answers to our questions.
+@capabilities(all)
+fn tun_answers(t: i64, now: i64) {
+    let f = read_i64(t + TUN_FAR)
+    let u = read_i64(t + TUN_FLOW)
+    let at = t + TUN_TMP
+    loop {
+        let n = far_udp_next(f, u, at, at + 8)
+        if n < 0 { return }
+        if n >= 12 {
+            let id = get16(read_i64(at))
+            let mut i = 0
+            while i < 8 {
+                let mine = t + TUN_IDS + i * 16
+                if read_i64(mine + 8) != 0 and read_i64(mine) == id {
+                    tun_far(t, now - read_i64(mine + 8))
+                    write_i64(mine + 8, 0)
+                    break
+                }
+                i = i + 1
+            }
+        }
+        far_udp_take(f, u)
+    }
+}
+
+// How far it is: the middle one of the last three times, so that one slow answer
+// says nothing. Told when it has changed by more than an eighth.
+@capabilities(all)
+fn tun_far(t: i64, ms: i64) {
+    let a = read_i64(t + TUN_MS)
+    let b = if a < 0 { ms } else { read_i64(t + TUN_MS_TWO) }
+    let last = if a < 0 { ms } else { a }
+    write_i64(t + TUN_MS, ms)
+    write_i64(t + TUN_MS_TWO, last)
+    let low = if last < b { last } else { b }
+    let high = if last < b { b } else { last }
+    let is = if ms < low { low } elif ms > high { high } else { ms }
+    let said = read_i64(t + TUN_MS_SAID)
+    let off = if is > said { is - said } else { said - is }
+    if said >= 0 and (off < 3 or off * 8 < said) { return }
+    write_i64(t + TUN_MS_SAID, is)
+    tun_tell("far " + to_string(is))
+}
+
+// Up: does it still answer?
+@capabilities(all)
+fn tun_alive(t: i64, now: i64) {
+    if read_i64(t + TUN_KIND) == 2 and ovpn_state(read_i64(t + TUN_S)) != 2 {
+        // the server ended the session
+        tun_broke(t, now)
+        return
+    }
+    let back = read_i64(t + TUN_HEARD)
+    if read_i64(t + TUN_MUTE) != 0 and back >= read_i64(t + TUN_MUTE) {
+        write_i64(t + TUN_MUTE, 0)
+        write_i64(t + TUN_DOUBT, 0)
+        write_i64(t + TUN_FAILS, 0)
+    }
+    let mute = read_i64(t + TUN_MUTE)
+    let heard = tun_heard(t)
+    let asked = read_i64(t + TUN_ASKED)
+    // Pings and new keys say that the server is there, not that it passes anything
+    // on. While somebody waits for an answer only what comes back through the
+    // tunnel counts.
+    let waits = mute != 0 or read_i64(t + TUN_SENT) > back
+    if asked != 0 and (if waits { back } else { heard }) > asked {
+        write_i64(t + TUN_ASKED, 0)
+        write_i64(t + TUN_ASK_N, 0)
+        write_i64(t + TUN_QUICK, 0)
+        write_i64(t + TUN_LOST, 0)
+        return
+    }
+    let quick = read_i64(t + TUN_QUICK) != 0
+    if asked == 0 {
+        let n = read_i64(t + TUN_NET)
+        // what arrived before the PC slept is no answer: that is read first
+        if read_i64(t + TUN_ASK_NOW) != 0 and read_i64(n + TN_MORE) != 0 { return }
+        // nobody is at the server's port any more, somebody says
+        if read_i64(n + TN_REFUSED) != 0 {
+            write_i64(n + TN_REFUSED, 0)
+            write_i64(t + TUN_ASK_NOW, 1)
+            write_i64(t + TUN_QUICK, 1)
+        }
+        // something went in and nothing came back: soon. Nothing at all went in:
+        // so late that a server which says something every ten seconds is not asked
+        if read_i64(t + TUN_ASK_NOW) != 0 or (waits and now - back >= 5000) or now - heard >= 11000 { tun_ask(t, now) }
+    } elif now - asked >= (if quick { 2000 } else { 3600 }) {
+        // three questions without an answer
+        let lost = read_i64(t + TUN_LOST) + 1
+        write_i64(t + TUN_LOST, lost)
+        write_i64(t + TUN_ASKED, 0)
+        write_i64(t + TUN_ASK_N, 0)
+        if read_i64(t + TUN_KIND) == 1 and lost == 1 and not quick {
+            // a new handshake shows whether it is there
+            wg_want(read_i64(t + TUN_S))
+            tun_ask(t, now)
+        } elif mute != 0 {
+            // it lets us in, but nothing ever comes back
+            tun_failed(t, TUN_NOTHING_BACK, now)
+        } else {
+            write_i64(t + TUN_MUTE, asked)
+            tun_dial(t, now)
+        }
+    } elif now - read_i64(t + TUN_ASK_AT) >= (if quick { 500 } else { 1200 }) {
+        tun_ask(t, now)
+    }
+}
+
+// --- does anything get through -----------------------------------------------
+
+// A server can let us in, answer every question for a name and still pass nothing
+// on. So we open connections to three addresses that everybody can reach: when the
+// tunnel comes up, and when programs have had no answer for a while. The first
+// that is answered ends it.
+@capabilities(all)
+fn tun_knock(t: i64, now: i64) {
+    tun_knock_end(t, now)
+    let a = t + TUN_TMP + 32
+    let mut i = 0
+    while i < 3 {
+        tun_everybody(t, i, a)
+        let c = far_tcp(read_i64(t + TUN_FAR), a, 443, now)
+        if c > 0 {
+            write_i64(t + TUN_KNOCKS + i * 8, c)
+            write_i64(t + TUN_KNOCK_AT, now)
+        }
+        i = i + 1
+    }
+    write_i64(t + TUN_KNOCK_HEARD, 0)
+    // beside them a question that the tunnel itself answers
+    write_i64(t + TUN_ASK_NOW, 1)
+}
+
+@capabilities(all)
+fn tun_knock_end(t: i64, now: i64) {
+    let f = read_i64(t + TUN_FAR)
+    let mut i = 0
+    while i < 3 {
+        let at = t + TUN_KNOCKS + i * 8
+        let c = read_i64(at)
+        if c != 0 {
+            write_i64(at, 0)
+            far_finish(f, c, now)
+            far_close(f, c, now)
+        }
+        i = i + 1
+    }
+    write_i64(t + TUN_KNOCK_AT, 0)
+}
+
+// Something happened to a connection that no program has. All three of ours are
+// always open to everybody: one that is refused was refused on the way.
+@capabilities(all)
+fn tun_knocked(t: i64, c: i64, now: i64) {
+    let f = read_i64(t + TUN_FAR)
+    let mut i = 0
+    while i < 3 {
+        if read_i64(t + TUN_KNOCKS + i * 8) == c {
+            let state = far_state(f, c)
+            if (state > 1 and state < 5) or (state == 5 and far_why(f, c) == 4) {
+                write_i64(t + TUN_KNOCKED, now)
+                tun_outside(t, now)
+            }
+            return
+        }
+        i = i + 1
+    }
+}
+
+// Somebody on the other side of the server answered.
+@capabilities(all)
+fn tun_outside(t: i64, now: i64) {
+    write_i64(t + TUN_OPENING, 0)
+    if read_i64(t + TUN_KNOCK_AT) != 0 { tun_knock_end(t, now) }
+    if read_i64(t + TUN_REACH) == 1 { return }
+    write_i64(t + TUN_REACH, 1)
+    write_i64(t + TUN_TIMER, 0)
+}
+
+@capabilities(all)
+fn tun_beyond(t: i64, now: i64) {
+    let at = read_i64(t + TUN_KNOCK_AT)
+    if at == 0 {
+        let opening = read_i64(t + TUN_OPENING)
+        let waits = opening != 0 and now - opening >= 4000 and now - read_i64(t + TUN_KNOCKED) >= 10000
+        if (if read_i64(t + TUN_REACH) == 2 { now >= read_i64(t + TUN_KNOCK_NEXT) } else { waits }) { tun_knock(t, now) }
+        return
+    }
+    // when nothing at all comes back it is the tunnel: tun_alive sees to that
+    if read_i64(t + TUN_HEARD) < at { return }
+    if read_i64(t + TUN_KNOCK_HEARD) == 0 { write_i64(t + TUN_KNOCK_HEARD, now) }
+    if now - at < 4000 or now - read_i64(t + TUN_KNOCK_HEARD) < 2500 { return }
+    tun_knock_end(t, now)
+    write_i64(t + TUN_REACH, 2)
+    write_i64(t + TUN_KNOCK_NEXT, now + 10000)
+}
+
+// --- clocks ------------------------------------------------------------------
+
+@capabilities(all)
+fn tun_timers(t: i64, now: i64) {
+    write_i64(t + TUN_TIMER, now + 90)
+    if read_i64(t + TUN_KIND) == 2 and ovpn_state(read_i64(t + TUN_S)) == 4 { tun_give_up(ovpn_says(read_i64(t + TUN_S))) }
+    let check = read_i64(t + TUN_CHECK)
+    // no event tells a test's file has changed
+    if (check != 0 and now >= check) or read_i64(t + TUN_FROM_FILE) != 0 { tun_check(t, now) }
+    let stage = read_i64(t + TUN_STAGE)
+    let took = now - read_i64(t + TUN_STAGE_AT)
+    if stage == TUN_WAITS {
+        if now >= read_i64(t + TUN_UNTIL) { tun_dial(t, now) }
+    } elif stage == TUN_LOOKS {
+        if took > 15000 { tun_failed(t, TUN_NO_NAME, now) }
+    } elif stage == TUN_CONNECTS {
+        if took > 4000 { tun_failed(t, TUN_SILENT, now) }
+    } elif stage == TUN_STARTS {
+        tun_starting(t, took, now)
+    } else {
+        tun_alive(t, now)
+        if read_i64(t + TUN_STAGE) == TUN_UP { tun_beyond(t, now) }
+    }
+    tun_link_clocks(t, now)
+    tun_say(t, now)
+    tun_say_reach(t)
+}
+
+@capabilities(all)
+fn tun_starting(t: i64, took: i64, now: i64) {
+    let s = read_i64(t + TUN_S)
+    let at = read_i64(t + TUN_STAGE_AT)
+    let refused = read_i64(read_i64(t + TUN_NET) + TN_REFUSED) != 0
+    if read_i64(t + TUN_KIND) == 1 {
+        if wg_up(s, now) and wg_handshake_at(s) >= at {
+            tun_up(t, now)
+        } elif refused {
+            tun_failed(t, TUN_REFUSED, now)
+        } elif took > 10500 {
+            // two handshakes went unanswered
+            tun_failed(t, TUN_SILENT, now)
+        }
+        return
+    }
+    let answered = ovpn_heard(s) >= at and ovpn_heard(s) != 0
+    if ovpn_state(s) == 2 {
+        tun_up(t, now)
+    } elif refused and not answered {
+        tun_failed(t, TUN_REFUSED, now)
+    } elif took > (if answered { 20000 } else { 4000 }) {
+        tun_failed(t, TUN_SILENT, now)
+    }
+}
+
+@capabilities(all)
+fn tun_give_up(says: str) {
+    tun_tell("state 4 " + (if says == "" { "The server refused the connection." } else { says }))
+    exit(2)
+}
+
+// The state, when it is another one than before.
+@capabilities(all)
+fn tun_say(t: i64, now: i64) {
+    let heard = tun_heard(t)
+    let started = read_i64(t + TUN_STARTED)
+    let since = if heard > started { heard } else { started }
+    let last = read_i64(t + TUN_LAST_UP)
+    let mut state = if now - since < 10000 { 1 } else { 3 }
+    // it answers and answers, but no tunnel comes of it
+    let stuck = state == 1 and now - started > 30000 and now - last > 30000
+    if stuck { state = 3 }
+    if read_i64(t + TUN_STAGE) == TUN_UP and read_i64(t + TUN_DOUBT) == 0 and now - heard < 15000 { state = 2 }
+    let mute = read_i64(t + TUN_MUTE)
+    if mute != 0 and now - mute > 12000 { state = 3 }
+    let mut says = ""
+    if state == 2 {
+        write_i64(t + TUN_LAST_UP, now)
+        write_i64(t + TUN_WHY, TUN_SILENT)
+    } else {
+        let why = read_i64(t + TUN_WHY)
+        // what OpenVPN has to say counts once the server has said something this time
+        let answers = read_i64(t + TUN_KIND) == 2 and read_i64(t + TUN_STAGE) == TUN_STARTS and heard >= read_i64(t + TUN_STAGE_AT)
+        let held = if answers { ovpn_says(read_i64(t + TUN_S)) } else { "" }
+        if held != "" {
+            says = held
+        } elif why == TUN_NO_NETWORK {
+            says = "This PC has no network at the moment."
+        } elif why == TUN_NO_NAME {
+            says = "The address of the server could not be looked up."
+        } elif why == TUN_REFUSED {
+            says = "The server refuses the connection."
+        } elif why == TUN_NOTHING_BACK {
+            says = "The server lets us in, but nothing comes back through the tunnel."
+        } elif state == 3 {
+            says = if stuck { "The server answers, but the tunnel does not come up." } else { "The server does not answer." }
+        }
+    }
+    if state == read_i64(t + TUN_SAID) and says == text_get(t + TUN_WHY_SAID) { return }
+    if state == 3 and read_i64(t + TUN_SAID) != 3 { tun_nobody_waits(t, now) }
+    write_i64(t + TUN_SAID, state)
+    text_put(t + TUN_WHY_SAID, 512, says)
+    tun_tell("state " + to_string(state) + (if says == "" { "" } else { " " + says }))
+}
+
+// Whether anything gets through, when that is not what was said last. Whoever
+// hears another state than 2 forgets it.
+@capabilities(all)
+fn tun_say_reach(t: i64) {
+    let is = if read_i64(t + TUN_SAID) == 2 { read_i64(t + TUN_REACH) } else { 0 }
+    if is == read_i64(t + TUN_REACH_SAID) { return }
+    write_i64(t + TUN_REACH_SAID, is)
+    if is != 0 { tun_tell(if is == 1 { "reach 1" } else { "reach 0" }) }
+}
+
+// No way to the server: who waits for a connection is told so. The open ones
+// stay, they go on when the tunnel is back soon.
+@capabilities(all)
+fn tun_nobody_waits(t: i64, now: i64) {
+    let m = read_i64(t + TUN_MAP)
+    let mut i = 0
+    while i < TUN_MAP_SIZE {
+        let r = read_i64(m + i * 16 + 8)
+        if read_i64(m + i * 16) != 0 and read_i64(r + TR_PHASE) == TR_OPENING {
+            // its place in the map may be somebody else's now: the same one again
+            tun_no(t, r, 8, now)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+// --- the inner link: who may in ----------------------------------------------
+
+// The listener on 127.0.0.1. Its port, 0: none could be had. The one asked for,
+// else one where Windows does not put outgoing connections.
+@capabilities(all)
+fn tun_listen(t: i64, wanted: i64) -> i64 {
+    let ws = open("ws2_32.dll")
+    let s = call3(read_i64(t + TUN_F_SOCKET), 2, 1, 6)
+    if s == -1 { return 0 }
+    // SO_EXCLUSIVEADDRUSE: no other program can listen on the same port and be
+    // shown the secret
+    tun_option(t, s, 65535, -5, 1)
+    let sa = t + TUN_TMP
+    let mut port = if wanted > 0 and wanted < 65536 { wanted } else { 0 }
+    let mut tries = 0
+    let mut bound = false
+    while tries < 50 and not bound {
+        if port == 0 {
+            net_random(sa, 2)
+            port = 20000 + get16(sa) % 25000
+        }
+        mem_zero(sa, 16)
+        put8(sa, 2)
+        put16(sa + 2, port)
+        put32(sa + 4, 2130706433)
+        bound = (call3(read_i64(t + TUN_F_BIND), s, sa, 16) & TUN_U32) == 0
+        if not bound { port = 0 }
+        tries = tries + 1
+    }
+    // a negative number is taken as it is, a positive one is cut to 200
+    if not bound or (call2(sym(ws, "listen"), s, -1024) & TUN_U32) != 0 { return 0 }
+    write_i64(t + TUN_LISTEN, s)
+    write_i64(t + TUN_ACCEPT, tun_extension(t, s, 3040247281, 298830764, 2147535509, 2460043359))
+    write_i64(t + TUN_CONNECT, tun_extension(t, s, 631375801, 1180753395, 3849775502, 1040610444))
+    if read_i64(t + TUN_ACCEPT) == 0 or read_i64(t + TUN_CONNECT) == 0 { return 0 }
+    call4(read_i64(t + TUN_F_PORT), s, read_i64(t + TUN_IOCP), 0, 0)
+    // operation, socket, 64 bytes for addresses nobody reads
+    let slots = mem_new(TUN_ACCEPTS * (TUN_OP_SIZE + 72))
+    write_i64(t + TUN_SLOTS, slots)
+    let mut i = 0
+    while i < TUN_ACCEPTS {
+        let op = slots + i * (TUN_OP_SIZE + 72)
+        write_i64(op + TUN_OP_KIND, TUN_OP_ACCEPT)
+        tun_accept(t, op)
+        i = i + 1
+    }
+    return port
+}
+
+// A function that only WSAIoctl hands out, by its GUID (four numbers of 32 bits
+// as they lie in memory).
+@capabilities(all)
+fn tun_extension(t: i64, s: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let v = t + TUN_ARGS
+    let g = t + TUN_TMP
+    write_i32(g, a)
+    write_i32(g + 4, b)
+    write_i32(g + 8, c)
+    write_i32(g + 12, d)
+    write_i64(g + 16, 0)
+    mem_zero(v, 72)
+    write_i64(v, s)
+    write_i64(v + 8, 3355443206)
+    write_i64(v + 16, g)
+    write_i64(v + 24, 16)
+    write_i64(v + 32, g + 16)
+    write_i64(v + 40, 8)
+    write_i64(v + 48, g + 24)
+    return if (kryos_ffi_calln(read_i64(t + TUN_F_WSAIOCTL), v, 9) & TUN_U32) == 0 { read_i64(g + 16) } else { 0 }
+}
+
+// Ready for one more connection. When it cannot be done now, the clock tries again.
+@capabilities(all)
+fn tun_accept(t: i64, op: i64) {
+    let mut tries = 0
+    while tries < 4 {
+        let s = call3(read_i64(t + TUN_F_SOCKET), 2, 1, 6)
+        if s == -1 { break }
+        mem_zero(op, 32)
+        let v = t + TUN_ARGS
+        write_i64(v, read_i64(t + TUN_LISTEN))
+        write_i64(v + 8, s)
+        write_i64(v + 16, op + TUN_OP_SIZE + 8)
+        write_i64(v + 24, 0)
+        write_i64(v + 32, 32)
+        write_i64(v + 40, 32)
+        write_i64(v + 48, t + TUN_TMP)
+        write_i64(v + 56, op)
+        let done = kryos_ffi_calln(read_i64(t + TUN_ACCEPT), v, 8) & TUN_U32
+        if done != 0 or kryos_ffi_last_error() == 997 {
+            write_i64(op + TUN_OP_SIZE, s)
+            return
+        }
+        call1(read_i64(t + TUN_F_CLOSE), s)
+        tries = tries + 1
+    }
+    write_i64(op + TUN_OP_SIZE, 0)
+}
+
+@capabilities(all)
+fn tun_accepted(t: i64, op: i64, status: i64, now: i64) {
+    let s = read_i64(op + TUN_OP_SIZE)
+    if status != 0 {
+        call1(read_i64(t + TUN_F_CLOSE), s)
+        tun_accept(t, op)
+        return
+    }
+    // SO_UPDATE_ACCEPT_CONTEXT: makes shutdown work
+    write_i64(t + TUN_TMP, read_i64(t + TUN_LISTEN))
+    call5(read_i64(t + TUN_F_SETOPT), s, 65535, 28683, t + TUN_TMP, 8)
+    tun_accept(t, op)
+    write_i64(t + TUN_TMP, 1)
+    call3(read_i64(t + TUN_F_IOCTL), s, 2147772030, t + TUN_TMP)
+    tun_option(t, s, 6, 1, 1)
+    let r = mem_new(TR_SIZE)
+    call4(read_i64(t + TUN_F_PORT), s, read_i64(t + TUN_IOCP), r, 0)
+    // what is done at once makes no event
+    call2(read_i64(t + TUN_F_MODES), s, 1)
+    write_i64(r + TR_SOCK, s)
+    write_i64(r + TR_PHASE, TR_HEADING)
+    write_i64(r + TR_READ + TUN_OP_KIND, TUN_OP_READ)
+    write_i64(r + TR_READ + TUN_OP_OWNER, r)
+    write_i64(r + TR_WRITE + TUN_OP_KIND, TUN_OP_WRITE)
+    write_i64(r + TR_WRITE + TUN_OP_OWNER, r)
+    write_i64(r + TR_SINCE, now)
+    write_i64(t + TUN_CONNS, read_i64(t + TUN_CONNS) + 1)
+    let list = t + TUN_WAITING
+    // too many who say nothing: the one that has been at it longest goes
+    if read_i64(list + 16) >= TUN_WAITING_MAX { tun_over(t, read_i64(list), true, now) }
+    tun_link(list, r, TR_LINKS)
+    tun_head(t, r, now)
+}
+
+// secret(32) | kind(1) | zero(2) | addr(16) | port(2)
+@capabilities(all)
+fn tun_head(t: i64, r: i64, now: i64) {
+    let head = r + TR_HEAD
+    loop {
+        let have = read_i64(r + TR_HAVE)
+        let got = call4(read_i64(t + TUN_F_RECV), read_i64(r + TR_SOCK), head + have, 53 - have, 0) & TUN_U32
+        if got == TUN_U32 and kryos_ffi_last_error() == TUN_WOULD_BLOCK {
+            if tun_wake_when_readable(t, r, now) { continue }
+            return
+        }
+        if got == TUN_U32 or got == 0 {
+            tun_over(t, r, true, now)
+            return
+        }
+        write_i64(r + TR_HAVE, have + got)
+        if have + got == 53 { break }
+    }
+    let known = mem_same(head, t + TUN_SECRET, 32)
+    mem_zero(head, 32)
+    let kind = get8(head + 32)
+    if not known or kind < 1 or kind > 3 {
+        // not a word to a stranger
+        tun_over(t, r, true, now)
+        return
+    }
+    tun_unlink(t + TUN_WAITING, r, TR_LINKS)
+    write_i64(r + TR_KIND, kind)
+    let up = read_i64(t + TUN_STAGE) == TUN_UP
+    if kind == 3 {
+        let b = t + TUN_TMP
+        put8(b, if up { 0 } else { 8 })
+        kryos_mem_copy(b + 1, t + TUN_V4, 32)
+        call4(read_i64(t + TUN_F_SEND), read_i64(r + TR_SOCK), b, 33, 0)
+        tun_over(t, r, false, now)
+        return
+    }
+    // a tunnel that was up a moment ago comes back: the connection waits for it
+    if not up and (read_i64(t + TUN_LAST_UP) == 0 or read_i64(t + TUN_SAID) == 3) {
+        tun_no(t, r, 8, now)
+        return
+    }
+    let f = read_i64(t + TUN_FAR)
+    if kind == 2 {
+        let u = far_udp(f)
+        if u <= 0 {
+            tun_no(t, r, 6, now)
+            return
+        }
+        write_i64(r + TR_ID, -u)
+        tun_map_put(t, -u, r)
+        write_i64(r + TR_PHASE, TR_OPEN)
+        tun_status(t, r, 0)
+        tun_flow_in(t, r, now)
+        return
+    }
+    let a = t + TUN_TMP + 32
+    kryos_mem_copy(a, head + 35, 16)
+    tun_translate(t, a)
+    let c = far_tcp(f, a, get16(head + 51), now)
+    if c <= 0 {
+        tun_no(t, r, if c == 0 { 6 } else { 5 }, now)
+        return
+    }
+    write_i64(r + TR_ID, c)
+    tun_map_put(t, c, r)
+    write_i64(r + TR_PHASE, TR_OPENING)
+    if read_i64(t + TUN_OPENING) == 0 and addr_public(head + 35) { write_i64(t + TUN_OPENING, now) }
+    if tun_wake_when_readable(t, r, now) { tun_waits(t, r, now) }
+}
+
+// The program sends nothing before it has its answer, so this is its end: it
+// does not wait any longer.
+@capabilities(all)
+fn tun_waits(t: i64, r: i64, now: i64) {
+    // MSG_PEEK
+    let got = call4(read_i64(t + TUN_F_RECV), read_i64(r + TR_SOCK), t + TUN_TMP, 1, 2) & TUN_U32
+    if got == 0 or got == TUN_U32 { tun_over(t, r, true, now) }
+}
+
+// Zeros and a last byte i: the tunnel's name server number i. True when it was that.
+@capabilities(ffi)
+fn tun_translate(t: i64, a: i64) -> bool {
+    let is = read_i64(a) == 0 and get32(a + 8) == 0 and get32(a + 12) < 256 and get8(a + 15) > 0
+    if is { tun_name_server(t, get8(a + 15), a) }
+    return is
+}
+
+// The other way round. False: it is none of them.
+@capabilities(ffi)
+fn tun_translate_back(t: i64, a: i64) -> bool {
+    let b = t + TUN_TMP + 64
+    let mut i = 1
+    while i <= read_i64(t + TUN_DNS_N) + 2 {
+        tun_name_server(t, i, b)
+        if mem_same(a, b, 16) {
+            mem_zero(a, 16)
+            put8(a + 15, i)
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@capabilities(all)
+fn tun_status(t: i64, r: i64, status: i64) {
+    put8(t + TUN_TMP, status)
+    call4(read_i64(t + TUN_F_SEND), read_i64(r + TR_SOCK), t + TUN_TMP, 1, 0)
+}
+
+// How it went, and that was it.
+@capabilities(all)
+fn tun_no(t: i64, r: i64, status: i64, now: i64) {
+    tun_status(t, r, status)
+    if read_i64(r + TR_READING) == 0 {
+        tun_over(t, r, false, now)
+        return
+    }
+    // Windows still waits to read for us. Closed like that it would be a reset, which
+    // takes the answer away from a program that has not read it yet.
+    write_i64(r + TR_PHASE, TR_LEAVING)
+    call2(read_i64(t + TUN_F_CANCEL), read_i64(r + TR_SOCK), r + TR_READ)
+}
+
+// --- the inner link: bytes ---------------------------------------------------
+
+// Asks Windows to say when there is something to read (or an end). True: there
+// already is.
+@capabilities(all)
+fn tun_wake_when_readable(t: i64, r: i64, now: i64) -> bool {
+    mem_zero(r + TR_READ, 32)
+    if (call5(read_i64(t + TUN_F_READ), read_i64(r + TR_SOCK), r + TR_READ, 0, 0, r + TR_READ) & TUN_U32) != 0 { return true }
+    if kryos_ffi_last_error() == 997 { write_i64(r + TR_READING, 1) } else { tun_over(t, r, true, now) }
+    return false
+}
+
+@capabilities(all)
+fn tun_readable(t: i64, r: i64, now: i64) {
+    let phase = read_i64(r + TR_PHASE)
+    if phase == TR_HEADING {
+        tun_head(t, r, now)
+    } elif phase == TR_OPENING {
+        tun_waits(t, r, now)
+    } elif read_i64(r + TR_KIND) == 2 {
+        tun_flow_in(t, r, now)
+    } else {
+        tun_pull(t, r, now)
+    }
+}
+
+@capabilities(all)
+fn tun_written(t: i64, r: i64, bytes: i64, now: i64) {
+    if read_i64(r + TR_KIND) == 2 {
+        free_bytes(read_i64(r + TR_LEFT), read_i64(r + TR_LEFT_N))
+        write_i64(r + TR_LEFT, 0)
+        tun_flow_out(t, r, now)
+    } else {
+        far_take(read_i64(t + TUN_FAR), read_i64(r + TR_ID), bytes, now)
+        tun_push(t, r, now)
+    }
+}
+
+// Something happened in far.kry. True when there was anything.
+@capabilities(all)
+fn tun_changes(t: i64, now: i64) -> bool {
+    let f = read_i64(t + TUN_FAR)
+    let mut any = false
+    loop {
+        let id = far_changed(f)
+        if id == 0 { return any }
+        any = true
+        if id < 0 and -id == read_i64(t + TUN_FLOW) {
+            tun_answers(t, now)
+        } else {
+            let r = tun_map_get(t, id)
+            if r != 0 { tun_serve(t, r, now) } else { tun_knocked(t, id, now) }
+        }
+    }
+    return any
+}
+
+@capabilities(all)
+fn tun_serve(t: i64, r: i64, now: i64) {
+    if read_i64(r + TR_KIND) == 2 {
+        tun_flow_out(t, r, now)
+        return
+    }
+    let f = read_i64(t + TUN_FAR)
+    let c = read_i64(r + TR_ID)
+    let state = far_state(f, c)
+    if read_i64(r + TR_PHASE) == TR_LEAVING { return }
+    if read_i64(r + TR_PHASE) == TR_OPENING {
+        if state == 1 { return }
+        if state == 5 {
+            let why = far_why(f, c)
+            tun_no(t, r, if why == 3 { 4 } elif why == 5 { 8 } else { 1 }, now)
+            return
+        }
+        write_i64(r + TR_PHASE, TR_OPEN)
+        tun_status(t, r, 0)
+        if addr_public(r + TR_HEAD + 35) { tun_outside(t, now) }
+    } elif state == 5 {
+        tun_over(t, r, true, now)
+        return
+    }
+    tun_push(t, r, now)
+    if read_i64(r + TR_PHASE) == TR_OPEN { tun_pull(t, r, now) }
+}
+
+// From the program into the tunnel.
+@capabilities(all)
+fn tun_pull(t: i64, r: i64, now: i64) {
+    if read_i64(r + TR_READING) != 0 or read_i64(r + TR_IN_END) != 0 { return }
+    let f = read_i64(t + TUN_FAR)
+    let c = read_i64(r + TR_ID)
+    let receive = read_i64(t + TUN_F_RECV)
+    let sock = read_i64(r + TR_SOCK)
+    let at = t + TUN_TMP
+    let mut turns = 0
+    loop {
+        if turns == 4 {
+            tun_later(t, r)
+            return
+        }
+        let room = far_room(f, c, at)
+        // far.kry names it again when there is room
+        if room <= 0 { return }
+        let ask = if room > TUN_PIECE { TUN_PIECE } else { room }
+        let got = call4(receive, sock, read_i64(at), ask, 0) & TUN_U32
+        if got == TUN_U32 {
+            let code = kryos_ffi_last_error()
+            far_put(f, c, 0, now)
+            if code != TUN_WOULD_BLOCK {
+                tun_over(t, r, true, now)
+                return
+            }
+            if not tun_wake_when_readable(t, r, now) { return }
+        } else {
+            far_put(f, c, got, now)
+            if got == 0 {
+                write_i64(r + TR_IN_END, 1)
+                far_finish(f, c, now)
+                if read_i64(r + TR_OUT_END) != 0 {
+                    tun_over(t, r, false, now)
+                } else {
+                    write_i64(r + TR_SINCE, now)
+                    tun_link(t + TUN_HALF, r, TR_LINKS)
+                }
+                return
+            }
+            // most likely that was all
+            if got < ask and not tun_wake_when_readable(t, r, now) { return }
+        }
+        turns = turns + 1
+    }
+}
+
+// From the tunnel to the program.
+@capabilities(all)
+fn tun_push(t: i64, r: i64, now: i64) {
+    if read_i64(r + TR_WRITING) != 0 or read_i64(r + TR_OUT_END) != 0 or read_i64(r + TR_PHASE) != TR_OPEN { return }
+    let f = read_i64(t + TUN_FAR)
+    let c = read_i64(r + TR_ID)
+    let at = t + TUN_TMP
+    let mut any = false
+    loop {
+        let n = far_ready(f, c, at)
+        if n <= 0 { break }
+        any = true
+        mem_zero(r + TR_WRITE, 32)
+        let size = if n > TUN_PIECE { TUN_PIECE } else { n }
+        if (call5(read_i64(t + TUN_F_WRITE), read_i64(r + TR_SOCK), read_i64(at), size, 0, r + TR_WRITE) & TUN_U32) == 0 {
+            // the program is behind: far.kry keeps the bytes, and slows the other
+            // side down when they become many
+            if kryos_ffi_last_error() == 997 { write_i64(r + TR_WRITING, 1) } else { tun_over(t, r, true, now) }
+            break
+        }
+        far_take(f, c, size, now)
+    }
+    if read_i64(r + TR_PHASE) != TR_OPEN { return }
+    if any and read_i64(r + TR_IN_END) != 0 {
+        write_i64(r + TR_SINCE, now)
+        tun_unlink(t + TUN_HALF, r, TR_LINKS)
+        tun_link(t + TUN_HALF, r, TR_LINKS)
+    }
+    if read_i64(r + TR_WRITING) != 0 { return }
+    let state = far_state(f, c)
+    if state == 3 or state == 4 {
+        write_i64(r + TR_OUT_END, 1)
+        call2(read_i64(t + TUN_F_SHUT), read_i64(r + TR_SOCK), 1)
+        if read_i64(r + TR_IN_END) != 0 { tun_over(t, r, false, now) }
+    }
+}
+
+// UDP frames from the program: len(2) | addr(16) | port(2) | payload.
+@capabilities(all)
+fn tun_flow_in(t: i64, r: i64, now: i64) {
+    if read_i64(r + TR_READING) != 0 { return }
+    let f = read_i64(t + TUN_FAR)
+    let u = -read_i64(r + TR_ID)
+    let b = read_i64(t + TUN_FRAMES)
+    let a = t + TUN_TMP + 32
+    let rest = read_i64(r + TR_REST)
+    let mut have = 0
+    if rest != 0 {
+        have = read_i64(r + TR_REST_N)
+        kryos_mem_copy(b, rest, have)
+        free_bytes(rest, have)
+        write_i64(r + TR_REST, 0)
+    }
+    let mut turns = 0
+    let mut wait = false
+    while not wait and turns < 4 {
+        let got = call4(read_i64(t + TUN_F_RECV), read_i64(r + TR_SOCK), b + have, 131072, 0) & TUN_U32
+        if got == TUN_U32 {
+            if kryos_ffi_last_error() != TUN_WOULD_BLOCK {
+                tun_over(t, r, true, now)
+                return
+            }
+            wait = not tun_wake_when_readable(t, r, now)
+            if read_i64(r + TR_PHASE) != TR_OPEN { return }
+        } elif got == 0 {
+            tun_over(t, r, false, now)
+            return
+        } else {
+            have = have + got
+            let mut p = b
+            let end = b + have
+            while end - p >= 20 {
+                let n = get16(p)
+                if end - p - 20 < n { break }
+                kryos_mem_copy(a, p + 2, 16)
+                if tun_translate(t, a) { write_i64(r + TR_NAMES, 1) }
+                far_udp_send(f, u, a, get16(p + 18), p + 20, n, now)
+                p = p + 20 + n
+            }
+            have = end - p
+            if have > 0 and p > b { kryos_mem_copy(b, p, have) }
+        }
+        turns = turns + 1
+    }
+    if have > 0 {
+        let keep = alloc(have)
+        kryos_mem_copy(keep, b, have)
+        write_i64(r + TR_REST, keep)
+        write_i64(r + TR_REST_N, have)
+    }
+    if not wait { tun_later(t, r) }
+}
+
+// UDP frames for the program.
+@capabilities(all)
+fn tun_flow_out(t: i64, r: i64, now: i64) {
+    let f = read_i64(t + TUN_FAR)
+    let u = -read_i64(r + TR_ID)
+    let b = read_i64(t + TUN_FRAMES)
+    let at = t + TUN_TMP
+    while read_i64(r + TR_WRITING) == 0 and read_i64(r + TR_PHASE) == TR_OPEN {
+        let mut have = 0
+        while have < 65536 {
+            let n = far_udp_next(f, u, at, at + 8)
+            if n < 0 { break }
+            if read_i64(r + TR_NAMES) == 0 or tun_translate_back(t, at + 8) {
+                put16(b + have, n)
+                kryos_mem_copy(b + have + 2, at + 8, 16)
+                put16(b + have + 18, read_i64(at + 24))
+                kryos_mem_copy(b + have + 20, read_i64(at), n)
+                have = have + 20 + n
+            }
+            far_udp_take(f, u)
+        }
+        if have == 0 { return }
+        let sent = call4(read_i64(t + TUN_F_SEND), read_i64(r + TR_SOCK), b, have, 0) & TUN_U32
+        if sent == TUN_U32 and kryos_ffi_last_error() != TUN_WOULD_BLOCK {
+            tun_over(t, r, true, now)
+            return
+        }
+        let done = if sent == TUN_U32 { 0 } else { sent }
+        if done < have {
+            // the program is behind: this waits, and what comes meanwhile is
+            // dropped when far.kry has no place for it, as on any slow line
+            let left = have - done
+            let keep = alloc(left)
+            kryos_mem_copy(keep, b + done, left)
+            write_i64(r + TR_LEFT, keep)
+            write_i64(r + TR_LEFT_N, left)
+            mem_zero(r + TR_WRITE, 32)
+            if (call5(read_i64(t + TUN_F_WRITE), read_i64(r + TR_SOCK), keep, left, 0, r + TR_WRITE) & TUN_U32) != 0 {
+                free_bytes(keep, left)
+                write_i64(r + TR_LEFT, 0)
+            } elif kryos_ffi_last_error() == 997 {
+                write_i64(r + TR_WRITING, 1)
+            } else {
+                tun_over(t, r, true, now)
+            }
+        }
+    }
+}
+
+// --- the inner link: the end -------------------------------------------------
+
+// This connection is over. reset: it did not end in peace, and the other side of
+// it is told so.
+@capabilities(all)
+fn tun_over(t: i64, r: i64, reset: bool, now: i64) {
+    if read_i64(r + TR_PHASE) == TR_OVER { return }
+    write_i64(r + TR_PHASE, TR_OVER)
+    let sock = read_i64(r + TR_SOCK)
+    if reset {
+        // SO_LINGER on, zero seconds
+        tun_option(t, sock, 65535, 128, 1)
+    }
+    call1(read_i64(t + TUN_F_CLOSE), sock)
+    let list = read_i64(r + TR_LINKS)
+    if list != 0 { tun_unlink(list, r, TR_LINKS) }
+    if read_i64(r + TR_AGAIN) != 0 { tun_unlink(t + TUN_AGAIN, r, TR_AGAIN) }
+    let id = read_i64(r + TR_ID)
+    if id != 0 { tun_map_drop(t, id) }
+    tun_free(t, r, now)
+}
+
+// Nothing is left of it once Windows is done with its memory.
+@capabilities(all)
+fn tun_free(t: i64, r: i64, now: i64) {
+    if read_i64(r + TR_READING) != 0 or read_i64(r + TR_WRITING) != 0 { return }
+    let id = read_i64(r + TR_ID)
+    if id > 0 { far_close(read_i64(t + TUN_FAR), id, now) } elif id < 0 { far_udp_close(read_i64(t + TUN_FAR), -id) }
+    if read_i64(r + TR_REST) != 0 { free_bytes(read_i64(r + TR_REST), read_i64(r + TR_REST_N)) }
+    if read_i64(r + TR_LEFT) != 0 { free_bytes(read_i64(r + TR_LEFT), read_i64(r + TR_LEFT_N)) }
+    write_i64(t + TUN_CONNS, read_i64(t + TUN_CONNS) - 1)
+    tun_bury(t, r, TR_SIZE)
+}
+
+@capabilities(all)
+fn tun_link_clocks(t: i64, now: i64) {
+    let mut r = read_i64(t + TUN_WAITING)
+    while r != 0 and now - read_i64(r + TR_SINCE) > TUN_WAITING_MS {
+        tun_over(t, r, true, now)
+        r = read_i64(t + TUN_WAITING)
+    }
+    // the program ended its side long ago and nothing comes from the other: a
+    // program that has closed for good looks just like that
+    r = read_i64(t + TUN_HALF)
+    while r != 0 and now - read_i64(r + TR_SINCE) > TUN_HALF_MS {
+        tun_over(t, r, true, now)
+        r = read_i64(t + TUN_HALF)
+    }
+    let mut i = 0
+    while i < TUN_ACCEPTS {
+        let op = read_i64(t + TUN_SLOTS) + i * (TUN_OP_SIZE + 72)
+        if read_i64(op + TUN_OP_SIZE) == 0 { tun_accept(t, op) }
+        i = i + 1
+    }
+}
+
+// Goes on with it in the next round, after the others.
+@capabilities(all)
+fn tun_later(t: i64, r: i64) {
+    if read_i64(r + TR_AGAIN) == 0 { tun_link(t + TUN_AGAIN, r, TR_AGAIN) }
+    write_i64(t + TUN_MORE, 1)
+}
+
+@capabilities(all)
+fn tun_again(t: i64, now: i64) {
+    let mut left = read_i64(t + TUN_AGAIN + 16)
+    while left > 0 {
+        let r = read_i64(t + TUN_AGAIN)
+        if r == 0 { return }
+        tun_unlink(t + TUN_AGAIN, r, TR_AGAIN)
+        tun_readable(t, r, now)
+        left = left - 1
+    }
+}
+
+// --- lists and the map -------------------------------------------------------
+
+// A list is first, last, how many. A record has, at `at`: its list, the one
+// before, the one after.
+@capabilities(ffi)
+fn tun_link(list: i64, r: i64, at: i64) {
+    let last = read_i64(list + 8)
+    write_i64(r + at, list)
+    write_i64(r + at + 8, last)
+    write_i64(r + at + 16, 0)
+    if last != 0 { write_i64(last + at + 16, r) } else { write_i64(list, r) }
+    write_i64(list + 8, r)
+    write_i64(list + 16, read_i64(list + 16) + 1)
+}
+
+@capabilities(ffi)
+fn tun_unlink(list: i64, r: i64, at: i64) {
+    if read_i64(r + at) != list { return }
+    let before = read_i64(r + at + 8)
+    let after = read_i64(r + at + 16)
+    if before != 0 { write_i64(before + at + 16, after) } else { write_i64(list, after) }
+    if after != 0 { write_i64(after + at + 8, before) } else { write_i64(list + 8, before) }
+    write_i64(r + at, 0)
+    write_i64(list + 16, read_i64(list + 16) - 1)
+}
+
+// From far.kry's numbers to our records: a table with free places after each
+// run of taken ones.
+fn tun_spot(id: i64) -> i64 {
+    let x = id & 1099511627775
+    return ((x ^ (x >> 13) ^ (x >> 26)) * 40503) & (TUN_MAP_SIZE - 1)
+}
+
+@capabilities(ffi)
+fn tun_map_put(t: i64, id: i64, r: i64) {
+    let m = read_i64(t + TUN_MAP)
+    let mut i = tun_spot(id)
+    while read_i64(m + i * 16) != 0 { i = (i + 1) & (TUN_MAP_SIZE - 1) }
+    write_i64(m + i * 16, id)
+    write_i64(m + i * 16 + 8, r)
+}
+
+@capabilities(ffi)
+fn tun_map_get(t: i64, id: i64) -> i64 {
+    let m = read_i64(t + TUN_MAP)
+    let mut i = tun_spot(id)
+    loop {
+        let has = read_i64(m + i * 16)
+        if has == id { return read_i64(m + i * 16 + 8) }
+        if has == 0 { return 0 }
+        i = (i + 1) & (TUN_MAP_SIZE - 1)
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn tun_map_drop(t: i64, id: i64) {
+    let m = read_i64(t + TUN_MAP)
+    let mask = TUN_MAP_SIZE - 1
+    let mut i = tun_spot(id)
+    while read_i64(m + i * 16) != id {
+        if read_i64(m + i * 16) == 0 { return }
+        i = (i + 1) & mask
+    }
+    // those after it move up, unless they are already where they belong
+    let mut j = i
+    loop {
+        j = (j + 1) & mask
+        let has = read_i64(m + j * 16)
+        if has == 0 { break }
+        let home = tun_spot(has)
+        if ((j - home) & mask) >= ((j - i) & mask) {
+            write_i64(m + i * 16, has)
+            write_i64(m + i * 16 + 8, read_i64(m + j * 16 + 8))
+            i = j
+        }
+    }
+    write_i64(m + i * 16, 0)
+}

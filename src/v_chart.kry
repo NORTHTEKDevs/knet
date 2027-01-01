@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Down and up over the last five minutes (design/web/chart.js). Two series, one axis, bytes a second.
+use doc
+use store
+use v_model
+use v_parts
+
+let CH_N = 300
+
+// The last CH_N values, zeros in front when there are fewer.
+@capabilities(all)
+fn ch_pad(list: i64) -> [f64] {
+    let have = jn(list)
+    let mut out: [f64] = []
+    for i in 0..max(0, CH_N - have) { push(out, 0.0) }
+    let mut v = jfirst(list)
+    let mut skip = have - CH_N
+    while v != 0 {
+        if skip <= 0 { push(out, jf(v, "")) }
+        skip = skip - 1
+        v = jnext(v)
+    }
+    return out
+}
+
+@capabilities(all)
+fn ch_peak(list: i64, top: f64) -> f64 {
+    let mut m = top
+    let mut v = jfirst(list)
+    while v != 0 {
+        if jf(v, "") > m { m = jf(v, "") }
+        v = jnext(v)
+    }
+    return m
+}
+
+@capabilities(all)
+fn ch_any(list: i64) -> bool {
+    let mut v = jfirst(list)
+    while v != 0 {
+        if jok(v, "") { return true }
+        v = jnext(v)
+    }
+    return false
+}
+
+@capabilities(all)
+fn ch_x(i: i64, w: i64) -> f64 { return ((i as f64) / ((CH_N - 1) as f64)) * ((w - 42) as f64) }
+
+// Where a value is, from the top: 16 above the plot, 15 below it.
+@capabilities(all)
+fn ch_y(v: f64, top: f64, h: i64) -> f64 { return 16.0 + (1.0 - v / top) * ((h - 16 - 15) as f64) }
+
+@capabilities(all)
+fn ch_text(x: str, y: str, anchor: str, words: str) -> i64 {
+    return el("text", ["x", x, "y", y, "text-anchor", opt(anchor != "", anchor)], [say(words)])
+}
+
+// One series: its line, the dot at its end and the word beside it.
+@capabilities(all)
+fn ch_line(a: [f64], cls: str, name: str, ty: f64, top: f64, w: i64, h: i64) -> i64 {
+    let mut points: [str] = []
+    for i in 0..len(a) {
+        let x = m_fixed(ch_x(i, w), 1)
+        let y = m_fixed(ch_y(a[i], top, h), 1)
+        push(points, x + "," + y)
+    }
+    return bundle([
+        el("polyline.ln." + cls, ["points", join(points, " ")], []),
+        el("circle.end." + cls, ["cx", to_string(ch_x(CH_N - 1, w)), "cy", to_string(ch_y(a[CH_N - 1], top, h)), "r", "3.5"], []),
+        ch_text(to_string(w - 42 + 8), to_string(ty + 4.0), "", name)])
+}
+
+@capabilities(all)
+fn ch_table(d: [f64], u: [f64]) -> i64 {
+    let mut rows: [i64] = [p_e("tr", [p_t("th", "When"), p_t("th", "Down"), p_t("th", "Up")])]
+    for i in [299, 240, 180, 120, 60, 0] {
+        let when = if i == 299 { "Now" } else { to_string(m_round(((299 - i) as f64) / 60.0)) + " min ago" }
+        push(rows, p_e("tr", [p_t("td", when), p_t("td", m_rate(d[i])), p_t("td", m_rate(u[i]))]))
+    }
+    return p_k("table", "ctable", rows)
+}
+
+@capabilities(all)
+fn ch_key(cls: str, words: str) -> i64 { return p_e("span.key." + cls, [el("i", [], []), say(words)]) }
+
+@capabilities(all)
+fn ch_chart(old: bool) -> i64 {
+    let history = dj("history")
+    let down = jg(history, "down")
+    let up = jg(history, "up")
+    let w = if un("chartW", 0) != 0 { un("chartW", 0) } else { 360 }
+    let h = if un("chartH", 0) != 0 { un("chartH", 0) } else { 84 }
+    let tip = 128.0
+    let top = ch_peak(up, ch_peak(down, 10000.0)) * 1.15
+    let hover = uhas("hover")
+    let at = un("hover", 0)
+    let d = ch_pad(down)
+    let u = ch_pad(up)
+    let last_d = d[CH_N - 1]
+    let last_u = u[CH_N - 1]
+    // The two end labels: beside their line ends, never on top of each other.
+    let low_end = (h - 15 - 2) as f64
+    let mut ld = ch_y(last_d, top, h)
+    let mut lu = ch_y(last_u, top, h)
+    if ld < 8.0 { ld = 8.0 }
+    if lu < 8.0 { lu = 8.0 }
+    if ld > low_end { ld = low_end }
+    if lu > low_end { lu = low_end }
+    let apart = if ld > lu { ld - lu } else { lu - ld }
+    if apart < 12.0 {
+        let mut low = if ld > lu { ld } else { lu }
+        if low < 20.0 { low = 20.0 }
+        if ld <= lu {
+            ld = low - 12.0
+            lu = low
+        } else {
+            lu = low - 12.0
+            ld = low
+        }
+    }
+    let phase = m_phase()
+    // Five minutes of nothing are said, not drawn.
+    if history != 0 and not old and not ch_any(down) and not ch_any(up) {
+        return el("section.card.panel.traffic", ["data-k", "traffic", "aria-label", "Traffic"], [
+            p_e("div.phead", [p_t("h2", "Traffic")]),
+            el("p.none", ["data-k", "still"], [say(if phase == "on" { "Nothing has moved through knet yet." } else { "What goes through knet is drawn here while it is on." })])])
+    }
+    let mut body = 0
+    if history == 0 and us("err.history") != "" { body = p_loading("history") }
+    elif uon("table") { body = ch_table(d, u) }
+    else {
+        let label = "Traffic over the last five minutes. Now down " + m_rate(last_d) + ", up " + m_rate(last_u) + ". Left and right arrows read earlier values."
+        let width = to_string(w - 42)
+        let mut marks: [i64] = []
+        for i in 0..3 {
+            let f = if i == 0 { 0.0 } elif i == 1 { 0.5 } else { 1.0 }
+            let y = to_string(ch_y(top / 1.15 * f, top, h))
+            push(marks, el(if i > 0 { "line.grid" } else { "line.base" }, ["x1", "0", "x2", width, "y1", y, "y2", y], []))
+        }
+        push(marks, ch_text("0", to_string(ch_y(top / 1.15, top, h) - 5.0), "", m_rate(top / 1.15)))
+        push(marks, ch_text("0", to_string(h - 2), "", "5 minutes ago"))
+        push(marks, ch_text(width, to_string(h - 2), "end", "now"))
+        push(marks, ch_line(d, "down", "Down", ld, top, w, h))
+        push(marks, ch_line(u, "up", "Up", lu, top, w, h))
+        if hover {
+            let x = to_string(ch_x(at, w))
+            push(marks, el("line.cross", ["x1", x, "x2", x, "y1", "16", "y2", to_string(h - 15)], []))
+        }
+        let svg = el("svg", ["viewBox", "0 0 {w} {h}", "width", to_string(w), "height", to_string(h), "role", "img", "aria-label", label, "tabindex", "0", "data-k", "plot"], marks)
+        // The words at the pointer: right of the line, or left of it when there is no room.
+        let mut words = 0
+        if hover and at >= 0 and at < CH_N {
+            let x = ch_x(at, w)
+            let mut left = if x + 10.0 + tip > (w as f64) { x - 10.0 - tip } else { x + 10.0 }
+            if left < 0.0 { left = 0.0 }
+            let now = if jok(m_st(), "now") { ji(m_st(), "now") } else { m_now() }
+            words = el("div.tip", [], [p_t("b", m_clock(now - (CH_N - 1 - at))), p_t("span", "Down " + m_rate(d[at])), p_t("span", "Up " + m_rate(u[at]))])
+            css(words, "left", to_string(left) + "px")
+            css(words, "width", "128px")
+        }
+        body = p_k("div.plot", "plotbox", [svg, words])
+    }
+    let mut head: [i64] = [p_t("h2", "Traffic")]
+    if old { push(head, p_t("span.key", "Not live")) }
+    else {
+        push(head, ch_key("down", "Down " + m_rate(last_d)))
+        push(head, ch_key("up", "Up " + m_rate(last_u)))
+    }
+    let table = uon("table")
+    push(head, el("button.btn.flat.small", ["type", "button", "data-act", "table", "data-k", "table", "aria-pressed", to_string(table)], [say(if table { "Chart" } else { "Table" })]))
+    return el(if old { "section.card.panel.traffic.old" } else { "section.card.panel.traffic" }, ["data-k", "traffic", "aria-label", "Traffic"], [p_e("div.phead", head), body])
+}

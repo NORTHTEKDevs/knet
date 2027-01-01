@@ -1,0 +1,641 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Ready connections to the server. Signing in costs two round trips, a request
+// on a ready connection one. Called from many threads at once.
+//
+// State: 0 stopped, 1 the server answers, 2 it did not (tried again in the
+// background), 3 it refused us (only pool_open tries again).
+use mem
+use addr
+use wire
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_tls_connect_pin(addr: i64, port: i64, pin: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tls_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tls_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    fn kryos_tls_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tls_close(fd: i64) -> i32
+}
+
+// Block offsets
+let POOL_L = 0
+let POOL_STATE = 8
+let POOL_GEN = 16
+let POOL_COUNT = 24
+let POOL_PORT = 32
+let POOL_GOOD = 40
+let POOL_TICK = 48
+let POOL_MAKING = 56
+let POOL_READY = 64
+let POOL_WANT = 72
+let POOL_EMPTY = 80
+let POOL_KEEPER = 88
+let POOL_PING = 96
+let POOL_OKAT = 104
+let POOL_FLAGS = 112
+let POOL_BITS = 120
+let POOL_PREFIX = 128
+let POOL_PUBLIC4 = 144
+let POOL_ADDRS = 160
+let POOL_PIN = 288
+let POOL_TOKEN = 320
+// 16 entries of handle, time made
+let POOL_LIST = 400
+// grows when the pool is set to another server (certificate or token)
+let POOL_SERVER = 700
+
+// Sign-ins at once, and how many of them only to keep connections ready. The
+// server lets 64 wait from an address that has signed in, and the pool is open
+// only after its first sign-in. A sign-in costs four round trips, so fewer at
+// once make a page with many sites wait on a server that is far away.
+let POOL_GATE = 48
+let POOL_GATE_FILL = 16
+let POOL_CONNECT_MS = 6000
+let POOL_SIGNIN_MS = 10000
+// The server gives a site 12 seconds.
+let POOL_REPLY_MS = 15000
+let POOL_AGE_MS = 300000
+
+let POOL: i64 = pool_new()
+
+@capabilities(ffi, net)
+fn pool_new() -> i64 {
+    let p = mem_new(1024)
+    write_i64(p + POOL_L, lock_new())
+    write_i64(p + POOL_WANT, 4)
+    return p
+}
+
+@capabilities(ffi, net)
+fn pool_get(at: i64) -> i64 { return read_i64(POOL + at) }
+@capabilities(ffi, net)
+fn pool_put(at: i64, v: i64) { write_i64(POOL + at, v) }
+@capabilities(ffi, net)
+fn pool_lock() { lock_take(read_i64(POOL + POOL_L)) }
+@capabilities(ffi, net)
+fn pool_unlock() { lock_give(read_i64(POOL + POOL_L)) }
+
+// Takes every ready connection out of the list into `out` (128 bytes). Lock held.
+@capabilities(ffi, net)
+fn pool_empty(out: i64) -> i64 {
+    let n = pool_get(POOL_READY)
+    let mut i = 0
+    while i < n {
+        write_i64(out + i * 8, pool_get(POOL_LIST + i * 16))
+        i = i + 1
+    }
+    pool_put(POOL_READY, 0)
+    return n
+}
+
+@capabilities(ffi, net)
+fn pool_close_list(out: i64, n: i64) {
+    let mut i = 0
+    while i < n {
+        kryos_tls_close(read_i64(out + i * 8))
+        i = i + 1
+    }
+}
+
+@capabilities(ffi, net)
+fn pool_drop_ready() {
+    let out = mem_new(128)
+    pool_lock()
+    let n = pool_empty(out)
+    pool_unlock()
+    pool_close_list(out, n)
+    free_bytes(out, 128)
+}
+
+// Ends the current server: a new generation, nothing ready.
+@capabilities(ffi, net)
+fn pool_stop() {
+    let out = mem_new(128)
+    pool_lock()
+    pool_put(POOL_GEN, pool_get(POOL_GEN) + 1)
+    pool_put(POOL_STATE, 0)
+    let n = pool_empty(out)
+    let ping = pool_get(POOL_PING)
+    pool_put(POOL_PING, 0)
+    pool_unlock()
+    pool_close_list(out, n)
+    if ping != 0 { kryos_tls_close(ping) }
+    free_bytes(out, 128)
+}
+
+// count (1 to 8) addresses of 16 bytes. Everything is copied.
+@capabilities(ffi, net)
+fn pool_set(addrs: i64, count: i64, port: i64, pin: i64, token: i64) {
+    pool_stop()
+    let mut n = count
+    if n > 8 { n = 8 }
+    if n < 0 { n = 0 }
+    pool_lock()
+    if not mem_same(POOL + POOL_PIN, pin, 32) or not mem_same(POOL + POOL_TOKEN, token, 32) {
+        pool_put(POOL_SERVER, pool_get(POOL_SERVER) + 1)
+    }
+    mem_copy(POOL + POOL_ADDRS, addrs, n * 16)
+    pool_put(POOL_COUNT, n)
+    pool_put(POOL_PORT, port)
+    pool_put(POOL_GOOD, 0)
+    pool_put(POOL_FLAGS, 0)
+    pool_put(POOL_BITS, 0)
+    mem_copy(POOL + POOL_PIN, pin, 32)
+    mem_copy(POOL + POOL_TOKEN, token, 32)
+    pool_unlock()
+}
+
+// Which server the pool is for. A connection made for another number belongs to
+// a server we have left. Stopping and opening again for the same one keeps it.
+@capabilities(ffi, net)
+fn pool_server() -> i64 { return pool_get(POOL_SERVER) }
+
+@capabilities(ffi, net)
+fn pool_up() -> bool { return pool_get(POOL_STATE) == 1 }
+
+// The server is a program on this PC, so sites see its own connection.
+@capabilities(ffi, net)
+fn pool_local() -> bool {
+    pool_lock()
+    let local = pool_get(POOL_COUNT) > 0 and addr_loopback(POOL + POOL_ADDRS)
+    pool_unlock()
+    return local
+}
+
+fn pool_says(code: i64) -> str {
+    if code == 0 { return "Connected to the server." }
+    if code == -1 { return "The server did not answer. Check that it is running and that this PC is online." }
+    if code == -2 { return "The server did not answer in time. Check that it is running." }
+    if code == -4 { return "This is not the server of your pairing code: its certificate is different. Pair again if you set the server up again." }
+    if code == -5 { return "The secure connection to the server failed. Try again." }
+    if code == -6 { return "The server did not accept the pairing code. Pair again with the code the server shows." }
+    if code == -7 { return "Stopped." }
+    return "The server could not be reached."
+}
+
+// Reads exactly n bytes: n, 0 or -1 when the connection ended, -2 too slow.
+@capabilities(ffi, net)
+fn pool_read(h: i64, buf: i64, n: i64, deadline: i64) -> i64 {
+    let mut got = 0
+    while got < n {
+        let left = deadline - mem_ms()
+        if left <= 0 { return -2 }
+        let r = kryos_tls_recv_within(h, buf + got, n - got, left)
+        if r == -2 { return -2 }
+        if r <= 0 { return -1 }
+        got = got + r
+    }
+    return n
+}
+
+// Signs in to the address at `at`. (0, handle) or (code, 0).
+@capabilities(ffi, net)
+fn pool_dial_one(at: i64, port: i64, pin: i64, token: i64, limit_ms: i64) -> (i64, i64) {
+    let started = mem_ms()
+    let mut connect = limit_ms
+    if connect > POOL_CONNECT_MS { connect = POOL_CONNECT_MS }
+    let h = kryos_tls_connect_pin(at, port, pin, 0, connect)
+    if h <= 0 {
+        if h == -3 { return (-1, 0) }
+        return (h, 0)
+    }
+    kryos_tls_tune(h, 10000, 30)
+    let buf = mem_new(64)
+    let n = wire_hello(buf, token)
+    let sent = kryos_tls_send(h, buf, n)
+    let mut code = 0
+    if sent != n {
+        code = -5
+    } else {
+        let r = pool_read(h, buf, wire_welcome_size(), started + limit_ms)
+        if r == -2 {
+            code = -2
+        } elif r < 0 {
+            // A refused token is closed only when the server's sign-in limit
+            // (8 seconds) is over. An early end is something else.
+            code = if mem_ms() - started >= 4000 { -6 } else { -5 }
+        } else {
+            let prefix = mem_new(32)
+            let (flags, bits) = wire_welcome_read(buf, prefix, prefix + 16)
+            if flags < 0 {
+                code = -5
+            } else {
+                pool_lock()
+                // not the welcome of a server we have left meanwhile
+                if mem_same(POOL + POOL_TOKEN, token, 32) {
+                    pool_put(POOL_FLAGS, flags)
+                    pool_put(POOL_BITS, bits)
+                    addr_copy(POOL + POOL_PREFIX, prefix)
+                    addr_copy(POOL + POOL_PUBLIC4, prefix + 16)
+                    pool_put(POOL_OKAT, mem_ms())
+                }
+                pool_unlock()
+            }
+            free_bytes(prefix, 32)
+        }
+    }
+    mem_zero(buf, 64)
+    free_bytes(buf, 64)
+    if code != 0 {
+        kryos_tls_close(h)
+        return (code, 0)
+    }
+    return (0, h)
+}
+
+// Tries the addresses in turn, the last good one first.
+@capabilities(ffi, net)
+fn pool_dial(limit_ms: i64) -> (i64, i64) {
+    // addresses 128, pin 32, token 32
+    let c = mem_new(192)
+    pool_lock()
+    let count = pool_get(POOL_COUNT)
+    let port = pool_get(POOL_PORT)
+    let good = pool_get(POOL_GOOD)
+    mem_copy(c, POOL + POOL_ADDRS, 128)
+    mem_copy(c + 128, POOL + POOL_PIN, 64)
+    pool_unlock()
+    let deadline = mem_ms() + limit_ms
+    let mut code = -1
+    let mut h = 0
+    let mut i = 0
+    while i < count and h == 0 {
+        let k = (good + i) % count
+        let mut left = deadline - mem_ms()
+        if left <= 0 { break }
+        // leave time for the addresses still to come
+        if count - i > 1 {
+            let mut share = left / (count - i)
+            if share < 2000 { share = 2000 }
+            if share < left { left = share }
+        }
+        let (one, got) = pool_dial_one(c + k * 16, port, c + 128, c + 160, left)
+        if one == 0 {
+            h = got
+            code = 0
+            pool_lock()
+            pool_put(POOL_GOOD, k)
+            pool_unlock()
+        } else {
+            // a refusal says more than "no answer"
+            if code != -4 { code = one }
+            // the next address leads to the same server, which refuses it too
+            if one == -6 {
+                code = -6
+                break
+            }
+        }
+        i = i + 1
+    }
+    mem_zero(c, 192)
+    free_bytes(c, 192)
+    return (code, h)
+}
+
+// Puts a signed-in connection into the ready list, or closes it.
+@capabilities(ffi, net)
+fn pool_give(gen: i64, h: i64) {
+    pool_lock()
+    let n = pool_get(POOL_READY)
+    let keep = gen == pool_get(POOL_GEN) and pool_get(POOL_STATE) == 1 and n < 16
+    if keep {
+        pool_put(POOL_LIST + n * 16, h)
+        pool_put(POOL_LIST + n * 16 + 8, mem_ms())
+        pool_put(POOL_READY, n + 1)
+    }
+    pool_unlock()
+    if not keep { kryos_tls_close(h) }
+}
+
+// The newest ready connection, or 0.
+@capabilities(ffi, net)
+fn pool_take() -> i64 {
+    pool_lock()
+    let now = mem_ms()
+    let out = mem_new(128)
+    let mut old = 0
+    // the keeper ticks five times a second; a long gap means the PC slept
+    let tick = pool_get(POOL_TICK)
+    if tick != 0 and now - tick > 5000 {
+        old = pool_empty(out)
+        pool_put(POOL_TICK, now)
+    }
+    let n = pool_get(POOL_READY)
+    let mut h = 0
+    if n > 0 {
+        h = pool_get(POOL_LIST + (n - 1) * 16)
+        pool_put(POOL_READY, n - 1)
+    }
+    pool_unlock()
+    pool_close_list(out, old)
+    free_bytes(out, 128)
+    return h
+}
+
+// The server did not let us in. Lock held.
+@capabilities(ffi, net)
+fn pool_lost(code: i64) {
+    pool_put(POOL_STATE, if code == -4 or code == -6 { 3 } else { 2 })
+}
+
+// One sign-in that counts against the gate. The caller has added to MAKING.
+@capabilities(ffi, net)
+fn pool_make(gen: i64) -> (i64, i64) {
+    let started = mem_ms()
+    let (code, h) = pool_dial(POOL_SIGNIN_MS)
+    let out = mem_new(128)
+    let mut n = 0
+    pool_lock()
+    pool_put(POOL_MAKING, pool_get(POOL_MAKING) - 1)
+    // one failed handshake, or one that lost against a later success, is not
+    // "the server is gone"
+    if code != 0 and code != -5 and gen == pool_get(POOL_GEN) and pool_get(POOL_STATE) == 1 and pool_get(POOL_OKAT) < started {
+        pool_lost(code)
+        n = pool_empty(out)
+    }
+    pool_unlock()
+    pool_close_list(out, n)
+    free_bytes(out, 128)
+    return (code, h)
+}
+
+@capabilities(ffi, net)
+fn pool_fill(gen: i64) {
+    let (code, h) = pool_make(gen)
+    if code == 0 { pool_give(gen, h) }
+}
+
+// Starts sign-ins until enough are ready or on the way. Only some of the
+// gate's places, so that a waiting request is never behind the refilling.
+@capabilities(ffi, net)
+fn pool_refill(gen: i64) {
+    loop {
+        pool_lock()
+        let making = pool_get(POOL_MAKING)
+        let go = gen == pool_get(POOL_GEN) and pool_get(POOL_STATE) == 1 and making < POOL_GATE_FILL and pool_get(POOL_READY) + making < pool_get(POOL_WANT)
+        if go { pool_put(POOL_MAKING, making + 1) }
+        pool_unlock()
+        if not go { break }
+        spawn pool_fill(gen)
+    }
+}
+
+// One thread per server: expires old ones, refills, and tries a lost server.
+@capabilities(ffi, net)
+fn pool_keep(gen: i64) {
+    let out = mem_new(128)
+    let mut next = 0
+    loop {
+        sleep(200)
+        let now = mem_ms()
+        let mut n = 0
+        pool_lock()
+        if gen != pool_get(POOL_GEN) {
+            pool_unlock()
+            break
+        }
+        let tick = pool_get(POOL_TICK)
+        pool_put(POOL_TICK, now)
+        if tick != 0 and now - tick > 5000 { n = pool_empty(out) }
+        // oldest first in the list
+        while pool_get(POOL_READY) > 0 and now - pool_get(POOL_LIST + 8) > POOL_AGE_MS {
+            write_i64(out + n * 8, pool_get(POOL_LIST))
+            n = n + 1
+            let left = pool_get(POOL_READY) - 1
+            let mut i = 0
+            while i < left {
+                pool_put(POOL_LIST + i * 16, pool_get(POOL_LIST + i * 16 + 16))
+                pool_put(POOL_LIST + i * 16 + 8, pool_get(POOL_LIST + i * 16 + 24))
+                i = i + 1
+            }
+            pool_put(POOL_READY, left)
+        }
+        if now - pool_get(POOL_EMPTY) > 30000 { pool_put(POOL_WANT, 4) }
+        let state = pool_get(POOL_STATE)
+        pool_unlock()
+        pool_close_list(out, n)
+        if state == 1 {
+            next = 0
+            pool_refill(gen)
+        } elif state == 2 {
+            if next == 0 { next = now + 2000 }
+            if now >= next {
+                next = now + 10000
+                let (code, h) = pool_dial(POOL_SIGNIN_MS)
+                pool_lock()
+                if gen == pool_get(POOL_GEN) and pool_get(POOL_STATE) == 2 {
+                    if code == 0 { pool_put(POOL_STATE, 1) } else { pool_lost(code) }
+                }
+                pool_unlock()
+                if code == 0 { pool_give(gen, h) }
+            }
+        }
+    }
+    free_bytes(out, 128)
+}
+
+// Signs in and fills the pool. 0 done, else a code for pool_says.
+@capabilities(ffi, net)
+fn pool_open(limit_ms: i64) -> i64 {
+    pool_lock()
+    let gen = pool_get(POOL_GEN)
+    pool_unlock()
+    let mut limit = limit_ms
+    if limit <= 0 { limit = POOL_SIGNIN_MS }
+    let (code, h) = pool_dial(limit)
+    pool_lock()
+    if gen != pool_get(POOL_GEN) {
+        pool_unlock()
+        if h > 0 { kryos_tls_close(h) }
+        return -7
+    }
+    if code == 0 {
+        pool_put(POOL_STATE, 1)
+    } else {
+        pool_lost(code)
+    }
+    pool_put(POOL_TICK, mem_ms())
+    let keeper = pool_get(POOL_KEEPER) != gen
+    pool_put(POOL_KEEPER, gen)
+    pool_unlock()
+    if code == 0 {
+        pool_give(gen, h)
+    } else {
+        pool_drop_ready()
+    }
+    if keeper { spawn pool_keep(gen) }
+    if code == 0 { pool_refill(gen) }
+    return code
+}
+
+// From the last welcome: (flags, prefix bits).
+@capabilities(ffi, net)
+fn pool_hello(prefix_out: i64, public4_out: i64) -> (i64, i64) {
+    pool_lock()
+    addr_copy(prefix_out, POOL + POOL_PREFIX)
+    addr_copy(public4_out, POOL + POOL_PUBLIC4)
+    let flags = pool_get(POOL_FLAGS)
+    let bits = pool_get(POOL_BITS)
+    pool_unlock()
+    return (flags, bits)
+}
+
+// A new connection for a request that found none ready, or 0 when the tunnel
+// is down. Waits at the gate, and takes a ready one if it shows up first.
+@capabilities(ffi, net)
+fn pool_fresh(gen: i64, ready_too: bool) -> i64 {
+    let deadline = mem_ms() + POOL_SIGNIN_MS
+    let mut wait = 2
+    while mem_ms() < deadline {
+        pool_lock()
+        if gen != pool_get(POOL_GEN) or pool_get(POOL_STATE) != 1 {
+            pool_unlock()
+            return 0
+        }
+        let making = pool_get(POOL_MAKING)
+        let go = making < POOL_GATE
+        if go { pool_put(POOL_MAKING, making + 1) }
+        pool_unlock()
+        if go {
+            let (code, h) = pool_make(gen)
+            return h
+        }
+        sleep(wait)
+        if wait < 20 { wait = wait + 2 }
+        if ready_too {
+            let h = pool_take()
+            if h > 0 { return h }
+        }
+    }
+    return 0
+}
+
+// Sends the request and reads the reply. The status, or -1 when the connection
+// is of no use any more.
+@capabilities(ffi, net)
+fn pool_ask(h: i64, req: i64, n: i64, reply: i64, local_out: i64) -> i64 {
+    if kryos_tls_send(h, req, n) != n { return -1 }
+    if pool_read(h, reply, wire_reply_size(), mem_ms() + POOL_REPLY_MS) < 0 { return -1 }
+    return wire_reply_read(reply, local_out)
+}
+
+// (status, handle). Status as in the protocol, 8 the tunnel is down. With
+// status 0 the TLS handle belongs to the caller.
+@capabilities(ffi, net)
+fn pool_request(kind: i64, exit: i64, family: i64, host: str, port: i64, local_out: i64) -> (i64, i64) {
+    let buf = mem_new(320)
+    let n = wire_request(buf, kind, exit, family, host, port)
+    if n < 0 {
+        free_bytes(buf, 320)
+        return (7, 0)
+    }
+    pool_lock()
+    let gen = pool_get(POOL_GEN)
+    let state = pool_get(POOL_STATE)
+    let server = pool_get(POOL_SERVER)
+    pool_unlock()
+    let mut status = 8
+    let mut h = 0
+    if state == 1 {
+        h = pool_take()
+        let mut was_ready = h > 0
+        if h == 0 {
+            pool_lock()
+            let mut want = pool_get(POOL_WANT) + 2
+            if want > 16 { want = 16 }
+            pool_put(POOL_WANT, want)
+            pool_put(POOL_EMPTY, mem_ms())
+            pool_unlock()
+            h = pool_fresh(gen, true)
+        }
+        pool_refill(gen)
+        if h > 0 {
+            let mut got = pool_ask(h, buf, n, buf + 288, local_out)
+            if got < 0 {
+                kryos_tls_close(h)
+                h = 0
+                // dead without us seeing it (restart, sleep): its age mates are
+                // too, so replace it once with a new one
+                if was_ready {
+                    pool_drop_ready()
+                    h = pool_fresh(gen, false)
+                    if h > 0 {
+                        got = pool_ask(h, buf, n, buf + 288, local_out)
+                        if got < 0 {
+                            kryos_tls_close(h)
+                            h = 0
+                        }
+                    }
+                }
+            }
+            if got >= 0 { status = got }
+        }
+    }
+    free_bytes(buf, 320)
+    // the server was changed while we asked the old one
+    if status == 0 and pool_server() != server {
+        kryos_tls_close(h)
+        return (8, 0)
+    }
+    if status != 0 and h > 0 {
+        pool_give(gen, h)
+        h = 0
+    }
+    return (status, h)
+}
+
+// Round trip in ms on a connection of its own, -1 no answer.
+@capabilities(ffi, net)
+fn pool_ping(limit_ms: i64) -> i64 {
+    pool_lock()
+    let gen = pool_get(POOL_GEN)
+    let state = pool_get(POOL_STATE)
+    let mut h = pool_get(POOL_PING)
+    pool_put(POOL_PING, 0)
+    pool_unlock()
+    // stopped, or refused: there is nothing to measure
+    if state == 0 or state == 3 {
+        if h > 0 { kryos_tls_close(h) }
+        return -1
+    }
+    let buf = mem_new(64)
+    let at = mem_new(16)
+    let deadline = mem_ms() + limit_ms
+    let mut ms = -1
+    let mut tries = 0
+    while ms < 0 and tries < 2 {
+        tries = tries + 1
+        let kept = h > 0
+        if not kept {
+            let left = deadline - mem_ms()
+            if left <= 0 { break }
+            let (code, got) = pool_dial(left)
+            h = got
+        }
+        if h <= 0 { break }
+        let n = wire_request(buf, 3, 0, 0, "", 0)
+        let t0 = mem_ms()
+        if kryos_tls_send(h, buf, n) == n and pool_read(h, buf, wire_reply_size(), deadline) > 0 and wire_reply_read(buf, at) == 0 {
+            ms = mem_ms() - t0
+        } else {
+            kryos_tls_close(h)
+            h = 0
+            if not kept { break }
+        }
+    }
+    free_bytes(buf, 64)
+    free_bytes(at, 16)
+    pool_lock()
+    if ms >= 0 and gen == pool_get(POOL_GEN) {
+        if pool_get(POOL_STATE) == 2 { pool_put(POOL_STATE, 1) }
+        pool_put(POOL_OKAT, mem_ms())
+        if pool_get(POOL_PING) == 0 {
+            pool_put(POOL_PING, h)
+            h = 0
+        }
+    }
+    pool_unlock()
+    if h > 0 { kryos_tls_close(h) }
+    return ms
+}

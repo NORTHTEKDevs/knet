@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// What the packet process can and cannot do after it gave its rights up: the
+// same two calls, then tries. One line each, "<what> <before> <after>".
+//
+//   probe.exe <name of a library that lies beside it only>
+use mem
+use pump
+use win
+use std::ffi::{open, sym, call1, call3, cstr}
+
+@capabilities(all)
+fn child() -> bool {
+    let windir = env_get("SystemRoot")
+    let p = win_start(windir + "\\System32\\cmd.exe", ["/c", "exit"])
+    if p.handle == 0 { return false }
+    win_wait(p.handle, 5000)
+    win_close(p.handle)
+    return true
+}
+
+@capabilities(all)
+fn planted(name: str) -> bool {
+    let k = open("kernel32.dll")
+    let w = win_wide(name)
+    let h = call1(sym(k, "LoadLibraryW"), w)
+    win_wfree(w)
+    if h == 0 { return false }
+    call1(sym(k, "FreeLibrary"), h)
+    return true
+}
+
+@capabilities(all)
+fn socket_works() -> bool {
+    let ws = open("ws2_32.dll")
+    let tmp = mem_new(512)
+    call3(sym(ws, "WSAStartup"), 514, tmp, 0)
+    free_bytes(tmp, 512)
+    let s = call3(sym(ws, "socket"), 2, 1, 6)
+    if s == -1 or s == 0 { return false }
+    call1(sym(ws, "closesocket"), s)
+    return true
+}
+
+@capabilities(all)
+fn main() {
+    let name = args()[1]
+    let c1 = child()
+    let p1 = planted(name)
+    pump_dlls()
+    pump_harden()
+    println("child " + to_string(c1) + " " + to_string(child()))
+    println("planted " + to_string(p1) + " " + to_string(planted(name)))
+    // a system library that was not loaded yet
+    println("system " + to_string(planted("userenv.dll")))
+    println("socket " + to_string(socket_works()))
+    exit(0)
+}

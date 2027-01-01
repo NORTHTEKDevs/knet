@@ -1,0 +1,799 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Settings, servers and rules: held in memory for all threads and kept in
+// config.json in the data folder.
+use mem
+use win
+use addr
+use json
+use rules
+use stats
+use std::utf8::{is_valid}
+use std::ffi::{read_i64, write_i64, call1, call3}
+
+extern {
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, buf_len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+}
+
+// The block: numbers at index 0..31, texts after 256, then 18 server rows.
+// Row 0..17: used 0, port 8, flags 16, bits 24, latency 32, last_ok 40, kind 48,
+// added 56, id 64 (40), name 104 (216), host 320 (272), pin 592 (80), prefix 672 (72),
+// protected token 744 (1056), last addresses that worked 1800 (400).
+// Kinds: 0 a rented server, 1 the practice server, 2 a file of another VPN service,
+// 3 the free servers (one row for all of them; free.kry knows which there are).
+// A file: 1 WireGuard or 2 OpenVPN 2200, the port of its server 2208, how often it
+// was given since knet started 2216, how often its server refused it in a row 2224,
+// and until when it is left alone for that 2232 (core.kry). Its text is in ways\<id>
+// (cfg_way_save).
+// Numbers 28 and 29 are the tracker list's, 30 "the trial ran out", 31 "the file could
+// not be read: do not save".
+let CFG_ROW = 2240
+let CFG_ROWS = 18
+let CFG: i64 = mem_new(8192 + 18 * 2240)
+let CFG_LOCK: i64 = lock_new()
+let CFG_SAVE: i64 = lock_new()
+// the known networks (nets.kry): the salt at 0, their hashes at 64
+let CFG_NETS: i64 = mem_new(4096)
+
+// Settings in the order of the names; the number is the index in the block.
+@capabilities(all)
+fn cfg_names() -> [str] {
+    return ["mode", "server", "choice", "minutes", "only_generated", "close_on_new", "proxy_port", "lan", "kill_switch", "block_quic", "dns", "start_with_windows", "connect_on_start", "keep_running", "check_address", "laptop_addresses", "try_first", "auto_on", "auto_next", "country", "volunteers", "move_minutes", "riseup"]
+}
+
+// What the window calls each one, for the sentences.
+@capabilities(all)
+fn cfg_label(i: i64) -> str {
+    return ["What goes through knet", "The server", "When addresses change", "Minutes between changes", "Only made-up addresses", "Close connections on a new address", "The port", "Home network", "Kill switch", "Block QUIC", "Who looks up names", "Start when you sign in", "Turn on when it starts", "Keep running", "Check what sites see", "Spare addresses", "The first time, try it for a minute", "Turn on when the network is new", "Use another country when one does not answer", "The country", "Servers of volunteers", "Minutes until another free server", "Riseup's servers"][i]
+}
+
+// 0 one of a list, 1 yes or no, 2 a number, 3 name server, 4 server, 5 country
+@capabilities(all)
+fn cfg_type(i: i64) -> i64 {
+    if i == 0 or i == 2 or i == 7 { return 0 }
+    if i == 1 { return 4 }
+    if i == 10 { return 3 }
+    if i == 3 or i == 6 or i == 15 or i == 21 { return 2 }
+    if i == 19 { return 5 }
+    return 1
+}
+
+@capabilities(all)
+fn cfg_list(i: i64) -> [str] {
+    if i == 0 { return ["apps", "browsers", "everything"] }
+    if i == 2 { return ["server", "fixed", "site", "timer", "connection"] }
+    return ["block", "direct"]
+}
+
+@capabilities(all)
+fn cfg_num(i: i64) -> i64 { return read_i64(CFG + i * 8) }
+@capabilities(all)
+fn cfg_put(i: i64, v: i64) { write_i64(CFG + i * 8, v) }
+
+@capabilities(all)
+fn cfg_text(at: i64) -> str {
+    let l = CFG_LOCK
+    lock_take(l)
+    let s = text_get(CFG + at)
+    lock_give(l)
+    return s
+}
+
+@capabilities(all)
+fn cfg_set_text(at: i64, room: i64, s: str) {
+    let l = CFG_LOCK
+    lock_take(l)
+    text_put(CFG + at, room, s)
+    lock_give(l)
+}
+
+// Text places: data folder, program folder, test folder ("" without one).
+@capabilities(all)
+fn cfg_at_server() -> i64 { return 256 }
+@capabilities(all)
+fn cfg_at_dns() -> i64 { return 336 }
+@capabilities(all)
+fn cfg_at_country() -> i64 { return 408 }
+@capabilities(all)
+fn cfg_at_dir() -> i64 { return 512 }
+@capabilities(all)
+fn cfg_at_program() -> i64 { return 1600 }
+@capabilities(all)
+fn cfg_at_test() -> i64 { return 2700 }
+
+@capabilities(all)
+fn cfg_dir() -> str { return cfg_text(cfg_at_dir()) }
+@capabilities(all)
+fn cfg_program() -> str { return cfg_text(cfg_at_program()) }
+@capabilities(all)
+fn cfg_testing() -> bool { return len(cfg_text(cfg_at_test())) > 0 }
+@capabilities(all)
+fn cfg_server_id() -> str { return cfg_text(cfg_at_server()) }
+@capabilities(all)
+fn cfg_dns() -> str { return cfg_text(cfg_at_dns()) }
+// The country the free servers are to be in: two capital letters, "" the fastest.
+@capabilities(all)
+fn cfg_country() -> str { return cfg_text(cfg_at_country()) }
+
+// With KNET_TEST nothing outside HKCU\Software\knet-test is written. The part
+// after that is KNET_TEST_KEY (letters, digits, -), so that tests started from
+// different folders do not meet; "app" without it.
+@capabilities(all)
+fn cfg_test_key(last: str) -> str {
+    let name = env_get("KNET_TEST_KEY")
+    let mut good = len(name) > 0 and len(name) <= 40
+    for i in 0..len(name) {
+        let c = byte_at(name, i)
+        if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45) { good = false }
+    }
+    return "Software\\knet-test\\" + (if good { name } else { "app" }) + "\\" + last
+}
+@capabilities(all)
+fn cfg_inet_key() -> str { return if cfg_testing() { cfg_test_key("Internet") } else { "" } }
+@capabilities(all)
+fn cfg_run_key() -> str { return if cfg_testing() { cfg_test_key("Run") } else { win_run_key() } }
+@capabilities(all)
+fn cfg_runonce_key() -> str { return if cfg_testing() { cfg_test_key("RunOnce") } else { win_runonce_key() } }
+
+// --- files -------------------------------------------------------------------
+
+// Another program (a backup, a virus scanner) may hold a file for a moment.
+@capabilities(all)
+fn cfg_opens(path: str) -> bool {
+    let mut tries = 0
+    while tries < 30 {
+        let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+        if fd >= 0 {
+            kryos_file_close(fd)
+            return true
+        }
+        tries = tries + 1
+        sleep(100)
+    }
+    return false
+}
+
+// The text of a file, "" when it is missing, too large or not UTF-8. file_read
+// would end the program on such a file.
+@capabilities(all)
+fn cfg_read_file(path: str) -> str {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 { return "" }
+    let room = 1048576
+    let buf = alloc(room)
+    let mut n = 0
+    while n < room {
+        let got = kryos_file_read(fd, buf + n, room - n)
+        if got <= 0 { break }
+        n = n + got
+    }
+    kryos_file_close(fd)
+    let mut s = ""
+    if n < room { s = buf_to_str(buf, n) }
+    free_bytes(buf, room)
+    if not is_valid(s) { return "" }
+    return s
+}
+
+// MoveFileExW, replacing what is there.
+@capabilities(all)
+fn cfg_move(from: str, to: str) -> bool {
+    let a = win_wide(from)
+    let b = win_wide(to)
+    let ok = win_u32(call3(win_fn(110, "kernel32.dll", "MoveFileExW"), a, b, 9))
+    win_wfree(a)
+    win_wfree(b)
+    return ok != 0
+}
+
+@capabilities(all)
+fn cfg_delete(path: str) {
+    let w = win_wide(path)
+    call1(win_fn(111, "kernel32.dll", "DeleteFileW"), w)
+    win_wfree(w)
+}
+
+// Written next to it first, so a crash never leaves half a file.
+@capabilities(all)
+fn cfg_write_file(path: str, content: str) -> bool {
+    let tmp = path + "." + to_string(win_own_pid()) + ".new"
+    if file_write(tmp, content) != 0 { return false }
+    let mut tries = 0
+    while not cfg_move(tmp, path) {
+        tries = tries + 1
+        if tries >= 20 {
+            cfg_delete(tmp)
+            return false
+        }
+        sleep(25)
+    }
+    return true
+}
+
+// --- servers -----------------------------------------------------------------
+
+@capabilities(all)
+fn cfg_row(i: i64) -> i64 { return CFG + 8192 + i * CFG_ROW }
+
+@capabilities(all)
+fn cfg_row_text(i: i64, at: i64) -> str {
+    let l = CFG_LOCK
+    lock_take(l)
+    let s = text_get(cfg_row(i) + at)
+    lock_give(l)
+    return s
+}
+@capabilities(all)
+fn cfg_row_set(i: i64, at: i64, room: i64, s: str) {
+    let l = CFG_LOCK
+    lock_take(l)
+    text_put(cfg_row(i) + at, room, s)
+    lock_give(l)
+}
+@capabilities(all)
+fn cfg_row_num(i: i64, at: i64) -> i64 { return read_i64(cfg_row(i) + at) }
+@capabilities(all)
+fn cfg_row_put(i: i64, at: i64, v: i64) { write_i64(cfg_row(i) + at, v) }
+
+// A row never moves: the worker may be reading the chosen one while another
+// server is added or removed. Place 56 says in which order they came.
+@capabilities(all)
+fn cfg_used(i: i64) -> bool { return cfg_row_num(i, 0) != 0 }
+
+@capabilities(all)
+fn cfg_find(id: str) -> i64 {
+    let mut i = 0
+    while i < CFG_ROWS {
+        if cfg_used(i) and cfg_row_text(i, 64) == id { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+@capabilities(all)
+fn cfg_practice(i: i64) -> bool { return cfg_row_num(i, 48) == 1 }
+
+// A server of another VPN service, reached by its WireGuard or OpenVPN file.
+@capabilities(all)
+fn cfg_way(i: i64) -> bool { return cfg_row_num(i, 48) == 2 }
+
+@capabilities(all)
+fn cfg_free(i: i64) -> bool { return cfg_row_num(i, 48) == 3 }
+
+// A server the user has knet's own server on.
+@capabilities(all)
+fn cfg_rented(i: i64) -> bool { return cfg_row_num(i, 48) == 0 }
+
+// The rows for the screen: the free servers, then newest first, the practice
+// server last.
+@capabilities(all)
+fn cfg_order() -> [i64] {
+    let mut list = [-1]
+    let free = cfg_find("free")
+    if free >= 0 { list = push(list, free) }
+    let mut below = 9223372036854775807
+    loop {
+        let mut best = -1
+        let mut i = 0
+        while i < CFG_ROWS {
+            if cfg_used(i) and (cfg_rented(i) or cfg_way(i)) and cfg_row_num(i, 56) < below and (best < 0 or cfg_row_num(i, 56) > cfg_row_num(best, 56)) { best = i }
+            i = i + 1
+        }
+        if best < 0 { break }
+        list = push(list, best)
+        below = cfg_row_num(best, 56)
+    }
+    let laptop = cfg_find("laptop")
+    if laptop >= 0 { list = push(list, laptop) }
+    let mut out: [i64] = []
+    let mut k = 1
+    while k < len(list) {
+        out = push(out, list[k])
+        k = k + 1
+    }
+    return out
+}
+
+// An empty row for a new server, or -1 when 16 are there already.
+@capabilities(all)
+fn cfg_insert() -> i64 {
+    let mut free = -1
+    let mut newest = 0
+    let mut i = CFG_ROWS - 1
+    while i >= 0 {
+        if not cfg_used(i) { free = i }
+        elif cfg_row_num(i, 56) > newest { newest = cfg_row_num(i, 56) }
+        i = i - 1
+    }
+    if free < 0 { return -1 }
+    let l = CFG_LOCK
+    lock_take(l)
+    mem_zero(cfg_row(free), CFG_ROW)
+    write_i64(cfg_row(free) + 32, -1)
+    write_i64(cfg_row(free) + 56, newest + 1)
+    write_i64(cfg_row(free), 1)
+    lock_give(l)
+    return free
+}
+
+@capabilities(all)
+fn cfg_remove(i: i64) {
+    let l = CFG_LOCK
+    lock_take(l)
+    mem_zero(cfg_row(i), CFG_ROW)
+    lock_give(l)
+}
+
+// The two that are always there: the practice server and the free servers.
+@capabilities(all)
+fn cfg_add_own() {
+    if cfg_find("laptop") < 0 { cfg_add("laptop", 1, "This PC", "127.0.0.1") }
+    if cfg_find("free") < 0 { cfg_add("free", 3, "Free servers", "") }
+}
+
+@capabilities(all)
+fn cfg_add(id: str, kind: i64, name: str, host: str) {
+    let i = cfg_insert()
+    if i < 0 { return }
+    cfg_row_put(i, 16, 4)
+    cfg_row_put(i, 48, kind)
+    cfg_row_set(i, 64, 40, id)
+    cfg_row_set(i, 104, 216, name)
+    cfg_row_set(i, 320, 272, host)
+}
+
+// --- the files of other VPN services -----------------------------------------
+//
+// One for each in ways\, protected by Windows for this user: the text with its
+// key, and the user name and password when it needs them. They are too long for
+// a line in config.json.
+
+// "" for an id knet did not make: it is part of a path.
+@capabilities(all)
+fn cfg_way_file(id: str) -> str {
+    let mut good = len(id) > 0 and len(id) <= 30
+    let mut i = 0
+    while good and i < len(id) {
+        let c = byte_at(id, i)
+        good = (c >= 48 and c <= 57) or (c >= 97 and c <= 122)
+        i = i + 1
+    }
+    return if good { cfg_dir() + "\\ways\\" + id } else { "" }
+}
+
+@capabilities(all)
+fn cfg_way_save(id: str, text: str, user: str, pass: str) -> bool {
+    let path = cfg_way_file(id)
+    if path == "" { return false }
+    create_dir(cfg_dir() + "\\ways")
+    let w = json_new()
+    json_obj(w)
+    json_kstr(w, "text", text)
+    json_kstr(w, "user", user)
+    json_kstr(w, "pass", pass)
+    json_obj_end(w)
+    let kept = win_protect(json_take(w))
+    return kept != "" and cfg_write_file(path, kept)
+}
+
+// (text, user, password); the text is "" when it cannot be read any more.
+@capabilities(all)
+fn cfg_way_read(id: str) -> (str, str, str) {
+    let path = cfg_way_file(id)
+    let d = if path == "" { 0 } else { json_read(win_unprotect(cfg_read_file(path))) }
+    if d == 0 { return ("", "", "") }
+    let text = json_text(d, json_get(d, 0, "text"))
+    let user = json_text(d, json_get(d, 0, "user"))
+    let pass = json_text(d, json_get(d, 0, "pass"))
+    json_done(d)
+    return (text, user, pass)
+}
+
+@capabilities(all)
+fn cfg_way_forget(id: str) {
+    let path = cfg_way_file(id)
+    if path != "" { cfg_delete(path) }
+}
+
+// --- settings ----------------------------------------------------------------
+
+@capabilities(all)
+fn cfg_defaults() {
+    mem_zero(CFG, 512)
+    cfg_put(0, 1)
+    cfg_put(2, 2)
+    cfg_put(3, 10)
+    cfg_put(6, 1080)
+    cfg_put(7, 1)
+    cfg_put(8, 1)
+    cfg_put(9, 1)
+    cfg_put(13, 1)
+    cfg_put(14, 1)
+    cfg_put(16, 1)
+    cfg_put(18, 1)
+    // tracker blocking on, and when its list was last updated
+    cfg_put(28, 1)
+    cfg_set_text(cfg_at_server(), 72, "free")
+    cfg_set_text(cfg_at_dns(), 72, "server")
+    mem_zero(CFG_NETS, 4096)
+}
+
+@capabilities(all)
+fn cfg_net_text(at: i64) -> str {
+    let l = CFG_LOCK
+    lock_take(l)
+    let s = text_get(CFG_NETS + at)
+    lock_give(l)
+    return s
+}
+
+@capabilities(all)
+fn cfg_net_set(at: i64, room: i64, s: str) {
+    let l = CFG_LOCK
+    lock_take(l)
+    text_put(CFG_NETS + at, room, s)
+    lock_give(l)
+}
+
+@capabilities(all)
+fn cfg_place(list: [str], s: str) -> i64 {
+    let mut i = 0
+    while i < len(list) {
+        if list[i] == s { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+@capabilities(all)
+fn cfg_is_address(s: str) -> bool {
+    let A = mem_new(16)
+    let ok = addr_read(s, A) and not addr_none(A)
+    free_bytes(A, 16)
+    return ok
+}
+
+// Two capital letters. Whether there is a server is free.kry's business.
+@capabilities(all)
+fn cfg_is_country(s: str) -> bool {
+    if len(s) != 2 { return false }
+    let a = byte_at(s, 0)
+    let b = byte_at(s, 1)
+    return a >= 65 and a <= 90 and b >= 65 and b <= 90
+}
+
+// "" when the value is right for setting i, else a sentence for the screen.
+@capabilities(all)
+fn cfg_check(i: i64, d: i64, node: i64) -> str {
+    let t = cfg_type(i)
+    let kind = json_kind(d, node)
+    let name = cfg_label(i)
+    if t == 1 {
+        if kind != 1 { return name + " must be on or off." }
+        return ""
+    }
+    if t == 2 {
+        let low = if i == 6 { 1024 } elif i == 3 { 1 } else { 0 }
+        let high = if i == 6 { 65535 } elif i == 3 { 1440 } else { 64 }
+        let v = if kind == 3 { json_int(d, node, -1) } else { -1 }
+        if i == 21 and v != 0 and v != 10 and v != 30 and v != 60 { return name + " must be 10, 30 or 60, or 0 for never." }
+        if v < low or v > high { return name + " must be a number from " + to_string(low) + " to " + to_string(high) + "." }
+        return ""
+    }
+    if kind != 5 { return name + " must be text." }
+    let s = json_text(d, node)
+    if t == 0 and cfg_place(cfg_list(i), s) < 0 { return "That is not one of the choices for " + name + "." }
+    if t == 3 and s != "server" and (len(s) > 60 or not cfg_is_address(s)) { return "That is not an address. Use numbers like 9.9.9.9." }
+    if t == 4 and (len(s) > 30 or cfg_find(s) < 0) { return "There is no such server." }
+    if t == 5 and s != "" and not cfg_is_country(s) { return "That is not a country knet knows." }
+    return ""
+}
+
+// Only after cfg_check said "".
+@capabilities(all)
+fn cfg_apply(i: i64, d: i64, node: i64) {
+    let t = cfg_type(i)
+    if t == 0 {
+        cfg_put(i, cfg_place(cfg_list(i), json_text(d, node)))
+    } elif t == 1 {
+        cfg_put(i, if json_flag(d, node, false) { 1 } else { 0 })
+    } elif t == 2 {
+        cfg_put(i, json_int(d, node, 0))
+    } elif t == 3 {
+        cfg_set_text(cfg_at_dns(), 72, json_text(d, node))
+    } elif t == 5 {
+        cfg_set_text(cfg_at_country(), 16, json_text(d, node))
+    } else {
+        cfg_set_text(cfg_at_server(), 72, json_text(d, node))
+    }
+}
+
+@capabilities(all)
+fn cfg_value(w: i64, i: i64) {
+    let t = cfg_type(i)
+    json_key(w, cfg_names()[i])
+    if t == 0 { json_str(w, cfg_list(i)[cfg_num(i)]) }
+    elif t == 1 { json_bool(w, cfg_num(i) != 0) }
+    elif t == 2 { json_num(w, cfg_num(i)) }
+    elif t == 3 { json_str(w, cfg_dns()) }
+    elif t == 5 { json_str(w, cfg_country()) }
+    else { json_str(w, cfg_server_id()) }
+}
+
+@capabilities(all)
+fn cfg_settings_json(w: i64) {
+    json_obj(w)
+    let mut i = 0
+    while i < len(cfg_names()) {
+        cfg_value(w, i)
+        i = i + 1
+    }
+    json_obj_end(w)
+}
+
+// --- the file ----------------------------------------------------------------
+
+// One object to a line, so that each is read on its own: the reader takes at
+// most 1,024 values at once and 512 rules are more than that.
+@capabilities(all)
+fn cfg_save() -> bool {
+    if cfg_num(31) != 0 {
+        event_add(3, "Not saved: the settings file could not be opened when knet started, and it is left as it is. Quit knet and start it again.")
+        return false
+    }
+    let l = CFG_SAVE
+    lock_take(l)
+    let mut w = json_new()
+    cfg_settings_json(w)
+    let mut lines = ["{{", "\"settings\":" + json_take(w) + ",", "\"trackers_on\":" + to_string(cfg_num(28)) + ",", "\"trackers_updated\":" + to_string(cfg_num(29)) + ",", "\"ran_out\":" + to_string(cfg_num(30)) + ","]
+    // one line each, so that the program from before reads past them
+    if cfg_net_text(0) != "" {
+        w = json_new()
+        json_str(w, cfg_net_text(0))
+        lines = push(lines, "\"net_salt\":" + json_take(w) + ",")
+        w = json_new()
+        json_str(w, cfg_net_text(64))
+        lines = push(lines, "\"networks\":" + json_take(w) + ",")
+    }
+    lines = push(lines, "\"servers\":[")
+    let order = cfg_order()
+    let n = len(order)
+    let mut place = 0
+    while place < n {
+        let i = order[place]
+        w = json_new()
+        json_obj(w)
+        json_kstr(w, "id", cfg_row_text(i, 64))
+        json_kstr(w, "name", cfg_row_text(i, 104))
+        json_kstr(w, "host", cfg_row_text(i, 320))
+        json_knum(w, "port", cfg_row_num(i, 8))
+        json_knum(w, "flags", cfg_row_num(i, 16))
+        json_knum(w, "bits", cfg_row_num(i, 24))
+        json_knum(w, "latency", cfg_row_num(i, 32))
+        json_knum(w, "last_ok", cfg_row_num(i, 40))
+        json_knum(w, "added", cfg_row_num(i, 56))
+        json_kstr(w, "pin", cfg_row_text(i, 592))
+        json_kstr(w, "prefix", cfg_row_text(i, 672))
+        json_kstr(w, "token", cfg_row_text(i, 744))
+        json_kstr(w, "last", cfg_row_text(i, 1800))
+        if cfg_way(i) {
+            json_knum(w, "way", cfg_row_num(i, 2200))
+            json_knum(w, "way_port", cfg_row_num(i, 2208))
+        }
+        json_obj_end(w)
+        lines = push(lines, json_take(w) + (if place < n - 1 { "," } else { "" }))
+        place = place + 1
+    }
+    lines = push(lines, "],")
+    lines = push(lines, "\"rules\":[")
+    let mut rows = [""]
+    let mut k = 0
+    loop {
+        let (id, kind, match_text, action, hits) = rule_at(k)
+        if id == 0 { break }
+        w = json_new()
+        json_obj(w)
+        json_knum(w, "kind", kind)
+        json_kstr(w, "match", match_text)
+        json_knum(w, "action", action)
+        json_obj_end(w)
+        rows = push(rows, json_take(w))
+        k = k + 1
+    }
+    let mut r = 1
+    while r < len(rows) {
+        lines = push(lines, rows[r] + (if r < len(rows) - 1 { "," } else { "" }))
+        r = r + 1
+    }
+    lines = push(lines, "]")
+    lines = push(lines, "}}\n")
+    let ok = cfg_write_file(cfg_dir() + "\\config.json", lines.join("\n"))
+    lock_give(l)
+    if not ok { event_add(3, "The settings could not be saved. Check that the disk is not full.") }
+    return ok
+}
+
+@capabilities(all)
+fn cfg_load_text(d: i64, key: str, row: i64, at: i64, room: i64) {
+    let node = json_get(d, 0, key)
+    if node >= 0 and json_kind(d, node) == 5 { cfg_row_set(row, at, room, json_text(d, node)) }
+}
+
+@capabilities(all)
+fn cfg_load_num(d: i64, key: str, fallback: i64) -> i64 {
+    let node = json_get(d, 0, key)
+    return if node >= 0 and json_kind(d, node) == 3 { json_int(d, node, fallback) } else { fallback }
+}
+
+@capabilities(all)
+fn cfg_spare() -> i64 {
+    let mut n = 0
+    let mut i = 0
+    while i < CFG_ROWS {
+        if not cfg_used(i) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// A server line. Anything doubtful is left out, not guessed.
+@capabilities(all)
+fn cfg_load_server(d: i64) {
+    let id_node = json_get(d, 0, "id")
+    if id_node < 0 or json_kind(d, id_node) != 5 { return }
+    let id = json_text(d, id_node)
+    if len(id) < 1 or len(id) > 30 or cfg_find(id) >= 0 { return }
+    let row = cfg_insert()
+    if row < 0 { return }
+    // the two that are always there must still fit
+    let own = id == "laptop" or id == "free"
+    let missing = (if cfg_find("laptop") < 0 { 1 } else { 0 }) + (if cfg_find("free") < 0 { 1 } else { 0 })
+    if not own and cfg_spare() < missing {
+        cfg_remove(row)
+        return
+    }
+    cfg_row_set(row, 64, 40, id)
+    cfg_load_text(d, "name", row, 104, 216)
+    cfg_load_text(d, "host", row, 320, 272)
+    cfg_load_text(d, "pin", row, 592, 80)
+    cfg_load_text(d, "prefix", row, 672, 72)
+    cfg_load_text(d, "token", row, 744, 1056)
+    cfg_load_text(d, "last", row, 1800, 400)
+    cfg_row_put(row, 8, cfg_load_num(d, "port", 0))
+    cfg_row_put(row, 16, cfg_load_num(d, "flags", 0))
+    cfg_row_put(row, 24, cfg_load_num(d, "bits", 0))
+    cfg_row_put(row, 32, cfg_load_num(d, "latency", -1))
+    cfg_row_put(row, 40, cfg_load_num(d, "last_ok", 0))
+    let way = cfg_load_num(d, "way", 0)
+    if way == 1 or way == 2 {
+        cfg_row_put(row, 2200, way)
+        cfg_row_put(row, 2208, cfg_load_num(d, "way_port", 0))
+    }
+    cfg_row_put(row, 48, if id == "laptop" { 1 } elif id == "free" { 3 } elif way == 1 or way == 2 { 2 } else { 0 })
+    cfg_row_put(row, 56, cfg_load_num(d, "added", 1))
+}
+
+@capabilities(all)
+fn cfg_load_settings(d: i64) {
+    let names = cfg_names()
+    let mut i = 0
+    while i < len(names) {
+        let node = json_get(d, 0, names[i])
+        // the server is checked at the end, when the servers are known
+        if node >= 0 {
+            if i == 1 {
+                if json_kind(d, node) == 5 and len(json_text(d, node)) <= 30 { cfg_apply(i, d, node) }
+            } elif cfg_check(i, d, node) == "" {
+                cfg_apply(i, d, node)
+            }
+        }
+        i = i + 1
+    }
+}
+
+@capabilities(all)
+fn cfg_load_net(d: i64, key: str, at: i64, room: i64) {
+    let node = json_get(d, 0, key)
+    if node >= 0 and json_kind(d, node) == 5 { cfg_net_set(at, room, json_text(d, node)) }
+}
+
+// False when the text is not a file knet wrote.
+@capabilities(all)
+fn cfg_parse(content: str) -> bool {
+    let mut section = 0
+    let mut opened = false
+    let mut closed = false
+    for raw in content.split("\n") {
+        let mut line = raw.trim()
+        if line.ends_with(",") { line = substr(line, 0, len(line) - 1) }
+        if line == "" { continue }
+        if closed { return false }
+        if not opened {
+            if line != "{{" { return false }
+            opened = true
+        } elif line == "}}" and section == 0 {
+            closed = true
+        } elif line == "\"servers\":[" { section = 1 }
+        elif line == "\"rules\":[" { section = 2 }
+        elif line == "]" { section = 0 }
+        elif line == "\"servers\":[]" or line == "\"rules\":[]" { section = 0 }
+        else {
+            let mut body = line
+            if section == 0 {
+                if line.starts_with("\"settings\":") { body = substr(line, 11, len(line)) }
+                else { body = "{{" + line + "}}" }
+            }
+            let d = json_read(body)
+            if d == 0 or json_kind(d, 0) != 7 {
+                json_done(d)
+                return false
+            }
+            if section == 1 {
+                cfg_load_server(d)
+            } elif section == 2 {
+                let m = json_get(d, 0, "match")
+                if m >= 0 and json_kind(d, m) == 5 { rule_add(cfg_load_num(d, "kind", 0), json_text(d, m), cfg_load_num(d, "action", 0)) }
+            } elif line.starts_with("\"settings\":") {
+                cfg_load_settings(d)
+            } else {
+                cfg_put(28, if cfg_load_num(d, "trackers_on", cfg_num(28)) != 0 { 1 } else { 0 })
+                cfg_put(29, cfg_load_num(d, "trackers_updated", cfg_num(29)))
+                cfg_put(30, cfg_load_num(d, "ran_out", cfg_num(30)))
+                cfg_load_net(d, "net_salt", 0, 64)
+                cfg_load_net(d, "networks", 64, 2200)
+            }
+            json_done(d)
+        }
+    }
+    return closed
+}
+
+@capabilities(all)
+fn cfg_forget_rules() {
+    loop {
+        let (id, kind, match_text, action, hits) = rule_at(0)
+        if id == 0 { break }
+        rule_remove(id)
+    }
+}
+
+@capabilities(all)
+fn cfg_load() {
+    cfg_defaults()
+    let path = cfg_dir() + "\\config.json"
+    if file_exists(path) == 1 {
+        if not cfg_opens(path) {
+            // it may be whole: never saved over
+            cfg_put(31, 1)
+            event_add(3, "The settings file could not be opened, so your servers and settings are missing for now. It is left as it is. Quit knet and start it again.")
+        } elif not cfg_parse(cfg_read_file(path)) {
+            mem_zero(cfg_row(0), CFG_ROWS * CFG_ROW)
+            cfg_forget_rules()
+            cfg_defaults()
+            let mut tries = 0
+            while tries < 30 and not cfg_move(path, cfg_dir() + "\\config.broken.json") {
+                tries = tries + 1
+                sleep(100)
+            }
+            if tries < 30 {
+                event_add(3, "The settings file was damaged. It was set aside and the normal settings are used.")
+            } else {
+                cfg_put(31, 1)
+                event_add(3, "The settings file is damaged and could not be set aside. The normal settings are used and nothing is saved. Quit knet and start it again.")
+            }
+        }
+    }
+    cfg_add_own()
+    if cfg_find(cfg_server_id()) < 0 { cfg_set_text(cfg_at_server(), 72, "free") }
+}
+
+// The folders, once at the start.
+@capabilities(all)
+fn cfg_init(dir: str, program: str, test: str) {
+    create_dir(dir)
+    cfg_set_text(cfg_at_dir(), 1032, dir)
+    cfg_set_text(cfg_at_program(), 1032, program)
+    cfg_set_text(cfg_at_test(), 1032, test)
+}

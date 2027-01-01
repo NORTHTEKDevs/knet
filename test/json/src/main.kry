@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use json
+use std::ffi::{call0, call3, read_i64, write_i32, open, sym}
+
+fn check(name: str, ok: bool) {
+    println((if ok { "ok   " } else { "FAIL " }) + name)
+}
+
+@capabilities(ffi)
+fn pv() -> i64 {
+    let m = mem_new(80)
+    write_i32(m, 80)
+    let k = open("kernel32.dll")
+    let me = call0(sym(k, "GetCurrentProcess"))
+    call3(sym(k, "K32GetProcessMemoryInfo"), me, m, 80)
+    let v = read_i64(m + 72)
+    free_bytes(m, 80)
+    return v
+}
+
+@capabilities(ffi, process, fs)
+fn main() {
+    let a = args()
+    if len(a) > 1 {
+        // One case per line, as hex: say what each became.
+        let cases = file_read(a[1]).split("\n")
+        for line in cases {
+            if line != "" { one_case(line) }
+        }
+        exit(0)
+    }
+
+    let raw = mem_new(256)
+    let mut b = 1
+    while b < 128 { put8(raw + b - 1, b)  b = b + 1 }
+    let all = buf_to_str(raw, 127)
+    put8(raw, 65)  put8(raw + 1, 255)  put8(raw + 2, 195)  put8(raw + 3, 66)
+    let broken = buf_to_str(raw, 4)
+    let aw = json_new()
+    json_arr(aw)
+    json_str(aw, all)
+    json_str(aw, broken)
+    json_str(aw, "é€😀")
+    json_arr_end(aw)
+    file_write(a[0] + ".all.json", json_take(aw))
+
+    let w = json_new()
+    json_obj(w)
+    json_kstr(w, "a", "x\"y\\z\n\r\té😀")
+    json_knum(w, "n", -42)
+    json_kbool(w, "t", true)
+    json_knull(w, "z")
+    json_key(w, "f")
+    json_float(w, 0.5)
+    json_key(w, "l")
+    json_arr(w)
+    json_num(w, 1)
+    json_obj(w)
+    json_obj_end(w)
+    json_arr(w)
+    json_arr_end(w)
+    json_str(w, "")
+    json_arr_end(w)
+    json_obj_end(w)
+    let out = json_take(w)
+    println(out)
+    file_write(a[0] + ".out.json", out)
+
+    let nw = json_new()
+    json_arr(nw)
+    for v in [0, 1, -1, 9, 10, -10, 1234567890, 9223372036854775807, -9223372036854775807, -9223372036854775807 - 1] { json_num(nw, v) }
+    json_arr_end(nw)
+    check("numbers", json_take(nw) == "[0,1,-1,9,10,-10,1234567890,9223372036854775807,-9223372036854775807,-9223372036854775808]")
+
+    let d = json_read("{{\"mode\":\"apps\",\"n\":-7,\"on\":false,\"big\":12345678901234567890,\"f\":1.5,\"names\":[\"a\",\"b\\u00e9\"],\"o\":{{\"x\":true}}}}")
+    check("read", d != 0 and json_count(d, 0) == 7)
+    check("text", json_text(d, json_get(d, 0, "mode")) == "apps")
+    check("int", json_int(d, json_get(d, 0, "n"), 0) == -7)
+    check("flag", not json_flag(d, json_get(d, 0, "on"), true))
+    check("big and fraction are not whole numbers", json_int(d, json_get(d, 0, "big"), 9) == 9 and json_kind(d, json_get(d, 0, "f")) == 4)
+    let names = json_get(d, 0, "names")
+    check("array", json_count(d, names) == 2 and json_text(d, json_at(d, names, 1)) == "bé" and json_at(d, names, 2) == -1)
+    check("nested", json_flag(d, json_get(d, json_get(d, 0, "o"), "x"), false))
+    check("absent", json_get(d, 0, "nope") == -1 and json_text(d, -1) == "" and json_int(d, 9999, 3) == 3 and json_kind(0, 0) == -1)
+    check("name", json_name(d, json_at(d, 0, 0)) == "mode")
+    json_done(d)
+
+    // Big documents must not get slow.
+    let t0 = time_now_millis()
+    let big = json_new()
+    json_arr(big)
+    let mut i = 0
+    while i < 100000 {
+        json_obj(big)
+        json_knum(big, "id", i)
+        json_kstr(big, "program", "browser.exe")
+        json_obj_end(big)
+        i = i + 1
+    }
+    json_arr_end(big)
+    let size = json_len(big)
+    json_free(big)
+    println("100000 objects, " + to_string(size) + " bytes, ms " + to_string(time_now_millis() - t0))
+    check("big is quick", time_now_millis() - t0 < 5000 and size > 3000000)
+
+    let small = "{{\"mode\":\"apps\",\"proxy_port\":1080,\"names\":[\"a\",\"b\"],\"o\":{{\"x\":true}}}}"
+    let t1 = time_now_millis()
+    i = 0
+    while i < 20000 { json_done(json_read(small))  i = i + 1 }
+    println("20000 reads ms " + to_string(time_now_millis() - t1))
+
+    i = 0
+    while i < 2000 { churn(small)  i = i + 1 }
+    // A leak grows in every stretch. The memory manager taking one more piece for itself
+    // does so once, and when it does depends on what else the PC is doing.
+    let mut least = -1
+    for stretch in 0..3 {
+        let m0 = pv()
+        i = 0
+        while i < 40000 { churn(small)  i = i + 1 }
+        let grew = pv() - m0
+        println("40000 rounds grew " + to_string(grew))
+        if stretch == 0 or grew < least { least = grew }
+    }
+    check("memory flat", least < 100000)
+}
+
+@capabilities(ffi)
+fn churn(small: str) {
+    let d = json_read(small)
+    let mode = json_text(d, json_get(d, 0, "mode"))
+    json_done(d)
+    json_done(json_read("{{\"bad\":"))
+    let w = json_new()
+    json_obj(w)
+    json_kstr(w, "mode", mode)
+    json_knum(w, "n", 5)
+    json_obj_end(w)
+    let s = json_take(w)
+}
+
+@capabilities(ffi)
+fn one_case(line: str) {
+    // "-" stands for no bytes at all.
+    let n = if line == "-" { 0 } else { len(line) / 2 }
+    let p = mem_new(n + 8)
+    if n > 0 { hex_to(line, p, n) }
+    let d = json_read_at(p, n)
+    if d == 0 {
+        println("refused")
+    } else {
+        let w = json_new()
+        echo_value(d, 0, w)
+        println(json_take(w))
+        json_done(d)
+    }
+    free_bytes(p, n + 8)
+}
+
+@capabilities(ffi)
+fn echo_value(d: i64, node: i64, w: i64) {
+    let k = json_kind(d, node)
+    if k == 0 { json_null(w) }
+    if k == 1 { json_bool(w, json_flag(d, node, false)) }
+    if k == 3 { json_num(w, json_int(d, node, 0)) }
+    if k == 4 { json_str(w, "FLOAT") }
+    if k == 5 { json_str(w, json_text(d, node)) }
+    if k == 6 or k == 7 {
+        if k == 6 { json_arr(w) } else { json_obj(w) }
+        let mut i = 0
+        while i < json_count(d, node) {
+            let c = json_at(d, node, i)
+            if k == 7 { json_key(w, json_name(d, c)) }
+            echo_value(d, c, w)
+            i = i + 1
+        }
+        if k == 6 { json_arr_end(w) } else { json_obj_end(w) }
+    }
+}

@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// way.kry and inner.kry driven by a script: a command a line on standard input,
+// an answer a line on standard output. Words are divided by spaces, "-" is empty.
+use mem
+use addr
+use win
+use way
+use inner
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, buf_len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tcp_finish(fd: i64) -> i64
+}
+
+@capabilities(all)
+fn number(s: str) -> i64 {
+    if s.starts_with("-") { return -way_number(substr(s, 1, len(s))) }
+    return way_number(s)
+}
+
+@capabilities(all)
+fn text_of(path: str) -> str {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 { return "" }
+    let b = mem_new(100000)
+    let mut n = 0
+    loop {
+        let got = kryos_file_read(fd, b + n, 100000 - n)
+        if got <= 0 { break }
+        n = n + got
+    }
+    kryos_file_close(fd)
+    let s = buf_to_str(b, n)
+    free_bytes(b, 100000)
+    return s
+}
+
+@capabilities(all)
+fn empty(s: str) -> str { return if s == "-" { "" } else { s } }
+
+@capabilities(all)
+fn one(w: [str], b: i64) -> str {
+    let c = w[0]
+    if c == "start" { return way_start(number(w[1]), text_of(w[2]), empty(w[3]), empty(w[4]), number(w[5])) }
+    if c == "stop" {
+        way_stop()
+        return ""
+    }
+    if c == "state" {
+        let (state, says) = way_state()
+        return to_string(state) + " " + says
+    }
+    if c == "net" { return if way_net(b, b + 16) { addr_text(b) + " " + addr_text(b + 16) } else { "no" } }
+    if c == "far" { return to_string(way_far()) }
+    if c == "reach" { return to_string(way_reach()) }
+    if c == "words" { return way_words() }
+    if c == "feed" { return hex_of(b, way_feed(b)) }
+    if c == "set" {
+        let n = way_feed(b)
+        inner_set(if n == 34 { get16(b + 32) } else { 0 }, b)
+        return to_string(n)
+    }
+    if c == "tcp" or c == "udp" {
+        let started = mem_ms()
+        let fd = if c == "udp" { inner_udp() } elif addr_read(w[1], b) { inner_tcp(b, number(w[2]), number(w[3])) } else { -99 }
+        return to_string(fd) + " " + to_string(mem_ms() - started)
+    }
+    if c == "innernet" { return if inner_net(b, b + 16) { addr_text(b) + " " + addr_text(b + 16) } else { "no" } }
+    if c == "send" { return to_string(kryos_tcp_send(number(w[1]), str_to_ptr(w[2]), len(w[2]))) }
+    if c == "recv" {
+        let n = kryos_tcp_recv_within(number(w[1]), b, 60000, number(w[2]))
+        return to_string(n) + " " + (if n > 0 { hex_of(b, n) } else { "" })
+    }
+    if c == "finish" { return to_string(kryos_tcp_finish(number(w[1]))) }
+    if c == "close" {
+        tcp_close(number(w[1]))
+        return ""
+    }
+    if c == "usend" {
+        addr_read(w[2], b)
+        return to_string(inner_udp_send(number(w[1]), b, number(w[3]), str_to_ptr(w[4]), len(w[4])))
+    }
+    if c == "urecv" {
+        let n = inner_udp_recv(number(w[1]), b + 64, number(w[3]), b, number(w[2]))
+        return to_string(n) + " " + (if n >= 0 { addr_text(b) + " " + to_string(read_i64(b + 16)) + " " + hex_of(b + 64, n) } else { "" })
+    }
+    return "?"
+}
+
+// Asks for the state as fast as it can, for a while.
+@capabilities(all)
+fn busy(done: i64) {
+    let b = mem_new(32)
+    let until = mem_ms() + 3000
+    let mut n = 0
+    while mem_ms() < until {
+        let (state, says) = way_state()
+        way_net(b, b + 16)
+        if way_words() == "x" or way_far() == -7 or state == 9 or says == "x" { println("never") }
+        n = n + 1
+    }
+    write_i64(done, read_i64(done) + 1)
+}
+
+@capabilities(all)
+fn main() {
+    let b = mem_new(70000)
+    loop {
+        let line = trim(read_line())
+        if line == "" or line == "quit" { break }
+        if line == "busy" {
+            for i in 0..4 { spawn busy(b + 60000) }
+            println("busy")
+        } else {
+            println(one(line.split(" "), b))
+        }
+    }
+    way_stop()
+    exit(0)
+}

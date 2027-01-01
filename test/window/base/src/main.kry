@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use doc
+use store
+
+fn check(name: str, ok: bool) { println((if ok { "ok   " } else { "FAIL " }) + name) }
+
+@capabilities(ffi)
+fn build(name: str, on: bool) -> i64 {
+    return el("div.card.wide", ["role", "group", "aria-label", name, "data-k", "card", "disabled", flag(on), "class", "more last"], [
+        el("b", [], [say("Hello " + name)]),
+        if on { el("span.dim", ["title", opt(false, "never")], [say("on")]) } else { 0 },
+        bundle([say("one "), say(""), el("i", [], [])]),
+        css(el("button.btn", ["data-act", "go", "data-arg", "home"], [say("Go")]), "width", "120px"),
+    ])
+}
+
+@capabilities(ffi, process, fs)
+fn main() {
+    doc_begin()
+    let n = build("a \"b\"", true)
+    check("a tree as text", d_dump(n) == "{{\"t\":\"div\",\"a\":{{\"class\":\"card wide more last\",\"role\":\"group\",\"aria-label\":\"a \\\"b\\\"\",\"data-k\":\"card\",\"disabled\":\"\"}},\"c\":[{{\"t\":\"b\",\"a\":{{}},\"c\":[\"Hello a \\\"b\\\"\"]}},{{\"t\":\"span\",\"a\":{{\"class\":\"dim\"}},\"c\":[\"on\"]}},\"one \",{{\"t\":\"i\",\"a\":{{}},\"c\":[]}},{{\"t\":\"button\",\"a\":{{\"class\":\"btn\",\"data-act\":\"go\",\"data-arg\":\"home\",\"style\":\"width: 120px\"}},\"c\":[\"Go\"]}}]}}")
+    println(d_dump(n))
+    check("reading it", d_has(n, "wide") and not d_has(n, "narrow") and d_get(n, "role") == "group" and d_there(n, "disabled") and not d_there(n, "title") and d_words(n) == "Hello a \"b\"onone Go")
+    let b = d_find(n, "data-act", "go", 0)
+    check("finding", d_is(b, "button") and d_near(d_first(b), "data-act") == b and d_near_class(b, "card") == n and d_find_class(n, "dim", 0) != 0 and d_find(n, "data-act", "go", b) == 0)
+    d_identify(n, 5)
+    let was = read_i64(b + N_KEY)
+    doc_begin()
+    let m = build("other", true)
+    d_identify(m, 5)
+    let c = d_find(m, "data-act", "go", 0)
+    check("the same button in the next drawing", read_i64(c + N_KEY) == was and was != 0)
+    doc_begin()
+    let q = build("other", false)
+    d_identify(q, 5)
+    check("another place is another thing", read_i64(d_find(q, "data-act", "go", 0) + N_KEY) != was)
+    let marks = say("a" + buf_to_str(marks_at(), 3) + "b")
+    check("marks that reorder letters are left out", d_words(marks) == "ab")
+
+    check("json", dj_text("x", " {{\"a\": {{\"b\": [1, -2.5, 3e3, \"q\\u00fc\\ud83d\\ude00\\n\", null, true, false]}}, \"n\": 12345678901, \"e\": \"\"}} "))
+    let x = dj("x")
+    let l = jg(x, "a.b")
+    check("numbers", jn(l) == 7 and ji(jat(l, 0), "") == 1 and jf(jat(l, 1), "") == 0.0 - 2.5 and ji(jat(l, 1), "") == 0 - 2 and ji(jat(l, 2), "") == 3000 and ji(x, "n") == 12345678901)
+    check("text", len(js(jat(l, 3), "")) == 8 and js(x, "none.at.all") == "" and jg(x, "a.b.c") == 0)
+    check("true and false", jb(jat(l, 5), "") and not jb(jat(l, 6), "") and not jis(jat(l, 4), "") and jis(x, "e") and not jok(x, "e") and jok(x, "a"))
+    check("broken json changes nothing", not dj_text("x", "{{\"a\": 1,}}") and not dj_text("x", "[1 2]") and not dj_text("x", "\"open") and ji(dj("x"), "n") == 12345678901)
+    dj_drop("x")
+    check("dropped", dj("x") == 0)
+
+    uset("form.code", "abc")  uset("form.name", "x")  uset("page", "home")
+    uset("form.code", "abcd")
+    check("own state", us("form.code") == "abcd" and uhas("page") and not uhas("menu") and us("menu") == "")
+    uset_n("hover", 0 - 12)
+    check("a number", un("hover", 7) == 0 - 12 and un("nothing", 7) == 7 and un("page", 3) == 3)
+    udel_all("form.")
+    check("gone by their first letters", not uhas("form.code") and not uhas("form.name") and uhas("page"))
+    rate_clear()
+    rate_set(4097, 55)  rate_set(8193, 66)
+    check("rates", rate_of(4097) == 55 and rate_of(8193) == 66 and rate_of(1) == 0 - 1)
+
+    // No growth over many drawings.
+    let mut i = 0
+    while i < 300 { step(i)  i = i + 1 }
+    let before = held()
+    while i < 6000 { step(i)  i = i + 1 }
+    let after = held()
+    check("nothing grows (" + to_string((after - before) / 1024) + " KB)", after - before < 400000)
+}
+
+@capabilities(ffi)
+fn marks_at() -> i64 {
+    let p = mem_new(8)
+    ptr_set_byte(p, 0, 226)  ptr_set_byte(p, 1, 128)  ptr_set_byte(p, 2, 174)
+    return p
+}
+
+@capabilities(ffi)
+fn step(i: i64) {
+    doc_begin()
+    let top = el("main", [], [])
+    let mut k = 0
+    while k < 20 { d_add(top, build("row " + to_string(k + i), k % 2 == 0))  k = k + 1 }
+    d_identify(top, 1)
+    dj_text("s", "{{\"list\": [1, 2, {{\"name\": \"x" + to_string(i) + "\"}}]}}")
+    uset("form.q", "text " + to_string(i))
+    if js(jat(jg(dj("s"), "list"), 2), "name") != "x" + to_string(i) { println("FAIL value") }
+}
+
+@capabilities(ffi)
+fn held() -> i64 {
+    let m = mem_new(80)
+    write_i32(m, 80)
+    let k = open("kernel32.dll")
+    call3(sym(k, "K32GetProcessMemoryInfo"), call0(sym(k, "GetCurrentProcess")), m, 80)
+    let v = read_i64(m + 72)
+    free_bytes(m, 80)
+    return v
+}
+use std::ffi::{open, sym, call0, call3, read_i64, write_i32}

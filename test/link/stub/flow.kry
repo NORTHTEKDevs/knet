@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Stand-in: opens nothing.
+use mem
+
+struct Flow { row: i64, kind: i64, fd: i64, status: i64, says: str, host: str, port: i64, exit: i64 }
+
+fn flow_open(program: str, host: str, port: i64, name: str) -> Flow {
+    return Flow { row: -1, kind: 0, fd: -1, status: 1, says: "", host: host, port: port, exit: 0 }
+}
+@capabilities(ffi, net)
+fn flow_run(f: Flow, kind: i64, fd: i64) { tcp_close(fd) }
+@capabilities(ffi, net)
+fn flow_udp(program: str, fd: i64, addr: i64, port: i64) { tcp_close(fd) }
+fn flow_set(lan: i64, only_generated: bool, everything: bool) {}

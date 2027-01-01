@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Measures every line of cases.txt (size, weight, spacing, figures, text, with | between) and
+// says width, pieces and places where a line may break. text.py compares with what Edge had.
+use mem
+use doc
+use win
+use gfx
+use std::fs::{read_file}
+use std::ffi::{read_i64}
+
+extern {
+    fn kryos_file_open(path: i64, len: i64, mode: i64) -> i64
+    fn kryos_file_read(h: i64, buf: i64, n: i64) -> i64
+    fn kryos_file_close(h: i64) -> i64
+}
+
+@capabilities(ffi, fs)
+fn load(path: str, buf: i64, room: i64) -> i64 {
+    let h = kryos_file_open(str_to_ptr(path), len(path), 0)
+    let mut n = 0
+    while n < room {
+        let r = kryos_file_read(h, buf + n, room - n)
+        if r <= 0 { break }
+        n = n + r
+    }
+    kryos_file_close(h)
+    return n
+}
+
+@capabilities(ffi, fs)
+fn number(p: i64, at: i64) -> i64 {
+    let mut i = at
+    let below = ptr_byte_at(p, i) == 45
+    if below { i = i + 1 }
+    let mut v = 0
+    while ptr_byte_at(p, i) >= 48 and ptr_byte_at(p, i) <= 57 {
+        v = v * 10 + ptr_byte_at(p, i) - 48
+        i = i + 1
+    }
+    return if below { 0 - v } else { v }
+}
+
+@capabilities(ffi, fs)
+fn main() {
+    let room = alloc(4000000)
+    let n = load("../../../ui/fonts/inter.woff2", room, 4000000)
+    let t0 = mem_ms()
+    if not gt_open(room, n) {
+        println("no DirectWrite")
+        return
+    }
+    let t1 = mem_ms()
+    let size = load("cases.txt", room, 4000000)
+    let mut i = 0
+    let mut count = 0
+    while i < size {
+        let from = i
+        let mut bars = [0, 0, 0, 0]
+        let mut k = 0
+        while i < size and ptr_byte_at(room, i) != 10 {
+            if ptr_byte_at(room, i) == 124 and k < 4 {
+                bars[k] = i
+                k = k + 1
+            }
+            i = i + 1
+        }
+        let f = gt_font(number(room, from), number(room, bars[0] + 1), number(room, bars[1] + 1), number(room, bars[2] + 1))
+        let r = gt_run(f, room + bars[3] + 1, i - bars[3] - 1)
+        println(to_string(gt_wide(r)) + " " + to_string(gt_count(r)) + " " + to_string(gt_up(f)) + " " + to_string(gt_down(f)) + " " + to_string(gt_zero(f)))
+        count = count + 1
+        i = i + 1
+    }
+    println("time to open " + to_string(t1 - t0) + " ms, " + to_string(count) + " texts in " + to_string(mem_ms() - t1) + " ms")
+}

@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Paints the page: every element's box, words, icons and fields, in the order CSS says.
+// While it paints it notes where everything lies, so that the pointer finds it (dr_hit).
+//
+// Lengths of the page are in u (1/64 CSS px), those on the screen in v (1/64 of a screen
+// pixel). Edges of boxes stand on whole screen pixels.
+use mem
+use doc
+use gfx
+use look
+use lay
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+}
+
+// --- what lasts of an element from one drawing to the next ------------------------------
+// Made and kept by pane.kry for those that need one, reached from N_NOW.
+let R_NEXT = 0
+let R_KEY = 8
+let R_SEEN = 16          // the drawing it was last there
+let R_BORN = 24          // when it came, ms
+let R_X = 32             // how far it is scrolled, u
+let R_Y = 40
+let R_BACK = 48          // the background on its way: from, to, since when (ms, 0: at rest)
+let R_INK = 72           // the colour of what is in it
+let R_MOVE = 96          // to the right, u
+let R_PART = 120         // of a progress bar, of 1000
+let R_TEXT = 144         // of a field: its memory, bytes used, bytes of memory
+let R_LEN = 152
+let R_ROOM = 160
+let R_CARET = 168        // bytes before the caret
+let R_FROM = 176         // where the selection began
+let R_SLIDE = 184        // how far the text is pushed out to the left, u
+let R_GIVEN = 192        // the page's own value the last time, as a hash
+let R_DONE = 200         // the value for which "change" was last said, as a hash
+let R_ANIM = 208         // the animation it had the last time; another one begins anew
+let R_ROLL = 216         // a character of an address: rolls in after so many ms, -1: not
+let R_READY = 224        // 1: was drawn before, so what changes now moves there
+let R_BEFORE = 232       // of a field: the texts it had, the newest first (ed_keep in edit.kry),
+let R_AGAIN = 240        // and those that were taken back
+let R_KIND = 248         // what was done to it last: 1 typed, 2 deleted, 0 anything else
+let R_SIZE = 256
+
+// --- the painter's own --------------------------------------------------------------------
+let DR_DPI = 0
+let DR_LIST = 8          // lifted ones (positioned, see-through, moving) and outlines, DR_ONE bytes each
+let DR_COUNT = 16
+let DR_ROOM = 24
+let DR_HITS = 32         // what lies where: node (+1: its scrollbar), left, top, right, bottom in v
+let DR_HIT_N = 40
+let DR_HIT_ROOM = 48
+let DR_NOW = 56          // ms
+let DR_BUSY = 64         // 1: something breathes or turns, 2: something is on its way
+let DR_INK_TO = 72       // this colour is on its way ..
+let DR_INK_NOW = 80      // .. and is this now
+let DR_STRETCH = 88      // of 1000, around DR_MIDDLE (u)
+let DR_MIDDLE = 96
+let DR_FIELD = 104       // the field that has the keyboard
+let DR_CARET = 112       // 1: its caret shows now
+let DR_CARET_X = 120     // where it stands, v; -1: nowhere
+let DR_CARET_Y = 128
+let DR_CARET_H = 136
+let DR_FROM = 144        // selected words: first node's key, byte; last node's key, byte
+let DR_FROM_AT = 152
+let DR_TO = 160
+let DR_TO_AT = 168
+let DR_SELECTING = 176   // 0 before the first, 1 between, 2 after the last
+let DR_W = 184           // the window in v
+let DR_H = 192
+let DR_IDS = 200         // names used here, as numbers
+let DR_SIZE = 256
+
+let DR: i64 = dr_new()
+
+let I_PATH = 0
+let I_RECT = 1
+let I_LINE = 2
+let I_CIRCLE = 3
+let I_POLYLINE = 4
+let I_TEXT = 5
+let I_D = 6
+let I_X = 7
+let I_Y = 8
+let I_WIDTH = 9
+let I_HEIGHT = 10
+let I_RX = 11
+let I_X1 = 12
+let I_X2 = 13
+let I_Y1 = 14
+let I_Y2 = 15
+let I_CX = 16
+let I_CY = 17
+let I_R = 18
+let I_POINTS = 19
+let I_ANCHOR = 20
+let I_VIEW = 21
+let I_SVG = 22
+let I_INPUT = 23
+let I_SELECT = 24
+let I_PROGRESS = 25
+let I_VALUE = 26
+let I_MAX = 27
+let I_TYPE = 28
+let I_PLACE = 29
+let I_OPTION = 30
+let I_GIVEN = 31
+
+@capabilities(ffi)
+fn dr_new() -> i64 {
+    let d = mem_new(DR_SIZE)
+    write_i64(d + DR_ROOM, 256)
+    write_i64(d + DR_LIST, mem_new(256 * 80))
+    write_i64(d + DR_HIT_ROOM, 2048)
+    write_i64(d + DR_HITS, mem_new(2048 * 40))
+    write_i64(d + DR_STRETCH, 1000)
+    let names = ["path", "rect", "line", "circle", "polyline", "text", "d", "x", "y", "width", "height", "rx", "x1", "x2", "y1", "y2", "cx", "cy", "r", "points",
+        "text-anchor", "viewBox", "svg", "input", "select", "progress", "value", "max", "type", "placeholder", "option", "data-v"]
+    let ids = mem_new(len(names) * 8)
+    let mut i = 0
+    while i < len(names) {
+        write_i64(ids + i * 8, d_id(names[i]))
+        i = i + 1
+    }
+    write_i64(d + DR_IDS, ids)
+    return d
+}
+
+@capabilities(ffi)
+fn dr_id(k: i64) -> i64 { return ptr_read_i64(ptr_read_i64(DR + DR_IDS, 0), k) }
+@capabilities(ffi)
+fn dr_l(n: i64, what: i64) -> i64 { return ptr_read_i64(n + what, 0) }
+
+// u to v, and to the nearest whole screen pixel.
+@capabilities(ffi)
+fn dr_v(u: i64) -> i64 { return u * ptr_read_i64(DR, 0) / 96 }
+@capabilities(ffi)
+fn dr_e(u: i64) -> i64 { return ((u * ptr_read_i64(DR, 0) + 6144003072) / 6144 - 1000000) * 64 }
+// The width of a line: whole pixels, never less than one.
+@capabilities(ffi)
+fn dr_wide(u: i64) -> i64 { return if u <= 0 { 0 } else { max(64, u * ptr_read_i64(DR, 0) / 6144 * 64) } }
+
+// --- movement ---------------------------------------------------------------------------------
+// How far a movement is after p of its time; both of 65536.
+fn dr_ease(kind: i64, p: i64) -> i64 {
+    if p <= 0 { return 0 }
+    if p >= 65536 or kind == E_LINEAR { return min(p, 65536) }
+    let x1 = if kind == E_EASE { 16384 } elif kind == E_IN_OUT { 27525 } else { 10486 }
+    let y1 = if kind == E_EASE { 6554 } elif kind == E_IN_OUT { 0 } else { 65536 }
+    let x2 = if kind == E_EASE { 16384 } elif kind == E_IN_OUT { 38011 } else { 19661 }
+    let mut a = 0
+    let mut b = 65536
+    while b - a > 8 {
+        let m = (a + b) / 2
+        if dr_curve(m, x1, x2) < p { a = m } else { b = m }
+    }
+    return dr_curve(a, y1, 65536)
+}
+fn dr_curve(t: i64, a: i64, b: i64) -> i64 {
+    let s = 65536 - t
+    return (3 * (s * s >> 16) * t * a >> 32) + (3 * (t * t >> 16) * s * b >> 32) + ((t * t >> 16) * t >> 16)
+}
+
+// A change that began at `since` and takes `ms`: how far it is, of 65536; busy while it runs.
+@capabilities(ffi)
+fn dr_part(since: i64, ms: i64, kind: i64) -> i64 {
+    if since == 0 or ms <= 0 { return 65536 }
+    let p = (ptr_read_i64(DR + DR_NOW, 0) - since) * 65536 / ms
+    if p >= 65536 { return 65536 }
+    write_i64(DR + DR_BUSY, 2)
+    return dr_ease(kind, max(0, p))
+}
+
+fn dr_between(a: i64, b: i64, p: i64) -> i64 { return a + ((b - a) * p >> 16) }
+
+// Two colours mixed the way a browser does, by what they cover.
+fn dr_mix(a: i64, b: i64, p: i64) -> i64 {
+    if p >= 65536 or a == b { return b }
+    let aa = a & 255
+    let ba = b & 255
+    let cover = dr_between(aa * 256, ba * 256, p)
+    if cover <= 0 { return 0 }
+    let mut out = 0
+    let mut shift = 24
+    while shift > 0 {
+        let c = dr_between(((a >> shift) & 255) * aa * 256, ((b >> shift) & 255) * ba * 256, p) / cover
+        out = out | (min(255, c) << shift)
+        shift = shift - 8
+    }
+    return out | ((cover + 128) / 256)
+}
+
+// A colour on its way (R_BACK, R_INK) or at rest.
+@capabilities(ffi)
+fn dr_color_now(now: i64, what: i64, rest: i64, ms: i64) -> i64 {
+    if now == 0 or ms == 0 or ptr_read_i64(now + what, 2) == 0 { return rest }
+    return dr_mix(ptr_read_i64(now + what, 0), rest, dr_part(ptr_read_i64(now + what, 2), ms, E_EASE))
+}
+
+// The colour of words and icons: one that is changing further up shines through.
+@capabilities(ffi)
+fn dr_ink(color: i64) -> i64 { return if color == ptr_read_i64(DR + DR_INK_TO, 0) { ptr_read_i64(DR + DR_INK_NOW, 0) } else { color } }
+
+// --- where things lie ---------------------------------------------------------------------------
+@capabilities(ffi)
+fn dr_note(n: i64, l: i64, t: i64, r: i64, b: i64) {
+    if r <= l or b <= t { return }
+    let d = DR
+    let i = ptr_read_i64(d + DR_HIT_N, 0)
+    if i >= read_i64(d + DR_HIT_ROOM) {
+        let room = read_i64(d + DR_HIT_ROOM) * 2
+        let more = alloc(room * 40)
+        kryos_mem_copy(more, read_i64(d + DR_HITS), i * 40)
+        free_bytes(read_i64(d + DR_HITS), i * 40)
+        write_i64(d + DR_HITS, more)
+        write_i64(d + DR_HIT_ROOM, room)
+    }
+    let h = ptr_read_i64(d + DR_HITS, 0) + i * 40
+    ptr_write_i64(h, 0, n)
+    ptr_write_i64(h, 1, l)
+    ptr_write_i64(h, 2, t)
+    ptr_write_i64(h, 3, r)
+    ptr_write_i64(h, 4, b)
+    ptr_write_i64(d + DR_HIT_N, 0, i + 1)
+}
+
+// The element at this place of the screen (v), painted last; +1: its scrollbar. 0: none.
+// What a style put before or after something (the knob of a switch) is that thing itself.
+@capabilities(ffi)
+fn dr_hit(x: i64, y: i64) -> i64 {
+    let hits = read_i64(DR + DR_HITS)
+    let mut i = read_i64(DR + DR_HIT_N) - 1
+    while i >= 0 {
+        let h = hits + i * 40
+        if x >= ptr_read_i64(h, 1) and x < ptr_read_i64(h, 3) and y >= ptr_read_i64(h, 2) and y < ptr_read_i64(h, 4) {
+            let n = ptr_read_i64(h, 0)
+            return if (n & 1) == 0 and read_i64(n + N_TAG) == 0 { read_i64(n + N_PARENT) } else { n }
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+// --- what waits until the rest around it is painted ------------------------------------------------
+// node, x, y (u), clip left, top, right, bottom (v), z, what (0 an element, 1 its outline), done
+@capabilities(ffi)
+fn dr_wait(n: i64, x: i64, y: i64, l: i64, t: i64, r: i64, b: i64, z: i64, what: i64) {
+    let d = DR
+    let i = ptr_read_i64(d + DR_COUNT, 0)
+    if i >= read_i64(d + DR_ROOM) {
+        let room = read_i64(d + DR_ROOM) * 2
+        let more = alloc(room * 80)
+        kryos_mem_copy(more, read_i64(d + DR_LIST), i * 80)
+        free_bytes(read_i64(d + DR_LIST), i * 80)
+        write_i64(d + DR_LIST, more)
+        write_i64(d + DR_ROOM, room)
+    }
+    let e = ptr_read_i64(d + DR_LIST, 0) + i * 80
+    ptr_write_i64(e, 0, n)
+    ptr_write_i64(e, 1, x)
+    ptr_write_i64(e, 2, y)
+    ptr_write_i64(e, 3, l)
+    ptr_write_i64(e, 4, t)
+    ptr_write_i64(e, 5, r)
+    ptr_write_i64(e, 6, b)
+    ptr_write_i64(e, 7, z)
+    ptr_write_i64(e, 8, what)
+    ptr_write_i64(e, 9, 0)
+    ptr_write_i64(d + DR_COUNT, 0, i + 1)
+}
+
+@capabilities(ffi)
+fn dr_lifted(s: i64) -> bool {
+    return ptr_read_i64(s + S_POSITION, 0) != 0 or ptr_read_i64(s + S_OPACITY, 0) != 1000 or ptr_read_i64(s + S_ANIM, 0) != 0 or ptr_read_i64(s + S_MOVE_X, 0) != 0 or ptr_read_i64(s + S_MOVE_Y, 0) != 0 or ptr_read_i64(s + S_SCALE_X, 0) != 1000 or ptr_read_i64(s + S_TRANS_MOVE, 0) != 0
+}
+
+// Does it keep everything in it together (a stacking context)? A positioned element without
+// a z-index does not: what is lifted higher in it belongs to those around it.
+@capabilities(ffi)
+fn dr_whole(s: i64) -> bool {
+    return ptr_read_i64(s + S_POSITION, 0) >= 3 or ptr_read_i64(s + S_Z, 0) < L_EXPR or ptr_read_i64(s + S_OPACITY, 0) != 1000 or ptr_read_i64(s + S_ANIM, 0) != 0 or ptr_read_i64(s + S_MOVE_X, 0) != 0 or ptr_read_i64(s + S_MOVE_Y, 0) != 0 or ptr_read_i64(s + S_SCALE_X, 0) != 1000
+}
+
+// Paints what waits from `base` on: first those without a z-index in the order they come,
+// then (`all`) the others, the lowest first. Without `all` those stay in the list.
+@capabilities(ffi)
+fn dr_flush(base: i64, all: bool) {
+    let d = DR
+    let mut i = base
+    let mut high = false
+    // painting one can add others behind it
+    while i < ptr_read_i64(d + DR_COUNT, 0) {
+        let e = ptr_read_i64(d + DR_LIST, 0) + i * 80
+        if ptr_read_i64(e, 7) > 0 { high = true } elif ptr_read_i64(e, 9) == 0 { dr_waited(i) }
+        i = i + 1
+    }
+    if not all {
+        let list = ptr_read_i64(d + DR_LIST, 0)
+        let mut to = base
+        i = base
+        while high and i < ptr_read_i64(d + DR_COUNT, 0) {
+            if ptr_read_i64(list + i * 80, 9) == 0 {
+                if to != i { kryos_mem_copy(list + to * 80, list + i * 80, 80) }
+                to = to + 1
+            }
+            i = i + 1
+        }
+        ptr_write_i64(d + DR_COUNT, 0, to)
+        return
+    }
+    while high {
+        let mut best = -1
+        let mut z = 0
+        i = base
+        while i < ptr_read_i64(d + DR_COUNT, 0) {
+            let e = ptr_read_i64(d + DR_LIST, 0) + i * 80
+            if ptr_read_i64(e, 9) == 0 and (best < 0 or ptr_read_i64(e, 7) < z) {
+                best = i
+                z = ptr_read_i64(e, 7)
+            }
+            i = i + 1
+        }
+        if best < 0 { break }
+        dr_waited(best)
+    }
+    ptr_write_i64(d + DR_COUNT, 0, base)
+}
+
+@capabilities(ffi)
+fn dr_waited(i: i64) {
+    let e = ptr_read_i64(DR + DR_LIST, 0) + i * 80
+    ptr_write_i64(e, 9, 1)
+    let n = ptr_read_i64(e, 0)
+    let x = ptr_read_i64(e, 1)
+    let y = ptr_read_i64(e, 2)
+    let l = ptr_read_i64(e, 3)
+    let t = ptr_read_i64(e, 4)
+    let r = ptr_read_i64(e, 5)
+    let b = ptr_read_i64(e, 6)
+    let what = ptr_read_i64(e, 8)
+    if r <= l or b <= t { return }
+    gx_clip(l, t, r, b)
+    if what == 1 { dr_outline(n, x, y) } else { dr_lift(n, x, y, l, t, r, b) }
+    gx_unclip()
+}
+
+// --- elements ---------------------------------------------------------------------------------------
+// A lifted element with everything in it: moved, seen through, stretched.
+@capabilities(ffi)
+fn dr_lift(n: i64, x0: i64, y0: i64, l: i64, t: i64, r: i64, b: i64) {
+    let s = ptr_read_i64(n + N_STYLE, 0)
+    let now = ptr_read_i64(n + N_NOW, 0)
+    let w = dr_l(n, L_W)
+    let h = dr_l(n, L_H)
+    let mut x = x0
+    let mut y = y0
+    let mut seen = ptr_read_i64(s + S_OPACITY, 0)
+    let anim = ptr_read_i64(s + S_ANIM, 0)
+    if read_i64(s + S_TRANS_MOVE) != 0 and now != 0 and read_i64(now + R_MOVE + 16) != 0 {
+        x = x + dr_between(read_i64(now + R_MOVE), ln(read_i64(s + S_MOVE_X), w), dr_part(read_i64(now + R_MOVE + 16), read_i64(s + S_TRANS_MOVE), E_OUT))
+    }
+    else { x = x + ln(read_i64(s + S_MOVE_X), w) }
+    y = y + ln(read_i64(s + S_MOVE_Y), h)
+    if anim != 0 and now != 0 {
+        let ms = read_i64(s + S_ANIM_MS)
+        let gone = read_i64(DR + DR_NOW) - read_i64(now + R_BORN) - read_i64(s + S_ANIM_DELAY)
+        if anim == 1 {
+            // there and back, for ever
+            write_i64(DR + DR_BUSY, max(1, read_i64(DR + DR_BUSY)))
+            let p = max(0, gone) % ms * 65536 / ms
+            let q = if p < 32768 { dr_ease(E_IN_OUT, p * 2) } else { 65536 - dr_ease(E_IN_OUT, p * 2 - 65536) }
+            seen = seen * dr_between(1000, 450, q) / 1000
+        }
+        elif anim >= 3 and gone < ms {
+            write_i64(DR + DR_BUSY, 2)
+            let p = dr_ease(E_OUT, max(0, gone) * 65536 / ms)
+            seen = seen * p / 65536
+            y = y + (if anim == 3 { read_i64(s + S_SIZE) * 6 / 10 } else { -256 }) * (65536 - p) / 65536
+        }
+    }
+    if read_i64(s + S_POSITION) == 4 {
+        // sticky: never above the edge of what scrolls
+        let top = t * 96 / read_i64(DR) + (if read_i64(s + S_TOP) < L_EXPR { read_i64(s + S_TOP) } else { 0 })
+        y = max(y, top)
+    }
+    if seen <= 0 {
+        // not seen, but there: a file field lies like that over its button
+        dr_note_all(n, x, y, l, t, r, b)
+        return
+    }
+    let stretch = read_i64(s + S_SCALE_X)
+    if stretch != 1000 {
+        write_i64(DR + DR_STRETCH, stretch)
+        write_i64(DR + DR_MIDDLE, x + w / 2)
+    }
+    if seen < 1000 { gx_fade(l, t, r, b, seen) }
+    let base = read_i64(DR + DR_COUNT)
+    dr_flow(n, x, y, l, t, r, b)
+    dr_flush(base, dr_whole(s))
+    if seen < 1000 { gx_unfade() }
+    write_i64(DR + DR_STRETCH, 1000)
+}
+
+// Only its place, for the pointer.
+@capabilities(ffi)
+fn dr_note_all(n: i64, x: i64, y: i64, l: i64, t: i64, r: i64, b: i64) {
+    if read_i64(read_i64(n + N_STYLE) + S_POINTER) == 0 { return }
+    dr_note(n, max(l, dr_e(x)), max(t, dr_e(y)), min(r, dr_e(x + dr_l(n, L_W))), min(b, dr_e(y + dr_l(n, L_H))))
+}
+
+// An element in its place: its box, then what is in it. What is lifted waits.
+@capabilities(ffi)
+fn dr_flow(n: i64, x: i64, y: i64, l: i64, t: i64, r: i64, b: i64) {
+    let d = DR
+    let s = ptr_read_i64(n + N_STYLE, 0)
+    let now = ptr_read_i64(n + N_NOW, 0)
+    let left = dr_e(x)
+    let top = dr_e(y)
+    let right = dr_e(x + dr_l(n, L_W))
+    let low = dr_e(y + dr_l(n, L_H))
+    // far outside: nothing of it can reach the window (a menu is at most 520 px tall)
+    if top > b + 40000 or low < t - 40000 { return }
+    let shown = ptr_read_i64(s + S_VISIBLE, 0) == 1
+    let tag = ptr_read_i64(n + N_TAG, 0)
+    if shown {
+        dr_box(n, s, now, left, top, right, low)
+        if ptr_read_i64(s + S_POINTER, 0) == 1 { dr_note(n, max(l, left), max(t, top), min(r, right), min(b, low)) }
+        if ptr_read_i64(s + S_OUT_W, 0) > 0 and ptr_read_i64(s + S_OUT_STYLE, 0) == 1 { dr_wait(n, x, y, l, t, r, b, 0, 1) }
+    }
+    if tag == dr_id(I_SVG) {
+        if shown { dr_svg(n, s, now, left, top, right, low) }
+        return
+    }
+    if tag == dr_id(I_INPUT) or tag == dr_id(I_SELECT) {
+        if shown { dr_field(n, s, now, x, y, l, t, r, b) }
+        return
+    }
+    if tag == dr_id(I_PROGRESS) {
+        if shown { dr_progress(n, now, left, top, right, low) }
+        return
+    }
+    // a colour on its way colours the icon in it too
+    let ink_to = ptr_read_i64(d + DR_INK_TO, 0)
+    let ink_now = ptr_read_i64(d + DR_INK_NOW, 0)
+    if now != 0 and ptr_read_i64(s + S_TRANS_COLOR, 0) != 0 and ptr_read_i64(now + R_INK, 2) != 0 {
+        ptr_write_i64(d + DR_INK_NOW, 0, dr_color_now(now, R_INK, ptr_read_i64(s + S_COLOR, 0), ptr_read_i64(s + S_TRANS_COLOR, 0)))
+        ptr_write_i64(d + DR_INK_TO, 0, ptr_read_i64(s + S_COLOR, 0))
+    }
+    if ptr_read_i64(s + S_OVER_X, 0) != 0 or ptr_read_i64(s + S_OVER_Y, 0) != 0 {
+        // clipped to its inside, and moved by what it is scrolled
+        let cx = x + dr_l(n, L_CX)
+        let cy = y + dr_l(n, L_CY)
+        let l2 = max(l, dr_e(cx))
+        let t2 = max(t, dr_e(cy))
+        let r2 = min(r, dr_e(cx + dr_l(n, L_CW)))
+        let b2 = min(b, dr_e(cy + dr_l(n, L_CH)))
+        if r2 > l2 and b2 > t2 {
+            gx_clip(l2, t2, r2, b2)
+            let sx = if now != 0 { ptr_read_i64(now + R_X, 0) } else { 0 }
+            let sy = if now != 0 { ptr_read_i64(now + R_Y, 0) } else { 0 }
+            dr_inside(n, s, x - sx, y - sy, l2, t2, r2, b2)
+            gx_unclip()
+        }
+        dr_bar(n, s, now, x, y, l, t, r, b)
+    }
+    else { dr_inside(n, s, x, y, l, t, r, b) }
+    ptr_write_i64(d + DR_INK_TO, 0, ink_to)
+    ptr_write_i64(d + DR_INK_NOW, 0, ink_now)
+}
+
+// The lines hold the words of everything that flows with them (a key in a sentence), so the
+// boxes of such things come first: behind their words.
+@capabilities(ffi)
+fn dr_inside(n: i64, s: i64, x: i64, y: i64, l: i64, t: i64, r: i64, b: i64) {
+    let after = dr_l(n, L_AFTER)
+    let mut p = dr_l(n, L_LINES)
+    let lines = p != 0
+    dr_kid(dr_l(n, L_BEFORE), x, y, l, t, r, b)
+    if lines {
+        let mut f = ptr_read_i64(n + N_FIRST, 0)
+        while f != 0 {
+            if ptr_read_i64(f, 0) == 1 and dr_flows(f) { dr_kid(f, x, y, l, t, r, b) }
+            f = ptr_read_i64(f + N_NEXT, 0)
+        }
+        if dr_flows(after) { dr_kid(after, x, y, l, t, r, b) }
+    }
+    while p != 0 {
+        if ptr_read_i64(ptr_read_i64(p + LN_NODE, 0), 0) == 2 { dr_words(p, x, y, l, t, r, b) }
+        p = ptr_read_i64(p, 0)
+    }
+    let mut c = ptr_read_i64(n + N_FIRST, 0)
+    while c != 0 {
+        if ptr_read_i64(c, 0) == 1 and not (lines and dr_flows(c)) { dr_kid(c, x, y, l, t, r, b) }
+        c = ptr_read_i64(c + N_NEXT, 0)
+    }
+    if not (lines and dr_flows(after)) { dr_kid(after, x, y, l, t, r, b) }
+}
+
+@capabilities(ffi)
+fn dr_flows(c: i64) -> bool { return c != 0 and ptr_read_i64(ptr_read_i64(c + N_STYLE, 0) + S_DISPLAY, 0) == D_INLINE }
+
+@capabilities(ffi)
+fn dr_kid(c: i64, x: i64, y: i64, l: i64, t: i64, r: i64, b: i64) {
+    if c == 0 or dr_l(c, L_SKIP) == 1 { return }
+    let s = ptr_read_i64(c + N_STYLE, 0)
+    let cx = x + dr_l(c, L_X)
+    let cy = y + dr_l(c, L_Y)
+    if dr_lifted(s) {
+        let z = ptr_read_i64(s + S_Z, 0)
+        if ptr_read_i64(s + S_POSITION, 0) == 3 { dr_wait(c, cx, cy, 0, 0, read_i64(DR + DR_W), read_i64(DR + DR_H), if z >= L_EXPR { 0 } else { z }, 0) }
+        else { dr_wait(c, cx, cy, l, t, r, b, if z >= L_EXPR { 0 } else { z }, 0) }
+    }
+    else { dr_flow(c, cx, cy, l, t, r, b) }
+}
+
+// Background, shadows, border.
+@capabilities(ffi)
+fn dr_box(n: i64, s: i64, now: i64, l: i64, t: i64, r: i64, b: i64) {
+    let mut back = ptr_read_i64(s + S_BACK, 0)
+    if ptr_read_i64(s + S_TRANS_BACK, 0) != 0 { back = dr_color_now(now, R_BACK, back, ptr_read_i64(s + S_TRANS_BACK, 0)) }
+    let bt = dr_wide(ptr_read_i64(s + S_BT, 0))
+    let br = dr_wide(ptr_read_i64(s + S_BR, 0))
+    let bb = dr_wide(ptr_read_i64(s + S_BB, 0))
+    let bl = dr_wide(ptr_read_i64(s + S_BL, 0))
+    let ct = ptr_read_i64(s + S_BT_COLOR, 0)
+    let cr = ptr_read_i64(s + S_BT_COLOR, 1)
+    let cb = ptr_read_i64(s + S_BT_COLOR, 2)
+    let cl = ptr_read_i64(s + S_BT_COLOR, 3)
+    let r1 = dr_v(ptr_read_i64(s + S_R1, 0))
+    let r2 = dr_v(ptr_read_i64(s + S_R2, 0))
+    let even = bt == br and bt == bb and bt == bl and ct == cr and ct == cb and ct == cl and ptr_read_i64(s + S_BT_STYLE, 0) != 2
+    if back & 255 != 0 {
+        if r1 != r2 { gx_round_side(l, t, r, b, r1, r2, back) }
+        else {
+            // under a line nothing shows through, the background keeps clear of its outer edge
+            let in2 = if even and bt > 0 and ct & 255 == 255 and r1 > 0 { bt / 2 } else { 0 }
+            gx_round(l + in2, t + in2, r - in2, b - in2, r1 - in2, back)
+        }
+    }
+    let image = ptr_read_i64(s + S_IMAGE, 0)
+    if image != 0 {
+        // the one there is: a line of this height through the middle
+        let h = dr_wide(ptr_read_i64(image, 3))
+        let top = (t + b - h) / 128 * 64
+        gx_fill(l, top, r, top + h, ptr_read_i64(image, 0))
+    }
+    let shadow = ptr_read_i64(s + S_SHADOW, 0)
+    if shadow != 0 {
+        let mut i = 0
+        while i < ptr_read_i64(shadow, 0) {
+            let q = shadow + 8 + i * 40
+            let down = ptr_read_i64(q, 2)
+            let color = ptr_read_i64(q, 4)
+            if down > 0 { gx_fill(l, t, r, t + dr_wide(down), color) }
+            elif down < 0 { gx_fill(l, b - dr_wide(0 - down), r, b, color) }
+            else { gx_ring(l, t, r, b, r1, dr_wide(ptr_read_i64(q, 3)), color) }
+            i = i + 1
+        }
+    }
+    if bt + br + bb + bl == 0 { return }
+    if even {
+        gx_ring(l, t, r, b, r1, bt, ct)
+        return
+    }
+    if bt > 0 { if ptr_read_i64(s + S_BT_STYLE, 0) == 2 { gx_dashes(l, t, r, bt, ct) } else { gx_fill(l, t, r, t + bt, ct) } }
+    if bb > 0 { gx_fill(l, b - bb, r, b, cb) }
+    if bl > 0 { gx_fill(l, t + bt, l + bl, b - bb, cl) }
+    if br > 0 { gx_fill(r - br, t + bt, r, b - bb, cr) }
+}
+
+@capabilities(ffi)
+fn dr_outline(n: i64, x: i64, y: i64) {
+    let s = read_i64(n + N_STYLE)
+    let wide = dr_wide(read_i64(s + S_OUT_W))
+    let off = read_i64(s + S_OUT_OFF)
+    let out = (if off < 0 { 0 - dr_wide(0 - off) } else { dr_wide(off) }) + wide
+    let r1 = dr_v(read_i64(s + S_R1))
+    gx_ring(dr_e(x) - out, dr_e(y) - out, dr_e(x + dr_l(n, L_W)) + out, dr_e(y + dr_l(n, L_H)) + out, if r1 > 0 { max(64, r1 + out) } else { 0 }, wide, read_i64(s + S_OUT_COLOR))
+}
+
+// The thumb of a scrollbar: top and bottom in v at out, false when all of it is in view.
+@capabilities(ffi)
+fn dr_thumb(n: i64, now: i64, y: i64, out: i64) -> bool {
+    let view = dr_l(n, L_CH)
+    let all = dr_l(n, L_SH)
+    if view <= 0 or all <= view + 63 { return false }
+    let top = dr_e(y + dr_l(n, L_CY))
+    let long = dr_e(y + dr_l(n, L_CY) + view) - top
+    let size = min(long, max(dr_v(1536), long * view / all))
+    let at = if now == 0 { 0 } else { read_i64(now + R_Y) }
+    write_i64(out, top + (long - size) * at / (all - view))
+    write_i64(out + 8, read_i64(out) + size)
+    write_i64(out + 16, long - size)
+    return true
+}
+
+@capabilities(ffi)
+fn dr_bar(n: i64, s: i64, now: i64, x: i64, y: i64, l: i64, t: i64, r: i64, b: i64) {
+    if ptr_read_i64(s + S_OVER_Y, 0) != 2 { return }
+    let out = mem_new(24)
+    if dr_thumb(n, now, y, out) {
+        let left = dr_e(x + dr_l(n, L_CX) + dr_l(n, L_CW))
+        let right = left + dr_v(640)
+        let edge = dr_v(128)
+        gx_clip(l, t, r, b)
+        gx_round(left + edge, read_i64(out) + edge, right - edge, read_i64(out + 8) - edge, dr_v(192), 976894719)
+        gx_unclip()
+        dr_note(n + 1, max(l, left), max(t, dr_e(y + dr_l(n, L_CY))), min(r, right), min(b, dr_e(y + dr_l(n, L_CY) + dr_l(n, L_CH))))
+    }
+    free_bytes(out, 24)
+}
+
+// --- words ----------------------------------------------------------------------------------------------
+let DR_DOTS = "…"
+
+@capabilities(ffi)
+fn dr_words(p: i64, x: i64, y: i64, l: i64, t: i64, r: i64, b: i64) {
+    let d = DR
+    let w = ptr_read_i64(p + LN_NODE, 0)
+    let s = ptr_read_i64(ptr_read_i64(w + N_PARENT, 0) + N_STYLE, 0)
+    if ptr_read_i64(s + S_VISIBLE, 0) == 0 { return }
+    let line = y + ptr_read_i64(p + LN_TOP, 0)
+    let high = ptr_read_i64(p + LN_H, 0)
+    if dr_v(line) > b + 640 or dr_v(line + high) < t - 640 { return }
+    let from = ptr_read_i64(p + LN_FROM, 0)
+    let to = ptr_read_i64(p + LN_TO, 0)
+    let font = ptr_read_i64(p + LN_FONT, 0)
+    let text = ptr_read_i64(w + N_TEXT, 0)
+    let run = gt_run(font, text + from, to - from)
+    let mut px = x + ptr_read_i64(p + LN_X, 0)
+    let stretch = ptr_read_i64(d + DR_STRETCH, 0)
+    if stretch != 1000 {
+        let m = ptr_read_i64(d + DR_MIDDLE, 0)
+        px = m + (px - m) * stretch / 1000
+    }
+    let vx = dr_v(px)
+    let vy = dr_e(y + ptr_read_i64(p + LN_Y, 0))
+    let color = dr_ink(ptr_read_i64(s + S_COLOR, 0))
+    let wide = gt_x(run, gt_count(run)) / 16 * stretch / 1000
+    if ptr_read_i64(d + DR_FROM, 0) != 0 { dr_selected(w, run, from, to, px, dr_e(line), dr_e(line + high)) }
+    gx_text(run, vx, vy, color, stretch)
+    if ptr_read_i64(p + LN_DOTS, 0) == 1 { gx_text(gt_run(font, str_to_ptr(DR_DOTS), len(DR_DOTS)), dr_v(px + wide), vy, color, 1000) }
+    if ptr_read_i64(s + S_UNDERLINE, 0) == 1 {
+        let top = vy + dr_wide(max(64, ptr_read_i64(s + S_UNDER_OFF, 0)))
+        gx_fill(dr_v(px), top, dr_v(px + wide), top + dr_wide(64), color)
+    }
+    if ptr_read_i64(s + S_POINTER, 0) == 1 { dr_note(ptr_read_i64(w + N_PARENT, 0), max(l, vx), max(t, dr_e(line)), min(r, dr_v(px + wide)), min(b, dr_e(line + high))) }
+}
+
+// The first piece of the run that begins at byte `at` or behind it; the count: none does.
+@capabilities(ffi)
+fn dr_piece(run: i64, at: i64) -> i64 {
+    let mut low = 0
+    let mut high = gt_count(run)
+    while low < high {
+        let mid = (low + high) / 2
+        if gt_at(run, mid) < at { low = mid + 1 } else { high = mid }
+    }
+    return low
+}
+
+// Where byte `at` of the run's text begins, u.
+@capabilities(ffi)
+fn dr_x_at(run: i64, at: i64) -> i64 { return gt_x(run, dr_piece(run, at)) / 16 }
+
+// The part of these words that is selected, behind them. Words are painted in the order
+// they are read, which is what tells what lies between the two ends.
+@capabilities(ffi)
+fn dr_selected(w: i64, run: i64, from: i64, to: i64, x: i64, top: i64, low: i64) {
+    let d = DR
+    let key = read_i64(w + N_KEY)
+    let mut a = if read_i64(d + DR_SELECTING) == 1 { from } else { to }
+    let mut b = if read_i64(d + DR_SELECTING) == 1 { to } else { from }
+    if key == read_i64(d + DR_FROM) {
+        a = max(from, read_i64(d + DR_FROM_AT))
+        b = to
+        write_i64(d + DR_SELECTING, 1)
+    }
+    if key == read_i64(d + DR_TO) and read_i64(d + DR_SELECTING) == 1 {
+        b = min(to, read_i64(d + DR_TO_AT))
+        if read_i64(d + DR_TO_AT) <= to { write_i64(d + DR_SELECTING, 2) }
+    }
+    if b > a { gx_fill(dr_v(x + dr_x_at(run, a - from)), top, dr_v(x + dr_x_at(run, b - from)), low, 176488320) }
+}
+
+// --- drawings (svg) ----------------------------------------------------------------------------------------
+// An attribute as a number, in 1/65536.
+@capabilities(ffi)
+fn dr_num(n: i64, name: i64) -> i64 {
+    let a = d_attr_find(n, dr_id(name))
+    if a == 0 { return 0 }
+    let c = mem_new(16)
+    write_i64(c, read_i64(a + 16))
+    write_i64(c + 8, read_i64(a + 16) + read_i64(a + 24))
+    let v = gx_num(c)
+    free_bytes(c, 16)
+    return v
+}
+
+@capabilities(ffi)
+fn dr_svg(n: i64, s: i64, now: i64, l: i64, t: i64, r: i64, b: i64) {
+    // the drawing's own measure, brought to the size of the box and into its middle
+    let view = d_attr_find(n, dr_id(I_VIEW))
+    let mut vw = 0
+    let mut vh = 0
+    if view != 0 {
+        let c = mem_new(16)
+        write_i64(c, read_i64(view + 16))
+        write_i64(c + 8, read_i64(view + 16) + read_i64(view + 24))
+        gx_num(c)
+        gx_num(c)
+        vw = gx_num(c)
+        vh = gx_num(c)
+        free_bytes(c, 16)
+    }
+    if vw <= 0 or vh <= 0 or r <= l or b <= t { return }
+    // v per unit, of 2^20
+    let scale = min((r - l) * 1048576 / vw * 65536, (b - t) * 1048576 / vh * 65536)
+    let ox = l + ((r - l) - (vw >> 16) * scale / 1048576) / 2
+    let oy = t + ((b - t) - (vh >> 16) * scale / 1048576) / 2
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 { dr_shape(n, c, read_i64(c + N_STYLE), now, scale, ox, oy) }
+        c = read_i64(c + N_NEXT)
+    }
+}
+
+// From the drawing's own measure (1/65536) to v.
+fn dr_s(v: i64, scale: i64) -> i64 { return (v >> 4) * scale / 1048576 / 4096 }
+
+@capabilities(ffi)
+fn dr_shape(svg: i64, c: i64, s: i64, now: i64, scale: i64, ox: i64, oy: i64) {
+    let g = GX
+    let tag = read_i64(c + N_TAG)
+    let fill = dr_ink(read_i64(s + S_FILL))
+    let line = dr_ink(read_i64(s + S_STROKE))
+    let wide = read_i64(s + S_STROKE_W) * 1024
+    if tag == dr_id(I_PATH) or tag == dr_id(I_POLYLINE) {
+        let points = tag == dr_id(I_POLYLINE)
+        let a = d_attr_find(c, dr_id(if points { I_POINTS } else { I_D }))
+        if a == 0 { return }
+        gx_move(g, scale / 64, scale / 64, ox, oy)
+        let style = gx_line_style(read_i64(s + S_CAP), read_i64(s + S_JOIN))
+        if points {
+            let shape = gx_shape(g, read_i64(a + 16), read_i64(a + 24), true)
+            gx_draw(shape, fill, line, wide, style)
+            gx_release(g, shape)
+        }
+        else { gx_draw(gx_path(read_i64(a + 16), read_i64(a + 24)), fill, line, wide, style) }
+    }
+    elif tag == dr_id(I_LINE) {
+        // lines of a chart lie or stand: sharp ones
+        let x1 = ox + dr_s(dr_num(c, I_X1), scale)
+        let x2 = ox + dr_s(dr_num(c, I_X2), scale)
+        let y1 = oy + dr_s(dr_num(c, I_Y1), scale)
+        let y2 = oy + dr_s(dr_num(c, I_Y2), scale)
+        let w = dr_wide(read_i64(s + S_STROKE_W))
+        if x1 == x2 {
+            let at = (x1 - w / 2 + 32) / 64 * 64
+            gx_fill(at, min(y1, y2), at + w, max(y1, y2), line)
+        }
+        else {
+            let at = (y1 - w / 2 + 32) / 64 * 64
+            gx_fill(min(x1, x2), at, max(x1, x2), at + w, line)
+        }
+    }
+    elif tag == dr_id(I_CIRCLE) {
+        let x = ox + dr_s(dr_num(c, I_CX), scale)
+        let y = oy + dr_s(dr_num(c, I_CY), scale)
+        let q = dr_s(dr_num(c, I_R), scale)
+        let half = dr_s(wide, scale) / 2
+        if line & 255 != 0 { gx_dot(x, y, q + half, line) }
+        if fill & 255 != 0 { gx_dot(x, y, if line & 255 != 0 { q - half } else { q }, fill) }
+    }
+    elif tag == dr_id(I_TEXT) {
+        let w = read_i64(c + N_FIRST)
+        if w == 0 or read_i64(w) != 2 { return }
+        let font = gt_font(read_i64(s + S_SIZE), read_i64(s + S_WEIGHT), read_i64(s + S_SPACING), read_i64(s + S_TABULAR))
+        let run = gt_run(font, read_i64(w + N_TEXT), read_i64(w + N_TEXT_N))
+        let mut x = ox + dr_s(dr_num(c, I_X), scale)
+        if d_attr_find(c, dr_id(I_ANCHOR)) != 0 { x = x - dr_v(gt_wide(run)) }
+        gx_text(run, x, (oy + dr_s(dr_num(c, I_Y), scale) + 32) / 64 * 64, fill, 1000)
+    }
+    elif tag == dr_id(I_RECT) { dr_running(svg, c, s, now, scale, ox, oy, line) }
+}
+
+// The one frame that is drawn as a piece of a line running round it.
+@capabilities(ffi)
+fn dr_running(svg: i64, c: i64, s: i64, now: i64, scale: i64, ox: i64, oy: i64, line: i64) {
+    let g = GX
+    let x = dr_num(c, I_X)
+    let y = dr_num(c, I_Y)
+    let w = dr_num(c, I_WIDTH)
+    let h = dr_num(c, I_HEIGHT)
+    let q = dr_num(c, I_RX)
+    let style = read_i64(svg + N_STYLE)
+    // all the way round, in units; the lengths in the style are hundredths of it
+    let round = 2 * (w - 2 * q) + 2 * (h - 2 * q) + q * 411775 / 65536
+    let wide = read_i64(s + S_STROKE_W) * 1024
+    let mut off = 0
+    let ms = read_i64(style + S_ANIM_MS)
+    if read_i64(style + S_ANIM) == 2 and ms > 0 {
+        write_i64(DR + DR_BUSY, max(1, read_i64(DR + DR_BUSY)))
+        off = 0 - (read_i64(DR + DR_NOW) - (if now == 0 { 0 } else { read_i64(now + R_BORN) })) % ms * 6400 / ms
+    }
+    let unit = round / 100 * 1024 / wide
+    let kind = gx_style(g, 1, 1, read_i64(s + S_DASH) * unit / 64, read_i64(s + S_DASH_GAP) * unit / 64, off * unit / 64)
+    gx_move(g, scale / 64, scale / 64, ox, oy)
+    let e = g + GX_S
+    let ink = gx_ink(g, line)
+    ptr_write_i64(e, 0, gx_point(x, y))
+    ptr_write_i64(e, 1, gx_point(x + w, y + h))
+    ptr_write_i64(e, 2, gx_point(q, q))
+    ptr_write_i64(g, 1, e)
+    ptr_write_i64(g, 2, ink)
+    ptr_write_i64(g, 3, gx_bits(wide, 16))
+    ptr_write_i64(g, 4, kind)
+    gx_do(g, ptr_read_i64(g + GX_TARGET, 0), 18, 4)
+    gx_release(g, kind)
+}
+
+@capabilities(ffi)
+fn dr_progress(n: i64, now: i64, l: i64, t: i64, r: i64, b: i64) {
+    let m = dr_num(n, I_MAX)
+    let part = if m > 0 { min(1000, dr_num(n, I_VALUE) * 1000 / m) } else { 0 }
+    let mut p = part
+    if now != 0 and read_i64(now + R_PART + 16) != 0 { p = dr_between(read_i64(now + R_PART), part, dr_part(read_i64(now + R_PART + 16), 200, E_EASE)) }
+    if p > 0 {
+        gx_clip(l, t, l + (r - l) * p / 1000, b)
+        gx_round(l, t, r, b, dr_v(128), 176488447)
+        gx_unclip()
+    }
+}
+
+// --- fields ----------------------------------------------------------------------------------------------------
+@capabilities(ffi)
+fn dr_type_is(n: i64, what: str) -> bool {
+    let a = d_attr_find(n, dr_id(I_TYPE))
+    return a != 0 and read_i64(a + 24) == len(what) and mem_same(read_i64(a + 16), str_to_ptr(what), len(what))
+}
+
+// What a field shows, as address and length at out: what is typed, or the page's value;
+// of a select the words of what is chosen.
+@capabilities(ffi)
+fn dr_value(n: i64, now: i64, out: i64) {
+    write_i64(out, 0)
+    write_i64(out + 8, 0)
+    if now != 0 and read_i64(now + R_TEXT) != 0 {
+        write_i64(out, read_i64(now + R_TEXT))
+        write_i64(out + 8, read_i64(now + R_LEN))
+    }
+    else {
+        let a = d_attr_find(n, dr_id(I_GIVEN))
+        if a != 0 {
+            write_i64(out, read_i64(a + 16))
+            write_i64(out + 8, read_i64(a + 24))
+        }
+    }
+    if read_i64(n + N_TAG) != dr_id(I_SELECT) { return }
+    let o = dr_option(n, read_i64(out), read_i64(out + 8))
+    let w = if o == 0 { 0 } else { read_i64(o + N_FIRST) }
+    write_i64(out, if w == 0 { 0 } else { read_i64(w + N_TEXT) })
+    write_i64(out + 8, if w == 0 { 0 } else { read_i64(w + N_TEXT_N) })
+}
+
+// The option with this value; without one the first.
+@capabilities(ffi)
+fn dr_option(n: i64, p: i64, size: i64) -> i64 {
+    let mut o = read_i64(n + N_FIRST)
+    while o != 0 {
+        let a = if read_i64(o) == 1 { d_attr_find(o, dr_id(I_VALUE)) } else { 0 }
+        let g = if a == 0 and read_i64(o) == 1 { d_attr_find(o, dr_id(I_GIVEN)) } else { a }
+        if g != 0 and p != 0 and read_i64(g + 24) == size and mem_same(read_i64(g + 16), p, size) { return o }
+        o = read_i64(o + N_NEXT)
+    }
+    return read_i64(n + N_FIRST)
+}
+
+@capabilities(ffi)
+fn dr_font_of(s: i64) -> i64 { return gt_font(read_i64(s + S_SIZE), read_i64(s + S_WEIGHT), read_i64(s + S_SPACING), read_i64(s + S_TABULAR)) }
+
+// A field's text as it is drawn: of a password one dot for every letter.
+@capabilities(ffi)
+fn dr_field_run(n: i64, font: i64, p: i64, size: i64) -> i64 {
+    if not dr_type_is(n, "password") or size == 0 { return gt_run(font, p, size) }
+    let mut dots = 0
+    let mut i = 0
+    while i < size {
+        dots = dots + 1
+        i = i + gt_step(p, i, size)
+    }
+    let t = alloc(dots * 3)
+    i = 0
+    while i < dots {
+        ptr_set_byte(t, i * 3, 226)
+        ptr_set_byte(t, i * 3 + 1, 128)
+        ptr_set_byte(t, i * 3 + 2, 162)
+        i = i + 1
+    }
+    let run = gt_run(font, t, dots * 3)
+    free_bytes(t, dots * 3)
+    return run
+}
+
+// Where the caret stands in such a run for a byte of the field's text, u.
+@capabilities(ffi)
+fn dr_field_x(n: i64, run: i64, p: i64, at: i64) -> i64 {
+    if not dr_type_is(n, "password") { return dr_x_at(run, at) }
+    let mut dots = 0
+    let mut i = 0
+    while i < at {
+        dots = dots + 1
+        i = i + gt_step(p, i, at)
+    }
+    return dr_x_at(run, dots * 3)
+}
+
+@capabilities(ffi)
+fn dr_field(n: i64, s: i64, now: i64, x: i64, y: i64, l: i64, t: i64, r: i64, b: i64) {
+    let out = mem_new(16)
+    dr_value(n, now, out)
+    let p = read_i64(out)
+    let size = read_i64(out + 8)
+    free_bytes(out, 16)
+    let font = dr_font_of(s)
+    let picks = read_i64(n + N_TAG) == dr_id(I_SELECT)
+    let left = x + dr_l(n, L_CX)
+    let top = y + dr_l(n, L_CY)
+    let wide = dr_l(n, L_CW) - (if picks { 1152 } else { 0 })
+    let high = dr_l(n, L_CH)
+    let up = gt_up(font)
+    let down = gt_down(font)
+    let base = dr_e(top + (high - up - down) / 2 + up)
+    let line_top = dr_e(top + (high - up - down) / 2)
+    let line_low = dr_e(top + (high + up + down) / 2)
+    let slide = if now == 0 { 0 } else { read_i64(now + R_SLIDE) }
+    let has = read_i64(DR + DR_FIELD) == n and not picks
+    gx_clip(max(l, dr_e(left) - 64), t, min(r, dr_e(left + wide) + 64), b)
+    if size > 0 {
+        let run = dr_field_run(n, font, p, size)
+        if has and now != 0 and read_i64(now + R_FROM) != read_i64(now + R_CARET) {
+            let a = dr_field_x(n, run, p, min(read_i64(now + R_FROM), read_i64(now + R_CARET)))
+            let z = dr_field_x(n, run, p, max(read_i64(now + R_FROM), read_i64(now + R_CARET)))
+            gx_fill(dr_v(left - slide + a), line_top, dr_v(left - slide + z), line_low, 176488320)
+        }
+        gx_text(run, dr_v(left - slide), base, read_i64(s + S_COLOR), 1000)
+        if has and now != 0 { dr_caret(dr_v(left - slide + dr_field_x(n, run, p, read_i64(now + R_CARET))), line_top, line_low, read_i64(s + S_COLOR)) }
+    }
+    else {
+        let a = d_attr_find(n, dr_id(I_PLACE))
+        if a != 0 {
+            let q = lk_part(n, 3)
+            gx_text(gt_run(font, read_i64(a + 16), read_i64(a + 24)), dr_v(left), base, if q == 0 { read_i64(s + S_COLOR) } else { read_i64(q + S_COLOR) }, 1000)
+        }
+        if has { dr_caret(dr_v(left), line_top, line_low, read_i64(s + S_COLOR)) }
+    }
+    gx_unclip()
+    if picks {
+        // the little arrow at the end
+        let side = dr_v(960)
+        let at = dr_e(left + wide + 128)
+        let mid = (dr_e(top) + dr_e(top + high)) / 2
+        gx_move(GX, side * 16384 / 24, side * 16384 / 24, at, (mid - side / 2) / 64 * 64)
+        gx_draw(gx_path(str_to_ptr("M7 10l5 5 5-5"), 13), 0, read_i64(s + S_COLOR), 114688, gx_line_style(1, 1))
+    }
+}
+
+@capabilities(ffi)
+fn dr_caret(x: i64, top: i64, low: i64, color: i64) {
+    let at = (x + 32) / 64 * 64
+    write_i64(DR + DR_CARET_X, at)
+    write_i64(DR + DR_CARET_Y, top)
+    write_i64(DR + DR_CARET_H, low - top)
+    if read_i64(DR + DR_CARET) == 1 { gx_fill(at, top, at + dr_wide(64), low, color) }
+}
+
+// --- the whole page ----------------------------------------------------------------------------------------------
+// Paints the laid out tree into a window of w x h screen pixels. `now` is the time in ms.
+// 0: done; 1: done, and something breathes or turns; 2: something is on its way; -1: Windows
+// lost it, paint again.
+@capabilities(ffi)
+fn dr_page(root: i64, w: i64, h: i64, dpi: i64, now: i64) -> i64 {
+    let d = DR
+    write_i64(d + DR_DPI, dpi)
+    write_i64(d + DR_NOW, now)
+    write_i64(d + DR_BUSY, 0)
+    write_i64(d + DR_COUNT, 0)
+    write_i64(d + DR_HIT_N, 0)
+    write_i64(d + DR_INK_TO, -1)
+    write_i64(d + DR_CARET_X, -1)
+    write_i64(d + DR_SELECTING, 0)
+    write_i64(d + DR_W, w * 64)
+    write_i64(d + DR_H, h * 64)
+    if not gx_begin(w, h, dpi) { return -1 }
+    gx_clear(218959359)
+    dr_flow(root, dr_l(root, L_X), dr_l(root, L_Y), 0, 0, w * 64, h * 64)
+    dr_flush(0, true)
+    if not gx_end() { return -1 }
+    return read_i64(d + DR_BUSY)
+}

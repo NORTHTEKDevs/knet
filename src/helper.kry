@@ -1,0 +1,2014 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// `knet.exe helper <port> <secret>`: the small elevated part of mode
+// "everything". It connects back to the program on 127.0.0.1, holds the kill
+// switch, sets up the adapter, addresses, routes and DNS, puts generated
+// addresses on the PC's own network and keeps the packet process running.
+//
+// Order up: block, adapter, addresses, route to the server, DNS, packet
+// process, default routes. Down is the reverse, the block last. A step that
+// fails undoes everything and says which one it was.
+//
+// The only words it takes, one line each:
+//   up <addr[,addr...]|local> <port> <kill 0|1> <lan 0|1> <quic 0|1> <trial 0|1>
+//   keep
+//   down
+//   addresses <0..64>
+//   bye
+// "up" while something is in place changes it without ever lifting it: ways to
+// the new servers, the filters in one transaction, new routes, old routes.
+// "local": this PC itself is the way out, so there is no server to reach.
+// quic 1: block it. It answers, one line each:
+//   state off|up|blocked|failed [sentence]
+//   addresses [addr,addr,...]
+//   trial <seconds>    and    trial over
+//   done [sentence]    exactly one for every word, last
+// No path, command or registry name ever comes in.
+//
+// With administrator rights it runs only from %ProgramFiles%\knet: `knet.exe
+// part` puts the copy there (helper_part_main). It can also be a Windows
+// service (service.kry): then knet starts it without a question.
+use mem
+use win
+use netcfg
+use wintun
+use guard
+use service
+use std::ffi::{open, sym, call0, call1, call2, call3, call4, call6, read_i32, read_i64, write_i32, write_i64}
+
+extern {
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tcp_names(fd: i64, local: i64, peer: i64) -> i64
+    fn kryos_hmac_sha256_raw(key: i64, key_len: i64, data: i64, data_len: i64, out: i64) -> i64
+    fn kryos_service_control() -> i64
+}
+
+let HELPER_LINE_MAX: i64 = 1024
+let HELPER_SERVERS_MAX: i64 = 8
+let HELPER_ADDRESSES_MAX: i64 = 64
+
+// JOBOBJECT_EXTENDED_LIMIT_INFORMATION, STARTUPINFOW, PROCESS_INFORMATION
+let HELPER_JOB_SIZE: i64 = 144
+let HELPER_JOB_FLAGS: i64 = 16
+let HELPER_STARTUP_SIZE: i64 = 104
+let HELPER_PROCESS_SIZE: i64 = 24
+let HELPER_PROCESS_THREAD: i64 = 8
+
+// --- the words ---------------------------------------------------------------
+
+// kind: "up", "keep", "down", "addresses", "bye", or "" with error set. No
+// servers in "up": this PC is the way out.
+struct HelperWord {
+    kind: str,
+    servers: [str],
+    port: i64,
+    kill: bool,
+    lan: bool,
+    quic: bool,
+    trial: bool,
+    count: i64,
+    error: str
+}
+
+fn helper_word(kind: str, error: str) -> HelperWord {
+    let empty: [str] = []
+    return HelperWord { kind: kind, servers: empty, port: 0, kill: false, lan: false, quic: false, trial: false, count: 0, error: error }
+}
+
+// A plain decimal number from 0 to max: digits only, no sign, no leading zero.
+// -1 otherwise.
+@capabilities(ffi, net)
+fn helper_number(s: str, max: i64) -> i64 {
+    let n = len(s)
+    if n == 0 or n > 5 { return -1 }
+    let t = str_to_ptr(s)
+    if n > 1 and get8(t) == 48 { return -1 }
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        let c = get8(t + i)
+        if c < 48 or c > 57 { return -1 }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    return if v > max { -1 } else { v }
+}
+
+// "" when the text is an address a server can have, else why not. Writes the 16
+// bytes at out.
+@capabilities(ffi, net)
+fn helper_server_address(s: str, out: i64) -> str {
+    let n = len(s)
+    if n < 2 or n > 45 { return "That is not an address." }
+    let t = str_to_ptr(s)
+    let mut i = 0
+    while i < n {
+        let c = get8(t + i)
+        if hex_digit(c) < 0 and c != 46 and c != 58 { return "That is not an address." }
+        i = i + 1
+    }
+    if not net_parse(s, out) { return "That is not an address." }
+    if net_is_v4(out) {
+        let first = get8(out + 12)
+        if first == 127 { return "The practice server runs on this PC, so it cannot carry the whole PC." }
+        if first == 0 or first >= 224 or (first == 169 and get8(out + 13) == 254) { return "That address cannot be a server." }
+        if first == 10 and get8(out + 13) == 99 and get8(out + 14) == 0 { return "That address belongs to the knet adapter itself." }
+    } else {
+        // ::, ::1
+        if read_i64(out) == 0 and get8(out + 8) == 0 and get8(out + 9) == 0 and get8(out + 10) == 0 and get8(out + 11) == 0 and get8(out + 12) == 0 and get8(out + 13) == 0 and get8(out + 14) == 0 and get8(out + 15) < 2 {
+            return "The practice server runs on this PC, so it cannot carry the whole PC."
+        }
+        // multicast, link-local, and the knet adapter's own range
+        if get8(out) == 255 or (get8(out) == 254 and (get8(out + 1) & 192) == 128) { return "That address cannot be a server." }
+        if get16(out) == 64875 and get16(out + 2) == 28261 and get16(out + 4) == 29696 { return "That address belongs to the knet adapter itself." }
+    }
+    return ""
+}
+
+@capabilities(ffi, net)
+fn helper_parse(line: str) -> HelperWord {
+    let n = len(line)
+    if n == 0 or n > HELPER_LINE_MAX { return helper_word("", "That line is empty or too long.") }
+    let t = str_to_ptr(line)
+    let mut i = 0
+    while i < n {
+        let c = get8(t + i)
+        if c < 32 or c > 126 { return helper_word("", "That line has characters it may not have.") }
+        i = i + 1
+    }
+    let w = line.split(" ")
+    let verb = w[0]
+    if verb == "down" and len(w) == 1 { return helper_word("down", "") }
+    if verb == "keep" and len(w) == 1 { return helper_word("keep", "") }
+    if verb == "bye" and len(w) == 1 { return helper_word("bye", "") }
+    if verb == "addresses" and len(w) == 2 {
+        let count = helper_number(w[1], HELPER_ADDRESSES_MAX)
+        if count < 0 { return helper_word("", "The number of addresses must be from 0 to 64.") }
+        let mut r = helper_word("addresses", "")
+        r.count = count
+        return r
+    }
+    if verb == "up" and len(w) == 7 {
+        let mut list: [str] = []
+        if w[1] != "local" { list = w[1].split(",") }
+        if len(list) > HELPER_SERVERS_MAX { return helper_word("", "There are too many server addresses.") }
+        let a = mem_new(16)
+        let mut why = ""
+        let mut k = 0
+        while k < len(list) and len(why) == 0 {
+            why = helper_server_address(list[k], a)
+            k = k + 1
+        }
+        free_bytes(a, 16)
+        if len(why) > 0 { return helper_word("", why) }
+        let port = helper_number(w[2], 65535)
+        let kill = helper_number(w[3], 1)
+        let lan = helper_number(w[4], 1)
+        let quic = helper_number(w[5], 1)
+        let trial = helper_number(w[6], 1)
+        if port < 1 or kill < 0 or lan < 0 or quic < 0 or trial < 0 { return helper_word("", "The port or a switch in that line is not valid.") }
+        return HelperWord { kind: "up", servers: list, port: port, kill: kill == 1, lan: lan == 1, quic: quic == 1, trial: trial == 1, count: 0, error: "" }
+    }
+    return helper_word("", "That is not a word the helper knows.")
+}
+
+// --- what it remembers -------------------------------------------------------
+
+// Shared slot 186 points at a block: all of it only touched by the main thread,
+// except HELPER_ANSWER which the message box thread writes.
+let HELPER_DONE: i64 = 0
+let HELPER_FD: i64 = 8
+let HELPER_SERVER_COUNT: i64 = 16
+let HELPER_PORT: i64 = 24
+let HELPER_KILL: i64 = 32
+let HELPER_LAN: i64 = 40
+let HELPER_QUIC: i64 = 48
+let HELPER_ADAPTER: i64 = 56
+let HELPER_LUID: i64 = 64
+let HELPER_PUMP: i64 = 72
+let HELPER_JOB: i64 = 80
+let HELPER_RESTART_AT: i64 = 88
+let HELPER_RESTARTS: i64 = 96
+let HELPER_STATUS: i64 = 104
+let HELPER_PUMP_SINCE: i64 = 112
+let HELPER_MADE: i64 = 120
+let HELPER_MADE_LUID: i64 = 128
+let HELPER_PREFIX: i64 = 136
+let HELPER_MUTEX: i64 = 152
+let HELPER_QUIT: i64 = 160
+let HELPER_ANSWER: i64 = 168
+let HELPER_READ_LEN: i64 = 176
+let HELPER_SECRET: i64 = 184
+// dry run: which network we are on (0 none), and whether the pump has died
+let HELPER_FAKE_NET: i64 = 280
+let HELPER_FAKE_DEAD: i64 = 288
+// the trial: when it ends (helper_ms, 0 none), which watching thread is wanted,
+// the limit while setting up, the minute, and how late the thread steps in
+let HELPER_TRIAL_END: i64 = 296
+let HELPER_TRIAL_GEN: i64 = 304
+let HELPER_TRIAL_SETUP: i64 = 312
+let HELPER_TRIAL_MS: i64 = 320
+let HELPER_TRIAL_GRACE: i64 = 328
+// the private namespace, and where the note of leftovers is in the registry
+let HELPER_NS: i64 = 336
+let HELPER_NOTE_ROOT: i64 = 344
+// running as the service: 1, and the user's Windows session
+let HELPER_SERVICE: i64 = 352
+let HELPER_SESSION: i64 = 360
+// 1: the block is still that of a program that went away, until "up" or "down"
+let HELPER_LEFT: i64 = 368
+// 1: the message box is on the screen
+let HELPER_BOX: i64 = 376
+let HELPER_SERVERS: i64 = 512
+let HELPER_WAYS: i64 = 640
+let HELPER_ADDRESSES: i64 = 1024
+let HELPER_EXE: i64 = 2048
+let HELPER_READ: i64 = 4096
+// text slots
+let HELPER_PROGRAM: i64 = 8192
+let HELPER_DRY_BASE: i64 = 10240
+let HELPER_NS_NAME: i64 = 11272
+let HELPER_NS_SID: i64 = 11336
+let HELPER_NOTE_KEY: i64 = 11400
+// dry run: what the note holds
+let HELPER_FAKE_ROUTES: i64 = 11656
+let HELPER_FAKE_MADE: i64 = 15752
+let HELPER_OWNER: i64 = 19848
+// the service: where in the user's registry a call is left, and the last one
+let HELPER_CALL_KEY: i64 = 20104
+let HELPER_CALL: i64 = 20360
+let HELPER_BLOCK: i64 = 20616
+
+// done bits, in the order things are set up
+let HELPER_D_GUARD: i64 = 1
+let HELPER_D_ADAPTER: i64 = 2
+let HELPER_D_ADDRESS: i64 = 4
+let HELPER_D_HOSTS: i64 = 8
+let HELPER_D_DNS: i64 = 16
+let HELPER_D_PUMP: i64 = 32
+let HELPER_D_DEFAULT: i64 = 64
+
+// status
+let HELPER_OFF: i64 = 0
+let HELPER_UP: i64 = 1
+let HELPER_BLOCKED: i64 = 2
+let HELPER_FAILED: i64 = 3
+
+@capabilities(ffi, net)
+fn helper_at(off: i64) -> i64 { return g_get(186) + off }
+@capabilities(ffi, net)
+fn helper_get(off: i64) -> i64 { return read_i64(g_get(186) + off) }
+@capabilities(ffi, net)
+fn helper_set(off: i64, v: i64) { write_i64(g_get(186) + off, v) }
+@capabilities(ffi, net)
+fn helper_did(bit: i64) -> bool { return (helper_get(HELPER_DONE) & bit) != 0 }
+@capabilities(ffi, net)
+fn helper_mark(bit: i64) { helper_set(HELPER_DONE, helper_get(HELPER_DONE) | bit) }
+
+@capabilities(ffi, net)
+fn helper_reset() {
+    if g_get(186) == 0 { g_set(186, mem_new(HELPER_BLOCK)) }
+    // a watching thread of before must see that it is not wanted any more
+    let gen = helper_get(HELPER_TRIAL_GEN) + 1
+    mem_zero(g_get(186), HELPER_BLOCK)
+    helper_set(HELPER_TRIAL_GEN, gen)
+    helper_set(HELPER_FD, -1)
+    helper_set(HELPER_FAKE_NET, 1)
+    helper_set(HELPER_TRIAL_SETUP, 120000)
+    helper_set(HELPER_TRIAL_MS, 60000)
+    helper_set(HELPER_TRIAL_GRACE, 10000)
+    // only administrators are inside the boundary
+    text_put(helper_at(HELPER_NS_NAME), 64, "knet")
+    text_put(helper_at(HELPER_NS_SID), 64, "S-1-5-32-544")
+    // HKEY_LOCAL_MACHINE
+    helper_set(HELPER_NOTE_ROOT, 2147483650)
+    text_put(helper_at(HELPER_NOTE_KEY), 256, "SOFTWARE\\knet-left")
+    text_put(helper_at(HELPER_EXE), 2048, if net_dry() { "C:\\Program Files\\knet\\knet.exe" } else { wintun_own_exe() })
+    if net_dry() { text_put(helper_at(HELPER_PROGRAM), 2048, "C:\\Users\\owner\\AppData\\Local\\Programs\\knet\\knet.exe") }
+}
+
+// The user's knet.exe: what the block lets through and what "open knet again"
+// starts. "" until the helper has found it.
+@capabilities(ffi, net)
+fn helper_program() -> str { return if g_get(186) == 0 { "" } else { text_get(helper_at(HELPER_PROGRAM)) } }
+
+// The program that listens on port and holds the other end of fd. "" when
+// Windows does not say.
+@capabilities(ffi, net)
+fn helper_find_program(fd: i64, port: i64) -> str {
+    let names = kryos_tcp_names(fd, 0, 0)
+    if names < 0 { return "" }
+    let pid = win_port_pid(port, names / 65536)
+    return if pid == 0 { "" } else { win_pid_path(pid) }
+}
+
+@capabilities(ffi, net)
+fn helper_exe() -> str { return text_get(helper_at(HELPER_EXE)) }
+
+@capabilities(ffi, net)
+fn helper_ms() -> i64 { return call1(sym(open("kernel32.dll"), "GetTickCount64"), 0) }
+
+// From here on this is the service of this owner, who leaves calls under key.
+@capabilities(ffi, net)
+fn helper_as_service(owner: str, key: str) {
+    helper_set(HELPER_SERVICE, 1)
+    text_put(helper_at(HELPER_OWNER), 256, owner)
+    text_put(helper_at(HELPER_CALL_KEY), 256, key)
+}
+
+@capabilities(ffi, net)
+fn helper_is_service() -> bool { return helper_get(HELPER_SERVICE) == 1 }
+
+@capabilities(ffi, net)
+fn helper_names(fd: i64) -> i64 { return kryos_tcp_names(fd, 0, 0) }
+
+// --- talking to the program --------------------------------------------------
+
+// str_to_ptr on a computed string keeps it alive for ever; on a parameter not.
+@capabilities(ffi, net)
+fn helper_ptr(s: str) -> i64 { return str_to_ptr(s) }
+
+@capabilities(ffi, net)
+fn helper_send(fd: i64, line: str) -> bool {
+    let s = line + "\n"
+    let p = helper_ptr(s)
+    let mut at = 0
+    while at < len(s) {
+        let n = kryos_tcp_send(fd, p + at, len(s) - at)
+        if n <= 0 { return false }
+        at = at + n
+    }
+    return true
+}
+
+@capabilities(ffi, net)
+fn helper_say(line: str) {
+    // the service's loop run dry has a program at the other end as well
+    if net_dry() { println("SAY " + line) }
+    if helper_get(HELPER_FD) >= 0 { helper_send(helper_get(HELPER_FD), line) }
+}
+
+@capabilities(ffi, net)
+fn helper_report(status: i64, sentence: str) {
+    helper_set(HELPER_STATUS, status)
+    let words = ["off", "up", "blocked", "failed"]
+    helper_say("state " + words[status] + " " + sentence)
+}
+
+// One line from fd into "L<line>", or "" when the time is up, or "X" when the
+// link is gone or sends a line over 4000 bytes. buf: 4096 bytes and len_at
+// keep what was read between calls.
+@capabilities(ffi, net)
+fn helper_line(fd: i64, buf: i64, len_at: i64, ms: i64) -> str {
+    let mut waited = false
+    while true {
+        let have = read_i64(len_at)
+        let mut i = 0
+        while i < have {
+            if get8(buf + i) == 10 {
+                let line = buf_to_str(buf, i)
+                let rest = have - i - 1
+                let mut k = 0
+                while k < rest {
+                    put8(buf + k, get8(buf + i + 1 + k))
+                    k = k + 1
+                }
+                write_i64(len_at, rest)
+                return "L" + line
+            }
+            i = i + 1
+        }
+        if have >= 4000 { return "X" }
+        if waited { return "" }
+        let n = kryos_tcp_recv_within(fd, buf + have, 4000 - have, ms)
+        if n == -2 { return "" }
+        if n <= 0 { return "X" }
+        write_i64(len_at, have + n)
+        // a peer that sends one byte at a time must not hold us here
+        let mut whole = false
+        let mut k = have
+        while k < have + n {
+            if get8(buf + k) == 10 { whole = true }
+            k = k + 1
+        }
+        waited = not whole
+    }
+    return ""
+}
+
+// HMAC-SHA256 of text under the 32 byte secret (64 hex characters), as hex.
+@capabilities(ffi, net)
+fn helper_mac(secret: str, text: str) -> str {
+    let key = mem_new(32)
+    let out = mem_new(32)
+    let mut r = ""
+    if hex_to(secret, key, 32) and kryos_hmac_sha256_raw(key, 32, str_to_ptr(text), len(text), out) == 1 { r = hex_of(out, 32) }
+    mem_zero(key, 32)
+    free_bytes(key, 32)
+    free_bytes(out, 32)
+    return r
+}
+
+@capabilities(ffi, net)
+fn helper_same(a: str, b: str) -> bool {
+    return len(a) == len(b) and len(a) > 0 and mem_same(str_to_ptr(a), str_to_ptr(b), len(a))
+}
+
+@capabilities(ffi, net)
+fn helper_nonce() -> str {
+    let p = mem_new(16)
+    // no random bytes: an empty nonce, which the other side refuses
+    let s = if net_random(p, 16) { hex_of(p, 16) } else { "" }
+    free_bytes(p, 16)
+    return s
+}
+
+// The helper's side of the hello: each proves it knows the secret without
+// sending it. buf/len_at as for helper_line.
+@capabilities(ffi, net)
+fn helper_greet(fd: i64, secret: str, buf: i64, len_at: i64) -> bool {
+    let mine = helper_nonce()
+    if not helper_send(fd, "knet-helper 1 " + mine) { return false }
+    let answer = helper_line(fd, buf, len_at, 5000)
+    if len(answer) != 1 + 64 + 1 + 32 { return false }
+    let w = substr(answer, 1, len(answer)).split(" ")
+    if len(w) != 2 or len(w[1]) != 32 { return false }
+    if not helper_same(w[0], helper_mac(secret, "knet program " + mine)) { return false }
+    return helper_send(fd, helper_mac(secret, "knet helper " + w[1]))
+}
+
+// The program's side of the hello. head: what the program has already read from
+// the connection (it starts "knet-helper "). The helper speaks right after its
+// proof, often in the same piece, so buf and len_at go on to whoever reads next.
+@capabilities(ffi, net)
+fn helper_welcome(fd: i64, secret: str, head: str, buf: i64, len_at: i64) -> bool {
+    if len(head) > 200 { return false }
+    mem_copy(buf, str_to_ptr(head), len(head))
+    write_i64(len_at, len(head))
+    let hello = helper_line(fd, buf, len_at, 5000)
+    if len(hello) != 1 + 14 + 32 or not hello.starts_with("Lknet-helper 1 ") { return false }
+    let mine = helper_nonce()
+    if not helper_send(fd, helper_mac(secret, "knet program " + substr(hello, 15, len(hello))) + " " + mine) { return false }
+    let proof = helper_line(fd, buf, len_at, 5000)
+    return len(proof) == 65 and helper_same(substr(proof, 1, 65), helper_mac(secret, "knet helper " + mine))
+}
+
+// --- the protected part -------------------------------------------------------
+
+// Tests of the protected part: this folder instead of Program Files. Only in a
+// dry run.
+@capabilities(ffi, net)
+fn helper_dry_folder(path: str) {
+    if net_dry() { text_put(helper_at(HELPER_DRY_BASE), 1032, path) }
+}
+
+@capabilities(ffi, net)
+fn helper_base() -> str {
+    if net_dry() { return if g_get(186) == 0 { "" } else { text_get(helper_at(HELPER_DRY_BASE)) } }
+    return win_program_files()
+}
+
+// Where the copy of knet.exe with administrator rights is or would be.
+@capabilities(ffi, process, net)
+fn helper_copy() -> str {
+    let base = helper_base()
+    return if len(base) == 0 { "" } else { base + "\\knet\\knet.exe" }
+}
+
+// GetFileAttributesW, -1 when there is nothing. 16 a folder, 1024 a link or
+// another reparse point.
+@capabilities(ffi, net)
+fn helper_attributes(path: str) -> i64 {
+    let w = win_wide(path)
+    let a = net_call("kernel32.dll", "GetFileAttributesW", [w]) & 4294967295
+    win_wfree(w)
+    return if a == 4294967295 { -1 } else { a }
+}
+
+// An open file to read, 0 when it cannot be opened.
+@capabilities(ffi, net)
+fn helper_open(path: str) -> i64 {
+    let w = win_wide(path)
+    // GENERIC_READ, shared with everybody, OPEN_EXISTING
+    let h = net_call("kernel32.dll", "CreateFileW", [w, 2147483648, 7, 0, 3, 128, 0])
+    win_wfree(w)
+    return if h == -1 { 0 } else { h }
+}
+
+// True when both files can be read and hold the same bytes.
+@capabilities(ffi, net)
+fn helper_same_file(a: str, b: str) -> bool {
+    let x = helper_open(a)
+    let y = helper_open(b)
+    let mut same = x != 0 and y != 0
+    if same {
+        let p = mem_new(65536)
+        let q = mem_new(65536)
+        let got = mem_new(16)
+        let read = net_fn("kernel32.dll", "ReadFile")
+        while same {
+            write_i64(got, 0)
+            write_i64(got + 8, 0)
+            let r1 = call6(read, x, p, 65536, got, 0, 0) & 4294967295
+            let r2 = call6(read, y, q, 65536, got + 8, 0, 0) & 4294967295
+            let n = read_i64(got)
+            if r1 == 0 or r2 == 0 or n != read_i64(got + 8) {
+                same = false
+            } elif n == 0 {
+                break
+            } else {
+                let mut i = 0
+                while i + 8 <= n and same {
+                    same = read_i64(p + i) == read_i64(q + i)
+                    i = i + 8
+                }
+                while i < n and same {
+                    same = get8(p + i) == get8(q + i)
+                    i = i + 1
+                }
+            }
+        }
+        free_bytes(p, 65536)
+        free_bytes(q, 65536)
+        free_bytes(got, 16)
+    }
+    if x != 0 { win_close(x) }
+    if y != 0 { win_close(y) }
+    return same
+}
+
+// "ready": both copies are byte for byte ours. "missing": there is none.
+// "other": there, but different (knet was updated, or a file was changed).
+@capabilities(ffi, process, net)
+fn helper_part() -> str {
+    let copy = helper_copy()
+    if len(copy) == 0 or helper_attributes(copy) < 0 { return "missing" }
+    let folder = wintun_folder(copy)
+    let a = helper_attributes(folder)
+    if a < 0 or (a & 1024) != 0 { return "other" }
+    let own = wintun_own_exe()
+    let same = helper_same_file(own, copy) and helper_same_file(wintun_folder(own) + "\\wintun.dll", folder + "\\wintun.dll")
+    return if same { "ready" } else { "other" }
+}
+
+@capabilities(ffi, net)
+fn helper_file_call(name: str, a: str, b: str, flags: i64) -> bool {
+    let wa = win_wide(a)
+    let wb = win_wide(b)
+    let ok = (net_call("kernel32.dll", name, [wa, wb, flags]) & 4294967295) != 0
+    win_wfree(wa)
+    win_wfree(wb)
+    return ok
+}
+
+@capabilities(ffi, net)
+fn helper_delete_file(path: str) {
+    let w = win_wide(path)
+    net_call("kernel32.dll", "DeleteFileW", [w])
+    win_wfree(w)
+}
+
+// Puts fresh in place of dest. A dest that is still running cannot be replaced,
+// but it can be moved aside.
+@capabilities(ffi, net)
+fn helper_replace(fresh: str, dest: str) -> bool {
+    // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    if helper_file_call("MoveFileExW", fresh, dest, 9) { return true }
+    helper_file_call("MoveFileExW", dest, dest + "." + to_string(helper_ms()) + ".old", 8)
+    return helper_file_call("MoveFileExW", fresh, dest, 9)
+}
+
+// Copies source (knet.exe) and the wintun.dll beside it into <base>\knet: to a
+// temporary name, compare, rename. 0 and "" when done. The new files take their
+// rights from Program Files.
+@capabilities(ffi, process, net)
+fn helper_install(source: str) -> (i64, str) {
+    let base = helper_base()
+    if len(base) == 0 { return (10, "Windows did not say where Program Files is.") }
+    let folder = base + "\\knet"
+    if helper_attributes(folder) < 0 {
+        let w = win_wide(folder)
+        net_call("kernel32.dll", "CreateDirectoryW", [w, 0])
+        win_wfree(w)
+    }
+    let a = helper_attributes(folder)
+    if a < 0 { return (11, "Windows would not make the folder " + folder + ".") }
+    if (a & 1024) != 0 or (a & 16) == 0 { return (11, folder + " is a link or not a folder, so knet leaves it alone. Remove it and try again.") }
+    let dll = wintun_folder(source) + "\\wintun.dll"
+    let exe_new = folder + "\\knet.new"
+    let dll_new = folder + "\\wintun.new"
+    helper_delete_file(exe_new)
+    helper_delete_file(dll_new)
+    let mut code = 0
+    let mut why = ""
+    if not helper_file_call("CopyFileW", source, exe_new, 0) or not helper_file_call("CopyFileW", dll, dll_new, 0) {
+        code = 12
+        why = "knet.exe or wintun.dll could not be copied. Check that wintun.dll is next to knet.exe."
+    } else {
+        // a read-only source must not leave a copy that cannot be replaced
+        helper_attributes_plain(exe_new)
+        helper_attributes_plain(dll_new)
+        if not helper_same_file(source, exe_new) or not helper_same_file(dll, dll_new) {
+            code = 13
+            why = "A copy differs from its source. Try again."
+        }
+    }
+    if code == 0 {
+        let h = helper_open(dll_new)
+        if h == 0 or wintun_hash(h) != WINTUN_SHA256 {
+            code = 14
+            why = "wintun.dll is not the one knet came with. Put the right file next to knet.exe."
+        }
+        if h != 0 { win_close(h) }
+    }
+    if code == 0 and (not helper_replace(exe_new, folder + "\\knet.exe") or not helper_replace(dll_new, folder + "\\wintun.dll")) {
+        code = 15
+        why = "The new files could not be put in place. Restart the PC and try again."
+    }
+    helper_delete_file(exe_new)
+    helper_delete_file(dll_new)
+    return (code, why)
+}
+
+@capabilities(ffi, net)
+fn helper_attributes_plain(path: str) {
+    let w = win_wide(path)
+    // FILE_ATTRIBUTE_NORMAL
+    net_call("kernel32.dll", "SetFileAttributesW", [w, 128])
+    win_wfree(w)
+}
+
+// Starts a program without a window. Its process handle, 0 when it did not.
+@capabilities(ffi, process, net)
+fn helper_start(exe: str, line: str) -> i64 {
+    let wexe = win_wide(exe)
+    let wline = win_wide(line)
+    let startup = mem_new(HELPER_STARTUP_SIZE)
+    write_i32(startup, HELPER_STARTUP_SIZE)
+    let process = mem_new(HELPER_PROCESS_SIZE)
+    let mut handle = 0
+    // CREATE_NO_WINDOW
+    if (net_call("kernel32.dll", "CreateProcessW", [wexe, wline, 0, 0, 0, 134217728, 0, 0, startup, process]) & 4294967295) != 0 {
+        handle = read_i64(process)
+        win_close(read_i64(process + HELPER_PROCESS_THREAD))
+    }
+    free_bytes(startup, HELPER_STARTUP_SIZE)
+    free_bytes(process, HELPER_PROCESS_SIZE)
+    win_wfree(wexe)
+    win_wfree(wline)
+    return handle
+}
+
+// Runs netsh with these arguments, hidden. It gets 4 seconds.
+@capabilities(ffi, process, net)
+fn helper_netsh(args: str) {
+    let exe = win_system_dir() + "\\netsh.exe"
+    let line = win_quote(exe) + " " + args
+    if net_dry() {
+        net_plan("CreateProcessW " + line)
+        return
+    }
+    let h = helper_start(exe, line)
+    if h == 0 { return }
+    if not win_wait(h, 4000) { net_call("kernel32.dll", "TerminateProcess", [h, 1]) }
+    win_close(h)
+}
+
+// knet never needs strangers to reach it, and with this rule Windows never asks
+// "allow this app". A path cannot hold a quote, so this is one argument.
+@capabilities(ffi, process, net)
+fn helper_firewall(program: str, copy: str) {
+    helper_netsh("advfirewall firewall delete rule name=knet")
+    for path in [program, copy] {
+        helper_netsh("advfirewall firewall add rule name=knet dir=in action=block profile=any enable=yes program=\"" + path + "\"")
+    }
+}
+
+// Why the protected part could not be made: nothing else can say it, because
+// the helper that talks to knet never started.
+@capabilities(ffi, net)
+fn helper_tell(why: str) {
+    if net_dry() {
+        println("TELL " + why)
+        return
+    }
+    let title = win_wide("knet")
+    let text = win_wide("knet could not set up its protected part. Nothing about your internet was changed.\n\n" + why)
+    // MB_OK, warning icon, foreground, topmost
+    call4(net_fn("user32.dll", "MessageBoxW"), 0, text, title, 48 | 65536 | 262144)
+    win_wfree(title)
+    win_wfree(text)
+}
+
+@capabilities(ffi, net)
+fn helper_args_good(port_text: str, secret: str) -> bool {
+    let port = helper_number(port_text, 65535)
+    let key = mem_new(32)
+    let good = port > 0 and hex_to(secret, key, 32)
+    mem_zero(key, 32)
+    free_bytes(key, 32)
+    return good
+}
+
+@capabilities(ffi, net)
+fn helper_elevated() -> bool { return (call1(net_fn("shell32.dll", "IsUserAnAdmin"), 0) & 4294967295) != 0 }
+
+// `knet.exe part <port> <secret>`, run with administrator rights from the
+// owner's folder: puts the copy in place, starts it as the helper and waits for
+// it to end, so that whoever waits on this process waits on the helper.
+@capabilities(ffi, process, net)
+fn helper_part_main(port_text: str, secret: str) -> i64 {
+    win_dlls_only_system()
+    if not helper_args_good(port_text, secret) { return 2 }
+    if not net_dry() { helper_reset() }
+    if not net_dry() and not helper_elevated() { return 3 }
+    // an older helper that still blocks is not asked to leave here: its files are
+    // moved aside, and it goes only when the new one's block is up (helper_up)
+    let own = wintun_own_exe()
+    let (code, why) = helper_install(own)
+    if code != 0 {
+        helper_tell(why)
+        return code
+    }
+    let copy = helper_copy()
+    let args = " helper " + port_text + " "
+    let mut child = 0
+    if net_dry() {
+        net_plan("CreateProcessW " + win_quote(copy) + args + "<secret>")
+    } else {
+        child = helper_start(copy, win_quote(copy) + args + secret)
+        if child == 0 {
+            helper_tell("The copy in Program Files did not start.")
+            return 17
+        }
+    }
+    helper_firewall(own, copy)
+    if child == 0 { return 0 }
+    win_wait(child, 4294967295)
+    let ended = win_exit_code(child)
+    win_close(child)
+    return ended
+}
+
+// Asks Windows to start the helper with administrator rights (the one approval).
+// Returns its process handle, 0 when the user said no, -1 when Windows could not
+// start it. The handle lives as long as the helper does.
+@capabilities(ffi, process, net)
+fn helper_launch(port: i64, secret: str) -> i64 {
+    let ready = helper_part() == "ready"
+    let exe = if ready { helper_copy() } else { wintun_own_exe() }
+    let verb = if ready { "helper" } else { "part" }
+    if net_dry() {
+        net_plan("ShellExecuteExW runas " + exe + " " + verb + " " + to_string(port) + " <secret>")
+        return 1
+    }
+    return win_run_admin(exe, [verb, to_string(port), secret])
+}
+
+// --- the ways to the server --------------------------------------------------
+
+@capabilities(ffi, net)
+fn helper_way(dest: i64, out: i64) -> i64 {
+    if net_dry() {
+        mem_zero(out, NET_WAY_SIZE)
+        let n = helper_get(HELPER_FAKE_NET)
+        if n == 0 { return 1232 }
+        write_i64(out + NET_WAY_LUID, 100 + n)
+        let a = mem_new(16)
+        net_parse(if net_is_v4(dest) { "192.0.2." + to_string(n) } else { "2001:db8:" + to_string(n) + "::1" }, a)
+        mem_copy(out + NET_WAY_HOP, a, 16)
+        mem_copy(out + NET_WAY_SOURCE, a, 16)
+        free_bytes(a, 16)
+        return 0
+    }
+    let knet = helper_get(HELPER_LUID)
+    return if knet == 0 { net_best_route(dest, 0, out) } else { net_real_route(dest, knet, out) }
+}
+
+@capabilities(ffi, net)
+fn helper_host_bits(dest: i64) -> i64 { return if net_is_v4(dest) { 32 } else { 128 } }
+
+// Adds or removes the host route to server i over the way stored for it.
+@capabilities(ffi, net)
+fn helper_host_route(i: i64, add: bool) -> i64 {
+    let dest = helper_at(HELPER_SERVERS + i * 16)
+    let way = helper_at(HELPER_WAYS + i * NET_WAY_SIZE)
+    let luid = read_i64(way + NET_WAY_LUID)
+    if luid == 0 { return 0 }
+    if add { return net_add_route(luid, dest, helper_host_bits(dest), way + NET_WAY_HOP, 0) }
+    return net_del_route(luid, dest, helper_host_bits(dest), way + NET_WAY_HOP)
+}
+
+// Looks at the ways again; when one changed, moves its route. True when at
+// least one server can be reached. With no way at all the old route stays: a
+// server address without its route would fall into the knet adapter.
+@capabilities(ffi, net)
+fn helper_follow() -> bool {
+    let way = mem_new(NET_WAY_SIZE)
+    let mut any = false
+    let mut i = 0
+    while i < helper_get(HELPER_SERVER_COUNT) {
+        let dest = helper_at(HELPER_SERVERS + i * 16)
+        let old = helper_at(HELPER_WAYS + i * NET_WAY_SIZE)
+        if helper_way(dest, way) == 0 and read_i64(way + NET_WAY_LUID) != 0 {
+            let moved = read_i64(way + NET_WAY_LUID) != read_i64(old + NET_WAY_LUID) or not mem_same(way + NET_WAY_HOP, old + NET_WAY_HOP, 16)
+            if moved {
+                helper_host_route(i, false)
+                mem_copy(old, way, NET_WAY_SIZE)
+                helper_note_routes("")
+            }
+            // also unchanged ones: Windows drops routes with the interface
+            // (sleep, Wi-Fi off)
+            if not moved and net_dry() {
+                any = true
+            } elif helper_host_route(i, true) == 0 {
+                any = true
+            }
+        }
+        i = i + 1
+    }
+    free_bytes(way, NET_WAY_SIZE)
+    return any
+}
+
+// --- the adapter's settings --------------------------------------------------
+
+// 10.99.0.2/24 and fd6b:6e65:7400::2/64
+@capabilities(ffi, net)
+fn helper_own_addresses(add: bool) -> i64 {
+    let luid = helper_get(HELPER_LUID)
+    let a = mem_new(16)
+    let mut code = 0
+    net_parse("10.99.0.2", a)
+    code = if add { net_add_address(luid, a, 24, false) } else { net_del_address(luid, a) }
+    if code == 0 or not add {
+        net_parse("fd6b:6e65:7400::2", a)
+        let c6 = if add { net_add_address(luid, a, 64, false) } else { net_del_address(luid, a) }
+        if code == 0 { code = c6 }
+    }
+    free_bytes(a, 16)
+    return code
+}
+
+@capabilities(ffi, net)
+fn helper_default_routes(add: bool) -> i64 {
+    let luid = helper_get(HELPER_LUID)
+    let dest = mem_new(16)
+    let link = mem_new(16)
+    net_parse("0.0.0.0", dest)
+    let mut code = if add { net_add_route(luid, dest, 0, link, 0) } else { net_del_route(luid, dest, 0, link) }
+    if code == 0 or not add {
+        net_parse("::", dest)
+        let c6 = if add { net_add_route(luid, dest, 0, link, 0) } else { net_del_route(luid, dest, 0, link) }
+        if code == 0 { code = c6 }
+    }
+    free_bytes(dest, 16)
+    free_bytes(link, 16)
+    return code
+}
+
+@capabilities(ffi, net)
+fn helper_dns(set: bool) -> i64 {
+    let luid = helper_get(HELPER_LUID)
+    let mut code = net_set_dns(luid, false, if set { "10.99.0.1" } else { "" })
+    if code == 0 or not set {
+        let c6 = net_set_dns(luid, true, if set { "fd6b:6e65:7400::1" } else { "" })
+        if code == 0 { code = c6 }
+    }
+    return code
+}
+
+// --- the packet process ------------------------------------------------------
+
+// ` pump <port> <secret> --quic <0|1>`
+@capabilities(ffi, net)
+fn helper_pump_args() -> str {
+    return " pump " + to_string(helper_get(HELPER_PORT)) + " " + text_get(helper_at(HELPER_SECRET)) + " --quic " + to_string(helper_get(HELPER_QUIC))
+}
+
+// Starts this same program file as `pump`, hidden, in a job that ends it when
+// the helper ends. Nothing else is ever run.
+@capabilities(ffi, process, net)
+fn helper_pump_start() -> i64 {
+    if net_dry() {
+        let code = net_plan("CreateProcessW " + helper_exe() + " pump " + to_string(helper_get(HELPER_PORT)) + " <secret> --quic " + to_string(helper_get(HELPER_QUIC)) + " (hidden, ends with the helper)")
+        if code == 0 {
+            helper_set(HELPER_PUMP, 1)
+            helper_set(HELPER_FAKE_DEAD, 0)
+        }
+        return code
+    }
+    let k = open("kernel32.dll")
+    if helper_get(HELPER_JOB) == 0 {
+        let job = call2(sym(k, "CreateJobObjectW"), 0, 0)
+        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION, LimitFlags KILL_ON_JOB_CLOSE
+        let info = mem_new(HELPER_JOB_SIZE)
+        write_i32(info + HELPER_JOB_FLAGS, 8192)
+        let set = job != 0 and (call4(sym(k, "SetInformationJobObject"), job, 9, info, HELPER_JOB_SIZE) & 4294967295) != 0
+        free_bytes(info, HELPER_JOB_SIZE)
+        if not set { return net_last_error() }
+        helper_set(HELPER_JOB, job)
+    }
+    let exe = helper_exe()
+    let line = win_quote(exe) + helper_pump_args()
+    let wexe = win_wide(exe)
+    let wline = win_wide(line)
+    let startup = mem_new(HELPER_STARTUP_SIZE)
+    write_i32(startup, HELPER_STARTUP_SIZE)
+    let process = mem_new(HELPER_PROCESS_SIZE)
+    let mut code = 0
+    // CREATE_NO_WINDOW | CREATE_SUSPENDED
+    if (net_call("kernel32.dll", "CreateProcessW", [wexe, wline, 0, 0, 0, 134217732, 0, 0, startup, process]) & 4294967295) == 0 {
+        code = net_last_error()
+    } else {
+        let handle = read_i64(process)
+        let thread = read_i64(process + HELPER_PROCESS_THREAD)
+        if (call2(sym(k, "AssignProcessToJobObject"), helper_get(HELPER_JOB), handle) & 4294967295) == 0 {
+            code = net_last_error()
+            call2(sym(k, "TerminateProcess"), handle, 1)
+            win_close(handle)
+        } else {
+            call1(sym(k, "ResumeThread"), thread)
+            helper_set(HELPER_PUMP, handle)
+        }
+        win_close(thread)
+    }
+    free_bytes(startup, HELPER_STARTUP_SIZE)
+    free_bytes(process, HELPER_PROCESS_SIZE)
+    win_wfree(wexe)
+    win_wfree(wline)
+    return code
+}
+
+@capabilities(ffi, net)
+fn helper_pump_alive() -> bool {
+    let h = helper_get(HELPER_PUMP)
+    if h == 0 { return false }
+    if net_dry() { return helper_get(HELPER_FAKE_DEAD) == 0 }
+    return not win_wait(h, 0)
+}
+
+@capabilities(ffi, net)
+fn helper_pump_stop() {
+    let h = helper_get(HELPER_PUMP)
+    if h == 0 { return }
+    if net_dry() {
+        net_plan("TerminateProcess pump")
+    } else {
+        call2(sym(open("kernel32.dll"), "TerminateProcess"), h, 0)
+        win_wait(h, 3000)
+        win_close(h)
+    }
+    helper_set(HELPER_PUMP, 0)
+}
+
+// --- one helper at a time ----------------------------------------------------
+
+// A SECURITY_ATTRIBUTES that lets the members of sid and the system in, nobody
+// else. Kept for the life of the process.
+@capabilities(ffi, net)
+fn helper_security(sid: str) -> i64 {
+    let w = win_wide("D:(A;;GA;;;" + sid + ")(A;;GA;;;SY)")
+    let out = mem_new(8)
+    let ok = net_call("advapi32.dll", "ConvertStringSecurityDescriptorToSecurityDescriptorW", [w, 1, out, 0]) & 4294967295
+    let sa = mem_new(24)
+    write_i32(sa, 24)
+    write_i64(sa + 8, read_i64(out))
+    free_bytes(out, 8)
+    win_wfree(w)
+    return if ok == 0 { 0 } else { sa }
+}
+
+// Makes or opens our private namespace, which only members of sid can do: an
+// ordinary program cannot take our names first, nor open them. Its handle, or
+// minus the Windows error.
+@capabilities(ffi, net)
+fn helper_namespace(boundary: str, sid: str) -> i64 {
+    let wname = win_wide(boundary)
+    let wsid = win_wide(sid)
+    let psid = mem_new(8)
+    let pb = mem_new(8)
+    let alias = win_wide("knet-priv")
+    let sa = helper_security(sid)
+    let mut h = -87
+    if sa != 0 and (net_call("advapi32.dll", "ConvertStringSidToSidW", [wsid, psid]) & 4294967295) != 0 {
+        write_i64(pb, net_call("kernel32.dll", "CreateBoundaryDescriptorW", [wname, 0]))
+        if read_i64(pb) != 0 and (net_call("kernel32.dll", "AddSIDToBoundaryDescriptor", [pb, read_i64(psid)]) & 4294967295) != 0 {
+            let create = net_fn("kernel32.dll", "CreatePrivateNamespaceW")
+            let openit = net_fn("kernel32.dll", "OpenPrivateNamespaceW")
+            let mut tries = 0
+            // its maker may close it between our two calls
+            while h <= 0 and tries < 3 {
+                tries = tries + 1
+                h = call3(create, sa, read_i64(pb), alias)
+                if h == 0 {
+                    let e = net_last_error()
+                    h = -e
+                    // 183: somebody of ours made it already
+                    if e == 183 {
+                        h = call2(openit, read_i64(pb), alias)
+                        if h == 0 { h = -net_last_error() }
+                    }
+                }
+            }
+        } else {
+            h = -net_last_error()
+        }
+    }
+    free_bytes(psid, 8)
+    free_bytes(pb, 8)
+    win_wfree(wname)
+    win_wfree(wsid)
+    win_wfree(alias)
+    return h
+}
+
+// Tells an older helper (one left blocking after its program went away) to
+// leave, and waits for it. In "up" only once our own block is in place, so
+// there is no gap. True when we are the only one.
+@capabilities(ffi, net)
+fn helper_take_over() -> bool {
+    if net_dry() { return net_plan("SetEvent knet-helper-quit, wait for knet-helper mutex") == 0 }
+    let k = open("kernel32.dll")
+    if helper_get(HELPER_QUIT) == 0 {
+        let sid = text_get(helper_at(HELPER_NS_SID))
+        if helper_get(HELPER_NS) == 0 {
+            let ns = helper_namespace(text_get(helper_at(HELPER_NS_NAME)), sid)
+            if ns <= 0 { return false }
+            helper_set(HELPER_NS, ns)
+        }
+        let sa = helper_security(sid)
+        let en = win_wide("knet-priv\\quit")
+        let mn = win_wide("knet-priv\\helper")
+        helper_set(HELPER_QUIT, call4(sym(k, "CreateEventW"), sa, 1, 0, en))
+        helper_set(HELPER_MUTEX, call3(sym(k, "CreateMutexW"), sa, 0, mn))
+        win_wfree(en)
+        win_wfree(mn)
+        if helper_get(HELPER_QUIT) == 0 or helper_get(HELPER_MUTEX) == 0 {
+            helper_set(HELPER_QUIT, 0)
+            return false
+        }
+    }
+    let wait = sym(k, "WaitForSingleObject")
+    // 0 ours now, 128 ours because its owner died
+    let mut r = call2(wait, helper_get(HELPER_MUTEX), 0) & 4294967295
+    if r != 0 and r != 128 {
+        call1(sym(k, "SetEvent"), helper_get(HELPER_QUIT))
+        r = call2(wait, helper_get(HELPER_MUTEX), 10000) & 4294967295
+    }
+    call1(sym(k, "ResetEvent"), helper_get(HELPER_QUIT))
+    return r == 0 or r == 128
+}
+
+@capabilities(ffi, net)
+fn helper_asked_to_quit() -> bool {
+    let e = helper_get(HELPER_QUIT)
+    if e == 0 { return false }
+    return (call2(sym(open("kernel32.dll"), "WaitForSingleObject"), e, 0) & 4294967295) == 0
+}
+
+// --- what a killed helper leaves behind ---------------------------------------
+
+// Host routes and generated addresses are on the real adapter, so they stay when
+// this process is killed (until a restart of the PC). A note of them lives in
+// a registry key that a restart drops too, and only administrators can write.
+@capabilities(ffi, net)
+fn helper_note(name: str, text: str) {
+    if net_dry() {
+        println("LEFT " + name + " " + text)
+        text_put(helper_at(if name == "routes" { HELPER_FAKE_ROUTES } else { HELPER_FAKE_MADE }), 4096, text)
+        return
+    }
+    let wk = win_wide(text_get(helper_at(HELPER_NOTE_KEY)))
+    let wn = win_wide(name)
+    let wv = win_wide(text)
+    let out = mem_new(8)
+    // REG_OPTION_VOLATILE, KEY_ALL_ACCESS
+    if (net_call("advapi32.dll", "RegCreateKeyExW", [helper_get(HELPER_NOTE_ROOT), wk, 0, 0, 1, 983103, 0, out, 0]) & 4294967295) == 0 {
+        // REG_SZ; the text is plain ASCII
+        net_call("advapi32.dll", "RegSetValueExW", [read_i64(out), wn, 0, 1, wv, len(text) * 2 + 2])
+        net_call("advapi32.dll", "RegCloseKey", [read_i64(out)])
+    }
+    free_bytes(out, 8)
+    win_wfree(wk)
+    win_wfree(wn)
+    win_wfree(wv)
+}
+
+@capabilities(ffi, net)
+fn helper_noted(name: str) -> str {
+    if net_dry() { return text_get(helper_at(if name == "routes" { HELPER_FAKE_ROUTES } else { HELPER_FAKE_MADE })) }
+    let wk = win_wide(text_get(helper_at(HELPER_NOTE_KEY)))
+    let wn = win_wide(name)
+    let buf = mem_new(8192)
+    let size = mem_new(8)
+    write_i32(size, 8190)
+    // RRF_RT_REG_SZ
+    let r = net_call("advapi32.dll", "RegGetValueW", [helper_get(HELPER_NOTE_ROOT), wk, wn, 2, 0, buf, size]) & 4294967295
+    let s = if r == 0 { win_narrow(buf, (read_i32(size) & 4294967295) / 2) } else { "" }
+    free_bytes(buf, 8192)
+    free_bytes(size, 8)
+    win_wfree(wk)
+    win_wfree(wn)
+    return s
+}
+
+// A LUID as written in the note, -1 when it is not one.
+@capabilities(ffi, net)
+fn helper_luid_text(s: str) -> i64 {
+    let n = len(s)
+    if n == 0 or n > 18 { return -1 }
+    let t = str_to_ptr(s)
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        let c = get8(t + i)
+        if c < 48 or c > 57 { return -1 }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    return v
+}
+
+// The note of routes: "dest luid hop" for each, ";" between.
+@capabilities(ffi, net)
+fn helper_route_lines(servers: i64, ways: i64, count: i64) -> str {
+    let mut s = ""
+    let mut i = 0
+    while i < count {
+        let way = ways + i * NET_WAY_SIZE
+        if read_i64(way + NET_WAY_LUID) != 0 {
+            s = s + net_text(servers + i * 16) + " " + to_string(read_i64(way + NET_WAY_LUID)) + " " + net_text(way + NET_WAY_HOP) + ";"
+        }
+        i = i + 1
+    }
+    return s
+}
+
+// Writes down the routes we have, and `more` that we are about to add.
+@capabilities(ffi, net)
+fn helper_note_routes(more: str) {
+    helper_note("routes", helper_route_lines(helper_at(HELPER_SERVERS), helper_at(HELPER_WAYS), helper_get(HELPER_SERVER_COUNT)) + more)
+}
+
+// Only when no older helper runs: its routes are not leftovers.
+@capabilities(ffi, net)
+fn helper_clean_routes() {
+    let t = helper_noted("routes")
+    if len(t) == 0 { return }
+    let dest = mem_new(16)
+    let hop = mem_new(16)
+    for item in t.split(";") {
+        let w = item.split(" ")
+        if len(w) == 3 {
+            let luid = helper_luid_text(w[1])
+            if luid > 0 and net_parse(w[0], dest) and net_parse(w[2], hop) { net_del_route(luid, dest, helper_host_bits(dest), hop) }
+        }
+    }
+    free_bytes(dest, 16)
+    free_bytes(hop, 16)
+    helper_note("routes", "")
+}
+
+// At the start: a helper that is blocking has removed its addresses already, so
+// what the note still holds is nobody's.
+@capabilities(ffi, net)
+fn helper_clean_addresses() {
+    let w = helper_noted("addresses").split(" ")
+    if len(w) < 2 { return }
+    let luid = helper_luid_text(w[0])
+    let a = mem_new(16)
+    let mut i = 1
+    while i < len(w) and luid > 0 {
+        if net_parse(w[i], a) { net_del_address(luid, a) }
+        i = i + 1
+    }
+    free_bytes(a, 16)
+    helper_note("addresses", "")
+}
+
+// --- the trial ---------------------------------------------------------------
+
+// The last resort, on a thread of its own: when the orderly undo has not
+// finished `grace` ms after the end, the process ends itself, and with it go
+// the filters (dynamic session), the adapter with its addresses, routes and DNS,
+// and the packet process (job). It touches nothing the main thread can hold: no
+// lock, no socket, no memory to allocate; the functions are looked up before.
+@capabilities(ffi, net)
+fn helper_watch(gen_at: i64, gen: i64, end_at: i64, grace: i64, tick: i64, nap: i64, kill: i64) {
+    let mut since = 0
+    while read_i64(gen_at) == gen {
+        let now = call0(tick)
+        if now < read_i64(end_at) {
+            since = 0
+        } elif since == 0 {
+            since = now
+        } elif now - since >= grace {
+            // TerminateProcess on ourselves: unlike ExitProcess it cannot hang
+            // on a lock another thread holds
+            call2(kill, -1, 7)
+        }
+        call1(nap, 100)
+    }
+}
+
+// Before the first change of a trial.
+@capabilities(ffi, net)
+fn helper_trial_start() {
+    let gen = helper_get(HELPER_TRIAL_GEN) + 1
+    helper_set(HELPER_TRIAL_GEN, gen)
+    helper_set(HELPER_TRIAL_END, helper_ms() + helper_get(HELPER_TRIAL_SETUP))
+    let k = open("kernel32.dll")
+    spawn helper_watch(helper_at(HELPER_TRIAL_GEN), gen, helper_at(HELPER_TRIAL_END), helper_get(HELPER_TRIAL_GRACE), sym(k, "GetTickCount64"), sym(k, "Sleep"), sym(k, "TerminateProcess"))
+    if net_dry() { println("WATCH on " + to_string(helper_get(HELPER_TRIAL_SETUP))) }
+}
+
+// The trial is over, one way or the other. say: the program is told "trial 0".
+@capabilities(ffi, net)
+fn helper_trial_stop(say: bool) {
+    if helper_get(HELPER_TRIAL_END) == 0 { return }
+    helper_set(HELPER_TRIAL_GEN, helper_get(HELPER_TRIAL_GEN) + 1)
+    helper_set(HELPER_TRIAL_END, 0)
+    if net_dry() { println("WATCH off") }
+    if say { helper_say("trial 0") }
+}
+
+// Ends a trial whose time has run out. False when the helper should end, so
+// that Windows drops what could not be undone.
+@capabilities(ffi, process, net)
+fn helper_trial_check(now: i64) -> bool {
+    let end = helper_get(HELPER_TRIAL_END)
+    if end == 0 or now < end { return true }
+    let made = helper_get(HELPER_MADE) > 0
+    helper_remove_addresses()
+    let clean = helper_undo()
+    helper_trial_stop(false)
+    if made { helper_say("addresses ") }
+    helper_say("trial over")
+    helper_report(HELPER_OFF, "The minute is over. " + (if clean { "The normal connection is back." } else { "Some changes could not be undone; restart the PC to undo them." }))
+    return clean
+}
+
+// "" or why there is nothing to keep.
+@capabilities(ffi, net)
+fn helper_keep() -> str {
+    if helper_get(HELPER_DONE) == 0 { return "knet is not carrying this PC, so there is nothing to keep." }
+    helper_trial_stop(true)
+    return ""
+}
+
+// --- up and down -------------------------------------------------------------
+
+// Undoes what is done, last first; the block goes last. True when Windows took
+// every change back.
+@capabilities(ffi, net)
+fn helper_undo() -> bool {
+    let mut ok = true
+    if helper_did(HELPER_D_DEFAULT) and helper_default_routes(false) != 0 { ok = false }
+    if helper_did(HELPER_D_PUMP) { helper_pump_stop() }
+    if helper_did(HELPER_D_DNS) and helper_dns(false) != 0 { ok = false }
+    if helper_did(HELPER_D_HOSTS) {
+        let mut i = 0
+        while i < helper_get(HELPER_SERVER_COUNT) {
+            if helper_host_route(i, false) != 0 { ok = false }
+            i = i + 1
+        }
+    }
+    if helper_did(HELPER_D_ADDRESS) and helper_own_addresses(false) != 0 { ok = false }
+    if helper_did(HELPER_D_ADAPTER) { wintun_remove(helper_get(HELPER_ADAPTER)) }
+    if helper_did(HELPER_D_GUARD) { guard_close() }
+    mem_zero(helper_at(HELPER_WAYS), HELPER_SERVERS_MAX * NET_WAY_SIZE)
+    if helper_did(HELPER_D_HOSTS) and ok { helper_note_routes("") }
+    helper_set(HELPER_DONE, 0)
+    helper_set(HELPER_ADAPTER, 0)
+    helper_set(HELPER_LUID, 0)
+    helper_set(HELPER_STATUS, HELPER_OFF)
+    helper_set(HELPER_LEFT, 0)
+    return ok
+}
+
+// Undoes a first "up" that failed and returns the sentence.
+@capabilities(ffi, net)
+fn helper_fail(sentence: str, code: i64) -> str {
+    let clean = helper_undo()
+    helper_trial_stop(false)
+    let why = if code == 0 { "" } else { " Windows error " + to_string(code) + "." }
+    let all = sentence + why + (if clean { " Everything is as it was before." } else { " Some changes could not be undone; restart the PC to undo them." })
+    helper_report(HELPER_FAILED, all)
+    return all
+}
+
+// This PC as the way out: is there a default route past our own adapter?
+@capabilities(ffi, net)
+fn helper_online() -> bool {
+    let probe = mem_new(16)
+    let way = mem_new(NET_WAY_SIZE)
+    let mut found = false
+    for text in ["1.1.1.1", "2606:4700:4700::1111"] {
+        net_parse(text, probe)
+        if not found and helper_way(probe, way) == 0 and read_i64(way + NET_WAY_LUID) != 0 { found = true }
+    }
+    free_bytes(probe, 16)
+    free_bytes(way, NET_WAY_SIZE)
+    return found
+}
+
+@capabilities(ffi, net)
+fn helper_blocked_says() -> str {
+    if helper_get(HELPER_SERVER_COUNT) == 0 { return "There is no network. knet goes on by itself when there is one." }
+    return "There is no way to the server right now. Nothing leaves until the network is back."
+}
+
+// "" or the sentence why not.
+@capabilities(ffi, process, net)
+fn helper_up(w: HelperWord) -> str {
+    if helper_get(HELPER_DONE) != 0 { return helper_change(w) }
+    let program = helper_program()
+    if len(program) == 0 {
+        let why = "Windows did not say which program knet is, so nothing was changed. Turn knet off and on again."
+        helper_report(HELPER_FAILED, why)
+        return why
+    }
+    let mut i = 0
+    while i < len(w.servers) {
+        helper_server_address(w.servers[i], helper_at(HELPER_SERVERS + i * 16))
+        i = i + 1
+    }
+    helper_set(HELPER_SERVER_COUNT, len(w.servers))
+    helper_set(HELPER_KILL, if w.kill { 1 } else { 0 })
+    helper_set(HELPER_LAN, if w.lan { 1 } else { 0 })
+    helper_set(HELPER_QUIC, if w.quic { 1 } else { 0 })
+    // the watching thread runs before anything changes
+    if w.trial { helper_trial_start() }
+
+    // 1: the block, before anything moves
+    helper_mark(HELPER_D_GUARD)
+    let mut code = guard_open()
+    if code == 0 { code = guard_apply(w.kill, w.lan, w.quic, 0, program) }
+    if code != 0 { return helper_fail("Could not put the block in place.", code) }
+    if not helper_take_over() { return helper_fail("An older knet helper is still running and did not stop. Restart the PC.", 0) }
+    helper_clean_routes()
+
+    // 2: the adapter
+    if not wintun_load(wintun_folder(helper_exe()) + "\\wintun.dll") { return helper_fail("Could not load wintun.dll from knet's own folder. Put the file knet came with back there.", wintun_error()) }
+    helper_mark(HELPER_D_ADAPTER)
+    let adapter = wintun_adapter("knet")
+    if adapter == 0 { return helper_fail("Could not create the knet network adapter.", wintun_error()) }
+    helper_set(HELPER_ADAPTER, adapter)
+    helper_set(HELPER_LUID, wintun_luid(adapter))
+    if helper_get(HELPER_LUID) == 0 { return helper_fail("Windows did not say which adapter it made.", 0) }
+    code = guard_apply(w.kill, w.lan, w.quic, helper_get(HELPER_LUID), program)
+    if code != 0 { return helper_fail("Could not let the knet adapter through the block.", code) }
+    // metric 0: before every other adapter, also a fast cable
+    code = net_set_interface(helper_get(HELPER_LUID), false, 1420, 0)
+    if code == 0 { code = net_set_interface(helper_get(HELPER_LUID), true, 1420, 0) }
+    if code != 0 { return helper_fail("Could not set up the knet adapter.", code) }
+
+    // 3: addresses and routes
+    helper_mark(HELPER_D_ADDRESS)
+    code = helper_own_addresses(true)
+    if code != 0 { return helper_fail("Could not give the knet adapter its addresses.", code) }
+    helper_mark(HELPER_D_HOSTS)
+    let way = mem_new(NET_WAY_SIZE)
+    let mut reachable = 0
+    i = 0
+    code = 0
+    while i < len(w.servers) and code == 0 {
+        if helper_way(helper_at(HELPER_SERVERS + i * 16), way) == 0 {
+            reachable = reachable + 1
+            mem_copy(helper_at(HELPER_WAYS + i * NET_WAY_SIZE), way, NET_WAY_SIZE)
+            helper_note_routes("")
+            code = helper_host_route(i, true)
+        }
+        i = i + 1
+    }
+    free_bytes(way, NET_WAY_SIZE)
+    if code != 0 { return helper_fail("Could not add the route to the server.", code) }
+    if len(w.servers) > 0 and reachable == 0 { return helper_fail("There is no way to the server. Check that this PC is online.", 0) }
+    helper_mark(HELPER_D_DNS)
+    code = helper_dns(true)
+    if code != 0 { return helper_fail("Could not set the DNS servers of the knet adapter.", code) }
+
+    // 4: the packet process, then everything goes its way
+    helper_mark(HELPER_D_PUMP)
+    code = helper_pump_start()
+    if code != 0 { return helper_fail("Could not start the packet process.", code) }
+    helper_set(HELPER_RESTARTS, 0)
+    helper_set(HELPER_PUMP_SINCE, helper_ms())
+    helper_set(HELPER_RESTART_AT, 0)
+    helper_mark(HELPER_D_DEFAULT)
+    code = helper_default_routes(true)
+    if code != 0 { return helper_fail("Could not send the PC's traffic into the tunnel.", code) }
+    if len(w.servers) > 0 or helper_online() {
+        helper_report(HELPER_UP, guard_facts())
+    } else {
+        helper_report(HELPER_BLOCKED, helper_blocked_says())
+    }
+    if w.trial {
+        helper_set(HELPER_TRIAL_END, helper_ms() + helper_get(HELPER_TRIAL_MS))
+        if net_dry() { println("WATCH end " + to_string(helper_get(HELPER_TRIAL_MS))) }
+        helper_say("trial " + to_string(helper_get(HELPER_TRIAL_MS) / 1000))
+    }
+    return ""
+}
+
+// True when one of these routes goes to dest over the same way.
+@capabilities(ffi, net)
+fn helper_has_route(servers: i64, ways: i64, count: i64, dest: i64, way: i64) -> bool {
+    let mut i = 0
+    while i < count {
+        let other = ways + i * NET_WAY_SIZE
+        if mem_same(servers + i * 16, dest, 16) and read_i64(other + NET_WAY_LUID) == read_i64(way + NET_WAY_LUID) and mem_same(other + NET_WAY_HOP, way + NET_WAY_HOP, 16) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// "up" while something is in place (up or blocked). Nothing is taken away before
+// its successor is there. "" or what stayed as it was, and why.
+@capabilities(ffi, process, net)
+fn helper_change(w: HelperWord) -> str {
+    let old_count = helper_get(HELPER_SERVER_COUNT)
+    let old = helper_at(HELPER_SERVERS)
+    let old_ways = helper_at(HELPER_WAYS)
+    let count = len(w.servers)
+    let size = HELPER_SERVERS_MAX * 16
+    let ways_size = HELPER_SERVERS_MAX * NET_WAY_SIZE
+    let fresh = mem_new(size)
+    let ways = mem_new(ways_size)
+    let way = mem_new(NET_WAY_SIZE)
+
+    // 1: the ways to the new servers, past our own adapter
+    let mut found = 0
+    let mut i = 0
+    while i < count {
+        let dest = fresh + i * 16
+        helper_server_address(w.servers[i], dest)
+        if helper_way(dest, way) == 0 and read_i64(way + NET_WAY_LUID) != 0 {
+            mem_copy(ways + i * NET_WAY_SIZE, way, NET_WAY_SIZE)
+            found = found + 1
+        } else {
+            // no way right now: a server we had keeps the route it has
+            let mut j = 0
+            while j < old_count {
+                if mem_same(old + j * 16, dest, 16) { mem_copy(ways + i * NET_WAY_SIZE, old_ways + j * NET_WAY_SIZE, NET_WAY_SIZE) }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+
+    // 2: the filters, in one transaction
+    let mut code = guard_apply(w.kill, w.lan, w.quic, helper_get(HELPER_LUID), helper_program())
+    let mut says = ""
+    if code != 0 {
+        says = "The block could not be changed, so everything stays as it was. Windows error " + to_string(code) + "."
+    } else {
+        helper_set(HELPER_KILL, if w.kill { 1 } else { 0 })
+        helper_set(HELPER_LAN, if w.lan { 1 } else { 0 })
+
+        // 3: the new host routes
+        helper_note_routes(helper_route_lines(fresh, ways, count))
+        i = 0
+        while i < count and code == 0 {
+            let w_at = ways + i * NET_WAY_SIZE
+            if read_i64(w_at + NET_WAY_LUID) != 0 and not helper_has_route(old, old_ways, old_count, fresh + i * 16, w_at) {
+                code = net_add_route(read_i64(w_at + NET_WAY_LUID), fresh + i * 16, helper_host_bits(fresh + i * 16), w_at + NET_WAY_HOP, 0)
+            }
+            if code == 0 { i = i + 1 }
+        }
+        if code != 0 {
+            says = "Could not add the route to the new server, so knet still uses the old one. Windows error " + to_string(code) + "."
+            // take back the ones just added
+            let added = i
+            i = 0
+            while i < added {
+                let w_at = ways + i * NET_WAY_SIZE
+                if read_i64(w_at + NET_WAY_LUID) != 0 and not helper_has_route(old, old_ways, old_count, fresh + i * 16, w_at) {
+                    net_del_route(read_i64(w_at + NET_WAY_LUID), fresh + i * 16, helper_host_bits(fresh + i * 16), w_at + NET_WAY_HOP)
+                }
+                i = i + 1
+            }
+            found = 1
+        } else {
+            // 4: the old routes that no new one replaces
+            i = 0
+            while i < old_count {
+                if not helper_has_route(fresh, ways, count, old + i * 16, old_ways + i * NET_WAY_SIZE) { helper_host_route(i, false) }
+                i = i + 1
+            }
+            mem_copy(old, fresh, size)
+            mem_copy(old_ways, ways, ways_size)
+            helper_set(HELPER_SERVER_COUNT, count)
+        }
+        helper_note_routes("")
+        if says == "" { helper_set(HELPER_LEFT, 0) }
+
+        // The packet process is told about QUIC when it starts. After a program
+        // that went away there is none.
+        let missing = not helper_did(HELPER_D_PUMP)
+        if (missing and says == "") or (not missing and w.quic != (helper_get(HELPER_QUIC) == 1)) {
+            helper_set(HELPER_QUIC, if w.quic { 1 } else { 0 })
+            helper_pump_stop()
+            helper_mark(HELPER_D_PUMP)
+            helper_set(HELPER_RESTARTS, 0)
+            helper_set(HELPER_RESTART_AT, 0)
+            if helper_pump_start() == 0 { helper_set(HELPER_PUMP_SINCE, helper_ms()) }
+        }
+
+        let online = if helper_get(HELPER_SERVER_COUNT) == 0 { helper_online() } else { found > 0 }
+        if online and helper_pump_alive() {
+            helper_report(HELPER_UP, guard_facts())
+        } else {
+            helper_report(HELPER_BLOCKED, if online { "The packet process stopped. Nothing leaves until it runs again." } else { helper_blocked_says() })
+        }
+    }
+    free_bytes(fresh, size)
+    free_bytes(ways, ways_size)
+    free_bytes(way, NET_WAY_SIZE)
+    return says
+}
+
+// "" or why it did not work.
+@capabilities(ffi, process, net)
+fn helper_down() -> str {
+    // nothing of ours: an older helper may still be blocking, and "down" means it
+    if helper_get(HELPER_DONE) == 0 {
+        if not helper_take_over() {
+            let why = "An older knet helper is still running and did not stop. Restart the PC."
+            helper_report(HELPER_FAILED, why)
+            return why
+        }
+        helper_clean_routes()
+    }
+    let clean = helper_undo()
+    helper_trial_stop(true)
+    let why = "Some changes could not be undone; restart the PC to undo them."
+    helper_report(HELPER_OFF, if clean { "The normal connection is back." } else { why })
+    return if clean { "" } else { why }
+}
+
+// --- generated addresses on the PC's own network -------------------------
+
+// out: luid, prefix (24 bytes), as net_announced_prefix.
+@capabilities(ffi, net)
+fn helper_prefix(out: i64) -> bool {
+    if net_dry() {
+        mem_zero(out, 24)
+        let n = helper_get(HELPER_FAKE_NET)
+        if n == 0 { return false }
+        write_i64(out, 100 + n)
+        net_parse("2001:db8:" + to_string(n) + ":1::", out + 8)
+        return true
+    }
+    return net_announced_prefix(helper_get(HELPER_LUID), out)
+}
+
+@capabilities(ffi, net)
+fn helper_remove_addresses() {
+    let luid = helper_get(HELPER_MADE_LUID)
+    let mut i = 0
+    while i < helper_get(HELPER_MADE) {
+        net_del_address(luid, helper_at(HELPER_ADDRESSES + i * 16))
+        i = i + 1
+    }
+    if helper_get(HELPER_MADE) > 0 { helper_note("addresses", "") }
+    helper_set(HELPER_MADE, 0)
+}
+
+@capabilities(ffi, net)
+fn helper_address_list() -> str {
+    let mut s = ""
+    let mut i = 0
+    while i < helper_get(HELPER_MADE) {
+        if i > 0 { s = s + "," }
+        s = s + net_text(helper_at(HELPER_ADDRESSES + i * 16))
+        i = i + 1
+    }
+    return s
+}
+
+// Replaces the generated addresses with count new ones (0: just removes them).
+// "" or why there are none.
+@capabilities(ffi, net)
+fn helper_make_addresses(count: i64) -> str {
+    helper_remove_addresses()
+    let mut says = ""
+    if count > 0 {
+        let pre = mem_new(24)
+        if not helper_prefix(pre) {
+            says = "This network does not announce an IPv6 range, so no addresses can be generated here."
+        } else {
+            helper_set(HELPER_MADE_LUID, read_i64(pre))
+            mem_copy(helper_at(HELPER_PREFIX), pre + 8, 16)
+            let want = if count > HELPER_ADDRESSES_MAX { HELPER_ADDRESSES_MAX } else { count }
+            let mut note = to_string(read_i64(pre))
+            let mut i = 0
+            while i < want {
+                let a = helper_at(HELPER_ADDRESSES + i * 16)
+                mem_copy(a, pre + 8, 8)
+                if net_dry() {
+                    // the same addresses every run, so the plan can be compared
+                    write_i64(a + 8, 0)
+                    put8(a + 15, i + 16)
+                } else {
+                    net_random(a + 8, 8)
+                }
+                note = note + " " + net_text(a)
+                i = i + 1
+            }
+            // written down before they exist, so none can be forgotten
+            helper_note("addresses", note)
+            i = 0
+            let mut code = 0
+            while i < want and code == 0 {
+                code = net_add_address(read_i64(pre), helper_at(HELPER_ADDRESSES + i * 16), 128, true)
+                if code == 0 { i = i + 1  helper_set(HELPER_MADE, i) }
+            }
+            if code != 0 {
+                helper_remove_addresses()
+                says = "Windows would not add the generated addresses. Windows error " + to_string(code) + "."
+            }
+        }
+        free_bytes(pre, 24)
+    }
+    helper_say("addresses " + helper_address_list())
+    return says
+}
+
+// Drops the generated addresses when the network is no longer the one they were
+// made for, and puts back one Windows has lost on the same network.
+@capabilities(ffi, net)
+fn helper_check_addresses() {
+    if helper_get(HELPER_MADE) == 0 { return }
+    let pre = mem_new(24)
+    if not helper_prefix(pre) or read_i64(pre) != helper_get(HELPER_MADE_LUID) or not mem_same(pre + 8, helper_at(HELPER_PREFIX), 8) {
+        helper_remove_addresses()
+        helper_say("addresses ")
+    } elif not net_dry() {
+        let luid = helper_get(HELPER_MADE_LUID)
+        let mut i = 0
+        while i < helper_get(HELPER_MADE) {
+            let a = helper_at(HELPER_ADDRESSES + i * 16)
+            if not net_has_address(luid, a) { net_add_address(luid, a, 128, true) }
+            i = i + 1
+        }
+    }
+    free_bytes(pre, 24)
+}
+
+// --- the loop ----------------------------------------------------------------
+
+// Seconds to wait before start number n of a pump that keeps dying.
+fn helper_delay(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    if n == 1 { return 1 }
+    if n == 2 { return 2 }
+    if n == 3 { return 5 }
+    return 10
+}
+
+// Every two seconds and at once after a change: follow the network, look after
+// the packet process, say what changed.
+@capabilities(ffi, process, net)
+fn helper_tick(now: i64) {
+    helper_check_addresses()
+    // without a packet process: blocking for a program that went away
+    if not helper_did(HELPER_D_DEFAULT) or not helper_did(HELPER_D_PUMP) { return }
+    let online = if helper_get(HELPER_SERVER_COUNT) == 0 { helper_online() } else { helper_follow() }
+    if not net_dry() {
+        helper_own_addresses(true)
+        helper_default_routes(true)
+    }
+    let mut alive = helper_pump_alive()
+    if alive and now - helper_get(HELPER_PUMP_SINCE) > 60000 { helper_set(HELPER_RESTARTS, 0) }
+    if not alive {
+        if helper_get(HELPER_RESTART_AT) == 0 {
+            if helper_get(HELPER_STATUS) != HELPER_BLOCKED { helper_report(HELPER_BLOCKED, "The packet process stopped. Nothing leaves until it runs again.") }
+            helper_set(HELPER_RESTART_AT, now + helper_delay(helper_get(HELPER_RESTARTS)) * 1000)
+        }
+        if now >= helper_get(HELPER_RESTART_AT) {
+            if not net_dry() and helper_get(HELPER_PUMP) != 0 {
+                win_close(helper_get(HELPER_PUMP))
+            }
+            helper_set(HELPER_PUMP, 0)
+            helper_set(HELPER_RESTARTS, helper_get(HELPER_RESTARTS) + 1)
+            helper_set(HELPER_RESTART_AT, 0)
+            if helper_pump_start() == 0 {
+                helper_set(HELPER_PUMP_SINCE, now)
+                alive = true
+            }
+        }
+    }
+    if not online and helper_get(HELPER_STATUS) == HELPER_UP {
+        helper_report(HELPER_BLOCKED, helper_blocked_says())
+    } elif online and alive and helper_get(HELPER_STATUS) == HELPER_BLOCKED {
+        helper_report(HELPER_UP, guard_facts())
+    }
+}
+
+// One line from the program. Every word gets exactly one "done", last. False
+// when the helper should end.
+@capabilities(ffi, process, net)
+fn helper_handle(line: str) -> bool {
+    let w = helper_parse(line)
+    let mut says = w.error
+    let mut going = true
+    if w.kind == "up" { says = helper_up(w) }
+    elif w.kind == "keep" { says = helper_keep() }
+    elif w.kind == "down" { says = helper_down() }
+    elif w.kind == "addresses" { says = helper_make_addresses(w.count) }
+    elif w.kind == "bye" {
+        // the block of a knet that was ended goes on "down" alone, whoever holds it
+        if helper_get(HELPER_LEFT) == 0 {
+            helper_remove_addresses()
+            helper_undo()
+            helper_trial_stop(true)
+            helper_report(HELPER_OFF, "The helper has ended.")
+        }
+        going = false
+    }
+    helper_say(if len(says) == 0 { "done" } else { "done " + says })
+    return going
+}
+
+// --- when the program is gone ------------------------------------------------
+
+// The program on the other side disappeared. True: keep blocking and ask the
+// owner. False: everything has been undone. During a trial it is always undone:
+// the user has not yet said that knet may stay.
+@capabilities(ffi, net)
+fn helper_lost() -> bool {
+    helper_set(HELPER_FD, -1)
+    helper_remove_addresses()
+    if helper_get(HELPER_KILL) == 1 and helper_did(HELPER_D_GUARD) and helper_get(HELPER_TRIAL_END) == 0 {
+        // the port may now belong to anyone, so nothing may be sent to it
+        helper_pump_stop()
+        helper_set(HELPER_DONE, helper_get(HELPER_DONE) & (127 - HELPER_D_PUMP))
+        helper_set(HELPER_STATUS, HELPER_BLOCKED)
+        helper_set(HELPER_LEFT, 1)
+        return true
+    }
+    helper_undo()
+    helper_trial_stop(false)
+    return false
+}
+
+// answer 1: open knet again (keep blocking), 2: restore the normal connection.
+// True when the helper should end.
+@capabilities(ffi, process, net)
+fn helper_answer(answer: i64) -> bool {
+    if answer == 2 {
+        helper_undo()
+        return true
+    }
+    if net_dry() {
+        net_plan("CreateProcessW explorer.exe " + helper_program() + " (not elevated)")
+    } else {
+        // through Explorer, so that knet does not start with our rights; Windows says
+        // where Explorer is, not the environment this helper was started with
+        let explorer = win_windows_dir() + "\\explorer.exe"
+        let wexe = win_wide(explorer)
+        let wline = win_wide(win_quote(explorer) + " " + win_quote(helper_program()))
+        let startup = mem_new(HELPER_STARTUP_SIZE)
+        write_i32(startup, HELPER_STARTUP_SIZE)
+        let process = mem_new(HELPER_PROCESS_SIZE)
+        if (net_call("kernel32.dll", "CreateProcessW", [wexe, wline, 0, 0, 0, 0, 0, 0, startup, process]) & 4294967295) != 0 {
+            win_close(read_i64(process))
+            win_close(read_i64(process + HELPER_PROCESS_THREAD))
+        }
+        free_bytes(startup, HELPER_STARTUP_SIZE)
+        free_bytes(process, HELPER_PROCESS_SIZE)
+        win_wfree(wexe)
+        win_wfree(wline)
+    }
+    return false
+}
+
+// A service has no screen of its own: the box goes to the user's session.
+// Nothing is ever started from here, so it only offers to restore. Writes 2
+// (restore), 3 (could not ask, or nobody answered) or 4 (stay blocked).
+@capabilities(ffi, net)
+fn helper_box_far(state: i64) {
+    let title = "knet stopped"
+    let text = "knet was ended while its kill switch was on, so this PC's internet is still blocked.\n\nRestore the normal connection now?\n\nNo keeps it blocked. You can open knet and turn it on again."
+    if net_dry() {
+        net_plan("WTSSendMessageW " + title)
+        write_i64(state + HELPER_ANSWER, 3)
+        return
+    }
+    let wt = win_wide(title)
+    let wx = win_wide(text)
+    let answer = mem_new(8)
+    // MB_YESNO, warning icon, No is the one that Enter means: whoever is typing just
+    // then must not lift the block. Wait for the answer, at most five minutes: this
+    // box stays on the screen also when the next knet has long taken over
+    let r = net_call("wtsapi32.dll", "WTSSendMessageW", [0, helper_get(HELPER_SESSION), wt, len(title) * 2, wx, len(text) * 2, 4 | 48 | 256, 300, answer, 1]) & 4294967295
+    let said = read_i32(answer) & 4294967295
+    free_bytes(answer, 8)
+    win_wfree(wt)
+    win_wfree(wx)
+    write_i64(state + HELPER_ANSWER, if r != 0 and said == 6 { 2 } elif r != 0 and said == 7 { 4 } else { 3 })
+}
+
+// Writes 1 (yes), 2 (no) or 3: the box could not be shown, which decides nothing.
+@capabilities(ffi, net)
+fn helper_box(state: i64) {
+    if helper_is_service() {
+        helper_box_far(state)
+        return
+    }
+    let title = win_wide("knet stopped")
+    let text = win_wide("knet was ended while its kill switch was on, so this PC's internet is still blocked.\n\nYes: open knet again (stays blocked).\nNo: restore the normal connection.")
+    // MB_YESNO, warning icon, foreground, topmost; IDYES 6, IDNO 7
+    let r = call4(net_fn("user32.dll", "MessageBoxW"), 0, text, title, 4 | 48 | 65536 | 262144) & 4294967295
+    win_wfree(title)
+    win_wfree(text)
+    write_i64(state + HELPER_ANSWER, if r == 6 { 1 } elif r == 7 { 2 } else { 3 })
+}
+
+// The next knet cannot start the service while it runs, so it leaves its port and
+// secret in the user's own registry. Each such call is tried once, with every
+// check of a start. True: that knet is connected now.
+@capabilities(ffi, net)
+fn helper_called() -> bool {
+    let call = service_called(text_get(helper_at(HELPER_OWNER)), text_get(helper_at(HELPER_CALL_KEY)))
+    if call == "" or call == text_get(helper_at(HELPER_CALL)) { return false }
+    text_put(helper_at(HELPER_CALL), 256, call)
+    let w = call.split(" ")
+    return len(w) == 3 and helper_args_good(w[0], w[1]) and helper_meet(helper_number(w[0], 65535), w[1]) == 0
+}
+
+// Blocks until the user restores or signs out, a newer helper takes over or
+// Windows stops the service: false, everything is undone. True: the service was
+// called and the next knet is connected; the block still stands. After "open knet
+// again" the box comes back in a minute if nothing took over.
+@capabilities(ffi, process, net)
+fn helper_wait_blocked() -> bool {
+    // an answer given after the last time is not about this one
+    if helper_get(HELPER_ANSWER) != 0 {
+        helper_set(HELPER_ANSWER, 0)
+        helper_set(HELPER_BOX, 0)
+    }
+    let service = helper_is_service()
+    let mut box_at = 0
+    let mut called = false
+    let mut rounds = 0
+    let mut signed_out = 0
+    loop {
+        if helper_get(HELPER_BOX) == 0 and helper_ms() >= box_at {
+            helper_set(HELPER_BOX, 1)
+            spawn helper_box(g_get(186))
+        }
+        sleep(250)
+        // A sign-out or shutdown that was quicker than knet: nobody is left to ask,
+        // and with fast startup the service would still block the next morning.
+        rounds = rounds + 1
+        if service and rounds % 8 == 0 { signed_out = if service_session_there(helper_get(HELPER_SESSION)) { 0 } else { signed_out + 1 } }
+        if helper_asked_to_quit() or (service and (kryos_service_control() != 0 or signed_out > 1)) {
+            helper_undo()
+            break
+        }
+        called = service and helper_called()
+        if called { break }
+        let answer = helper_get(HELPER_ANSWER)
+        if answer != 0 {
+            helper_set(HELPER_ANSWER, 0)
+            helper_set(HELPER_BOX, 0)
+            if answer < 3 and helper_answer(answer) { break }
+            // after "stay blocked" it does not come back every minute
+            box_at = helper_ms() + (if answer == 4 { 3600000 } else { 60000 })
+        }
+    }
+    return called
+}
+
+// Arguments of `knet.exe helper <port> <secret>`. Returns the exit code.
+@capabilities(ffi, process, net)
+fn helper_main(port_text: str, secret: str) -> i64 {
+    // before anything asks for a DLL by name
+    win_dlls_only_system()
+    if not helper_args_good(port_text, secret) { return 2 }
+    helper_reset()
+    // without rights nothing here can work, so do not half start
+    if not helper_elevated() { return 3 }
+    return helper_serve(port_text, secret)
+}
+
+// Connects to the program on port; each side proves that it knows the secret.
+// From then on it is the program whose words count. 0, or the exit code.
+@capabilities(ffi, net)
+fn helper_meet(port: i64, secret: str) -> i64 {
+    let local = mem_new(16)
+    net_parse("127.0.0.1", local)
+    let fd = kryos_tcp_connect_addr(local, port, 0, 5000)
+    free_bytes(local, 16)
+    if fd < 0 { return 4 }
+    // A service is started and called by whoever may do so: before a word is said,
+    // who listens there is looked at.
+    if helper_is_service() {
+        let why = service_peer_why(fd, port, text_get(helper_at(HELPER_OWNER)), wintun_own_exe())
+        if why != "" {
+            println("REFUSED " + why)
+            tcp_close(fd)
+            return 6
+        }
+    }
+    write_i64(helper_at(HELPER_READ_LEN), 0)
+    if not helper_greet(fd, secret, helper_at(HELPER_READ), helper_at(HELPER_READ_LEN)) {
+        tcp_close(fd)
+        return 5
+    }
+    if helper_is_service() { helper_set(HELPER_SESSION, helper_session(fd, port)) }
+    helper_set(HELPER_PORT, port)
+    text_put(helper_at(HELPER_SECRET), 96, secret)
+    text_put(helper_at(HELPER_PROGRAM), 2048, helper_find_program(fd, port))
+    helper_set(HELPER_FD, fd)
+    return 0
+}
+
+// The box of a blocked service stays on the screen when the next knet has come. Its
+// "restore" counts as long as the block it asks about still stands.
+@capabilities(ffi, net)
+fn helper_late_answer() {
+    let answer = helper_get(HELPER_ANSWER)
+    helper_set(HELPER_ANSWER, 0)
+    helper_set(HELPER_BOX, 0)
+    if answer == 2 and helper_get(HELPER_LEFT) == 1 {
+        let clean = helper_undo()
+        helper_report(HELPER_OFF, if clean { "The normal connection is back." } else { "Some changes could not be undone; restart the PC to undo them." })
+    }
+}
+
+// Does what the program says. True: it is gone, or it left while what stood
+// before it came still stands. False: everything is undone.
+@capabilities(ffi, process, net)
+fn helper_words() -> bool {
+    let fd = helper_get(HELPER_FD)
+    let mut next = 0
+    let mut running = true
+    let mut gone = false
+    while running {
+        let line = helper_line(fd, helper_at(HELPER_READ), helper_at(HELPER_READ_LEN), 500)
+        if line == "X" {
+            running = false
+            gone = true
+        } elif len(line) > 0 {
+            running = helper_handle(substr(line, 1, len(line)))
+            gone = not running and helper_get(HELPER_LEFT) == 1
+            next = 0
+        }
+        if running and helper_get(HELPER_ANSWER) != 0 { helper_late_answer() }
+        if running and not helper_trial_check(helper_ms()) { running = false }
+        // Windows stops the service: shutdown, or an administrator
+        if running and helper_is_service() and kryos_service_control() != 0 {
+            helper_remove_addresses()
+            helper_undo()
+            helper_trial_stop(false)
+            running = false
+        }
+        if running and helper_asked_to_quit() {
+            helper_remove_addresses()
+            helper_undo()
+            helper_trial_stop(false)
+            helper_report(HELPER_OFF, "A newer knet took over.")
+            running = false
+        }
+        if running and helper_ms() >= next {
+            helper_tick(helper_ms())
+            next = helper_ms() + 2000
+        }
+    }
+    tcp_close(fd)
+    return gone
+}
+
+// The helper's work, for both ways it is started. port_text and secret are
+// checked by the caller. A service goes on as "running" while it blocks for a
+// program that is gone: Windows ends one that said "stopped" after 20 seconds,
+// and the block would go with it.
+@capabilities(ffi, process, net)
+fn helper_serve(port_text: str, secret: str) -> i64 {
+    let code = helper_meet(helper_number(port_text, 65535), secret)
+    if code != 0 { return code }
+    helper_clean_addresses()
+    helper_report(HELPER_OFF, "The helper is ready.")
+    while helper_words() and helper_lost() {
+        if not helper_wait_blocked() { break }
+        helper_report(HELPER_BLOCKED, "The helper is ready. The block from before still stands.")
+    }
+    return 0
+}
+
+// The Windows session of the program at the other end.
+@capabilities(ffi, net)
+fn helper_session(fd: i64, port: i64) -> i64 {
+    let pid = win_port_pid(port, helper_names(fd) / 65536)
+    let out = mem_new(8)
+    net_call("kernel32.dll", "ProcessIdToSessionId", [pid, out])
+    let s = read_i32(out) & 4294967295
+    free_bytes(out, 8)
+    return s
+}

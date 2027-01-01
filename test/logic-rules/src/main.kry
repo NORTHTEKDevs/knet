@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use check
+use rules_tests
+use filter_tests
+use dns_tests
+use mem_tests
+use extra_tests
+
+extern {
+    fn kryos_time_now_millis() -> i64
+}
+
+@capabilities(ffi, fs:read, fs:write, process)
+fn main() {
+    let a = args()
+    let what = if len(a) > 1 { a[len(a) - 1] } else { "all" }
+    if what == "mem-short" { test_memory(20000) }
+    if what == "mem-long" { test_memory(200000) }
+    if what == "rules" or what == "all" {
+        test_rules()
+        test_trackers()
+        test_filter()
+        test_threads()
+    }
+    if what == "extra" or what == "all" {
+        test_bad_text()
+        test_dead_rules()
+        test_junk()
+        test_two_loads()
+    }
+    if what == "speed" or what == "all" { test_speed() }
+    if what == "dns" or what == "all" {
+        test_real()
+        test_make()
+        test_broken()
+        test_learn()
+        test_cache()
+        test_dns_threads()
+    }
+    if what == "fuzz" or what == "all" { test_fuzz(200000) }
+    println("{g_get(310)} checks, {g_get(311)} failed")
+    if g_get(311) > 0 { exit(1) }
+}

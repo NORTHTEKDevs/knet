@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use pump
+
+@capabilities(all)
+fn main() {
+    let all = args()
+    let mut rest: [str] = []
+    let mut i = 1
+    while i < len(all) {
+        rest = push(rest, all[i])
+        i = i + 1
+    }
+    exit(pump_main(rest))
+}

@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Which network the PC is on, the known ones, and "turn on when the network
+// is new".
+//
+// A network is told apart by the gateway's hardware address and the kind of
+// adapter: no administrator rights and no location permission. Only a salted
+// hash of that goes into the settings, at most 64, the longest unused first.
+use mem
+use win
+use addr
+use config
+use core
+use comfort
+use json
+use stats
+use netcfg
+use std::ffi::{read_i32, read_i64, write_i32, write_i64}
+
+extern {
+    fn kryos_hmac_sha256_raw(key: i64, key_len: i64, data: i64, data_len: i64, out: i64) -> i64
+    fn kryos_random_bytes(p: i64, n: i64) -> i32
+}
+
+// 0 lock. 8: the network now, kind * 2^48 + gateway hardware address, 0 none.
+// 16: the adapter's kind also when the gateway says nothing. 24: its name (200).
+// 232: 1 once knet has looked for the first time.
+let NETS: i64 = nets_new()
+
+@capabilities(all)
+fn nets_new() -> i64 {
+    let a = mem_new(256)
+    write_i64(a, lock_new())
+    return a
+}
+
+@capabilities(all)
+fn nets_kind_word(kind: i64) -> str { return ["none", "wifi", "cable"][kind] }
+
+// --- the known ones ----------------------------------------------------------
+
+// 16 bytes of HMAC(salt, identity) as hex. The salt is made on first use.
+@capabilities(all)
+fn nets_hash(id: i64) -> str {
+    let m = mem_new(64)
+    if not hex_to(cfg_net_text(0), m, 16) {
+        if kryos_random_bytes(m, 16) != 0 {
+            free_bytes(m, 64)
+            return ""
+        }
+        cfg_net_set(0, 64, hex_of(m, 16))
+    }
+    write_i64(m + 16, id)
+    let mut out = ""
+    if kryos_hmac_sha256_raw(m, 16, m + 16, 8, m + 32) == 1 { out = hex_of(m + 32, 16) }
+    free_bytes(m, 64)
+    return out
+}
+
+@capabilities(all)
+fn nets_list() -> [str] {
+    let mut out = [""]
+    pop(out)
+    for one in cfg_net_text(64).split(",") {
+        if len(one) == 32 { out = push(out, one) }
+    }
+    return out
+}
+
+@capabilities(all)
+fn nets_known(id: i64) -> bool {
+    if id == 0 or cfg_net_text(64) == "" { return false }
+    let h = nets_hash(id)
+    for one in nets_list() {
+        if one == h { return true }
+    }
+    return false
+}
+
+// Takes h out, and puts it at the end again when keep: the list is in the order
+// of last use. True when that changed it.
+@capabilities(all)
+fn nets_move(h: str, keep: bool) -> bool {
+    let mut out = [""]
+    pop(out)
+    for one in nets_list() {
+        if one != h { out = push(out, one) }
+    }
+    if keep { out = push(out, h) }
+    let mut first = if len(out) > 64 { len(out) - 64 } else { 0 }
+    let mut s = ""
+    while first < len(out) {
+        s = s + (if s == "" { "" } else { "," }) + out[first]
+        first = first + 1
+    }
+    if s == cfg_net_text(64) { return false }
+    cfg_net_set(64, 2200, s)
+    return true
+}
+
+// Marks the network the PC is on now. False when there is none to mark. The
+// caller saves.
+@capabilities(all)
+fn nets_mark(known: bool) -> bool {
+    // right after the start the first look may still be under way
+    let mut waited = 0
+    while read_i64(NETS + 232) == 0 and waited < 5000 and g_get(8) == 0 {
+        sleep(20)
+        waited = waited + 20
+    }
+    let lock = read_i64(NETS)
+    lock_take(lock)
+    let id = read_i64(NETS + 8)
+    let mut h = ""
+    if id != 0 { h = nets_hash(id) }
+    if h != "" { nets_move(h, known) }
+    lock_give(lock)
+    return h != ""
+}
+
+@capabilities(all)
+fn nets_state(w: i64) {
+    let lock = read_i64(NETS)
+    lock_take(lock)
+    let id = read_i64(NETS + 8)
+    let kind = read_i64(NETS + 16)
+    let name = text_get(NETS + 24)
+    let known = nets_known(id)
+    lock_give(lock)
+    json_key(w, "network")
+    json_obj(w)
+    json_kstr(w, "name", name)
+    json_kbool(w, "known", known)
+    json_kstr(w, "kind", nets_kind_word(kind))
+    json_obj_end(w)
+}
+
+// --- what Windows says -------------------------------------------------------
+
+// The hardware address of the gateway as a number, 0 when it cannot be had.
+@capabilities(all)
+fn nets_gateway(luid: i64, hop: i64) -> i64 {
+    let v4 = net_is_v4(hop)
+    // on-link: there is no gateway
+    if (v4 and get32(hop + 12) == 0) or addr_none(hop) { return 0 }
+    // MIB_IPNET_ROW2: address 0, adapter 32, hardware address 40, its length 72
+    let row = mem_new(96)
+    net_sa_write(row, hop)
+    write_i64(row + 32, luid)
+    let mac = row + 40
+    let mut ok = net_code("iphlpapi.dll", "GetIpNetEntry2", [row]) == 0 and read_i32(row + 72) == 6
+    if not ok and v4 {
+        // not in the table yet: ask for it on the network
+        let size = mem_new(8)
+        write_i32(size, 8)
+        mem_zero(mac, 8)
+        ok = net_code("iphlpapi.dll", "SendARP", [read_i32(hop + 12) & 4294967295, 0, mac, size]) == 0 and read_i32(size) == 6
+        free_bytes(size, 8)
+    }
+    let mut n = 0
+    let mut i = 0
+    while ok and i < 6 {
+        n = n * 256 + get8(mac + i)
+        i = i + 1
+    }
+    free_bytes(row, 96)
+    return n
+}
+
+// The name Windows gives the network on the adapter with this id (for Wi-Fi as
+// a rule the name of the Wi-Fi), "" when it does not. Asked of the Network List
+// Manager, which needs no location permission.
+@capabilities(all)
+fn nets_name(guid: i64) -> str {
+    let clsid = win_guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B")
+    let iid = win_guid("DCB00000-570F-4A9B-8D69-199FDBA5723B")
+    let p = mem_new(48)
+    let mut name = ""
+    if net_code("ole32.dll", "CoCreateInstance", [clsid, 0, 23, iid, p]) == 0 {
+        let manager = read_i64(p)
+        // GetNetworkConnections
+        if nets_com(manager, 9, [p + 8]) == 0 {
+            let all = read_i64(p + 8)
+            let mut i = 0
+            while i < 32 and name == "" {
+                i = i + 1
+                write_i64(p + 16, 0)
+                // Next
+                if nets_com(all, 8, [1, p + 16, 0]) != 0 or read_i64(p + 16) == 0 { break }
+                let one = read_i64(p + 16)
+                // GetAdapterId, then GetNetwork and its GetName
+                if nets_com(one, 12, [p + 24]) == 0 and read_i64(p + 24) == read_i64(guid) and read_i64(p + 32) == read_i64(guid + 8) {
+                    if nets_com(one, 7, [p + 40]) == 0 {
+                        let network = read_i64(p + 40)
+                        write_i64(p + 24, 0)
+                        if nets_com(network, 7, [p + 24]) == 0 and read_i64(p + 24) != 0 {
+                            name = win_narrow(read_i64(p + 24), 64)
+                            net_call("oleaut32.dll", "SysFreeString", [read_i64(p + 24)])
+                        }
+                        nets_com(network, 2, [])
+                    }
+                }
+                nets_com(one, 2, [])
+            }
+            nets_com(all, 2, [])
+        }
+        nets_com(manager, 2, [])
+    }
+    free_bytes(p, 48)
+    free_bytes(clsid, 16)
+    free_bytes(iid, 16)
+    return name
+}
+
+// Calls method i of a COM object. The HRESULT.
+@capabilities(all)
+fn nets_com(obj: i64, i: i64, args: [i64]) -> i64 {
+    let mut all = [obj]
+    for a in args { all = push(all, a) }
+    return win_calln(win_method(obj, i), all) & 4294967295
+}
+
+// MIB_IF_ROW2 of an adapter: id 12, type 1128, state 1156. 0 when it is gone;
+// else free it with free_bytes(row, NET_ROW2_SIZE).
+@capabilities(all)
+fn nets_row(luid: i64) -> i64 {
+    let row = mem_new(NET_ROW2_SIZE)
+    write_i64(row, luid)
+    if net_code("iphlpapi.dll", "GetIfEntry2", [row]) == 0 { return row }
+    free_bytes(row, NET_ROW2_SIZE)
+    return 0
+}
+
+// --- one look ----------------------------------------------------------------
+
+// The fake of a test: "<adapter> <wifi|cable> <hardware address> [name]" a line,
+// the first carries the traffic. A first line "real": ask Windows.
+@capabilities(all)
+fn nets_fake() -> str { return cfg_read_file(cfg_dir() + "\\network").trim() }
+
+@capabilities(all)
+fn nets_number(s: str) -> i64 {
+    let mut n = 0
+    let mut i = 0
+    while i < len(s) {
+        let c = hex_digit(byte_at(s, i))
+        if c >= 0 { n = (n * 16 + c) & 281474976710655 }
+        i = i + 1
+    }
+    return n
+}
+
+@capabilities(all)
+fn nets_fake_luid(adapter: str) -> i64 {
+    let mut n = 7
+    for i in 0..len(adapter) { n = (n * 31 + byte_at(adapter, i)) & 1099511627775 }
+    return n
+}
+
+// The network that carries the traffic, knet's own adapter left out:
+// (adapter, its kind 0..2, identity or 0). The name goes to NETS when the
+// network is another one than before.
+@capabilities(all)
+fn nets_look() -> (i64, i64, i64) {
+    let mut luid = 0
+    let mut kind = 0
+    let mut id = 0
+    let mut name = ""
+    let fake = if cfg_testing() { nets_fake() } else { "real" }
+    if cfg_testing() and fake != "real" {
+        if fake != "" {
+            let words = fake.split("\n")[0].trim().split(" ")
+            if len(words) >= 3 {
+                luid = nets_fake_luid(words[0])
+                kind = if words[1] == "wifi" { 1 } else { 2 }
+                id = kind * 281474976710656 + nets_number(words[2])
+                let mut i = 3
+                while i < len(words) {
+                    name = name + (if i > 3 { " " } else { "" }) + words[i]
+                    i = i + 1
+                }
+            }
+        }
+        nets_publish(id, kind, name)
+        return (luid, kind, id)
+    }
+    let dest = mem_new(16)
+    let way = mem_new(NET_WAY_SIZE)
+    let knet = "knet"
+    let skip = net_luid_of(knet)
+    addr_read("1.1.1.1", dest)
+    let mut code = net_real_route(dest, skip, way)
+    if code != 0 {
+        addr_read("2606:4700:4700::1111", dest)
+        code = net_real_route(dest, skip, way)
+    }
+    if code == 0 {
+        luid = read_i64(way + NET_WAY_LUID)
+        let row = nets_row(luid)
+        if row != 0 {
+            // 71 is Wi-Fi
+            kind = if (read_i32(row + 1128) & 4294967295) == 71 { 1 } else { 2 }
+            let mac = nets_gateway(luid, way + NET_WAY_HOP)
+            if mac != 0 { id = kind * 281474976710656 + mac }
+            if id != 0 and kind == 1 {
+                name = if id == read_i64(NETS + 8) and text_get(NETS + 24) != "" { text_get(NETS + 24) } else { nets_name(row + 12) }
+            }
+            free_bytes(row, NET_ROW2_SIZE)
+        }
+    }
+    free_bytes(dest, 16)
+    free_bytes(way, NET_WAY_SIZE)
+    nets_publish(id, kind, name)
+    return (luid, kind, id)
+}
+
+@capabilities(all)
+fn nets_publish(id: i64, kind: i64, name: str) {
+    let lock = read_i64(NETS)
+    lock_take(lock)
+    write_i64(NETS + 8, id)
+    write_i64(NETS + 16, kind)
+    text_put(NETS + 24, 200, name)
+    write_i64(NETS + 232, 1)
+    lock_give(lock)
+}
+
+// Is this adapter still connected, whether or not it carries the traffic?
+@capabilities(all)
+fn nets_connected(luid: i64) -> bool {
+    let fake = if cfg_testing() { nets_fake() } else { "real" }
+    if cfg_testing() and fake != "real" {
+        for line in fake.split("\n") {
+            if nets_fake_luid(line.trim().split(" ")[0]) == luid { return true }
+        }
+        return false
+    }
+    let row = nets_row(luid)
+    if row == 0 { return false }
+    // 1 is up
+    let up = read_i32(row + NET_ROW2_STATE) == 1
+    free_bytes(row, NET_ROW2_SIZE)
+    return up
+}
+
+// --- joining -----------------------------------------------------------------
+
+// The network was joined just now. act: nobody has decided anything since.
+@capabilities(all)
+fn nets_joined(id: i64, act: bool) {
+    let lock = read_i64(NETS)
+    lock_take(lock)
+    let known = nets_known(id)
+    let moved = known and nets_move(nets_hash(id), true)
+    lock_give(lock)
+    if moved { cfg_save() }
+    if not known and act and cfg_num(17) != 0 and g_get(0) == 0 and g_get(57) == 0 { comfort_turn_on(false) }
+}
+
+// Watches for a join. An adapter's network counts as joined once it has been
+// there for 10 seconds, and as left when the adapter has been disconnected for 2
+// minutes. Only time awake counts, so waking on the same network is no join, and
+// neither is another adapter taking over the traffic. quiet: the first network
+// seen is not acted on (knet was closed during a pause).
+@capabilities(all)
+fn nets_run(quiet: bool) {
+    let mut tick = 1000
+    let mut stay = 10000
+    let mut gone = 120000
+    if cfg_testing() {
+        let words = cfg_read_file(cfg_dir() + "\\network.times").trim().split(" ")
+        if len(words) >= 3 {
+            tick = nets_decimal(words[0])
+            stay = nets_decimal(words[1])
+            gone = nets_decimal(words[2])
+        }
+        // how long the first look takes
+        if len(words) == 4 { sleep(nets_decimal(words[3])) }
+    }
+    // COM for the network's name; this thread keeps it
+    net_call("ole32.dll", "CoInitializeEx", [0, 0])
+    // four adapters at most: adapter, network joined on it, how long disconnected
+    let seen = mem_new(96)
+    let mut new_luid = 0
+    let mut new_id = 0
+    let mut new_ms = 0
+    let mut new_change = 0
+    let mut first = quiet
+    let mut last = mem_ms()
+    while g_get(8) == 0 {
+        let now = mem_ms()
+        let passed = if now - last > tick * 2 { tick * 2 } else { now - last }
+        last = now
+        let (luid, kind, id) = nets_look()
+        let mut here = -1
+        let mut free = -1
+        let mut i = 0
+        while i < 4 {
+            let at = seen + i * 24
+            let one = read_i64(at)
+            if one != 0 {
+                write_i64(at + 16, if nets_connected(one) { 0 } else { read_i64(at + 16) + passed })
+                if read_i64(at + 16) >= gone { write_i64(at, 0) }
+            }
+            if read_i64(at) == 0 { free = i } elif read_i64(at) == luid { here = i }
+            i = i + 1
+        }
+        if id == 0 or (here >= 0 and read_i64(seen + here * 24 + 8) == id) {
+            new_id = 0
+        } elif id == new_id and luid == new_luid {
+            new_ms = new_ms + passed
+            if new_ms >= stay {
+                let at = seen + (if here >= 0 { here } elif free >= 0 { free } else { 0 }) * 24
+                write_i64(at, luid)
+                write_i64(at + 8, id)
+                write_i64(at + 16, 0)
+                new_id = 0
+                nets_joined(id, not first and g_get(1) == new_change)
+                first = false
+            }
+        } else {
+            new_luid = luid
+            new_id = id
+            new_ms = 0
+            new_change = g_get(1)
+        }
+        sleep(tick)
+    }
+}
+
+@capabilities(all)
+fn nets_decimal(s: str) -> i64 {
+    let mut n = 0
+    for i in 0..len(s) {
+        let c = byte_at(s, i)
+        if c >= 48 and c <= 57 and n < 100000000 { n = n * 10 + c - 48 }
+    }
+    return if n < 10 { 10 } else { n }
+}

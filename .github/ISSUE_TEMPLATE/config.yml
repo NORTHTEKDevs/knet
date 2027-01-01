@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security hole
+    url: https://github.com/NORTHTEKDevs/knet/security/advisories/new
+    about: Report it privately. Do not open a public issue.

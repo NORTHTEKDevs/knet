@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Test driver: linktest.exe <control port>. Takes commands, one a line, from
+// the test and answers each with one line.
+use mem
+use link
+use helper
+use netcfg
+use pool
+use rules
+use dns
+use flow
+use server
+use wire
+use exit
+use win
+use around
+
+extern {
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tls_identity(dir: i64, dir_len: i64) -> i64
+    fn kryos_tls_fingerprint(cert_path: i64, len: i64, out: i64) -> i64
+}
+
+@capabilities(all)
+fn main() {
+    let port = parse_int(args()[1])
+    let lo = mem_new(16)
+    net_parse("127.0.0.1", lo)
+    let fd = kryos_tcp_connect_addr(lo, port, 0, 5000)
+    let buf = mem_new(4096)
+    let len_at = mem_new(8)
+    while true {
+        let line = helper_line(fd, buf, len_at, 1000)
+        if line == "X" { break }
+        if len(line) == 0 { continue }
+        let w = substr(line, 1, len(line)).split(" ")
+        helper_send(fd, run(w))
+    }
+    // the listener's threads would keep the process alive
+    exit(0)
+}
+
+@capabilities(all)
+fn run(w: [str]) -> str {
+    let cmd = w[0]
+    if cmd == "start" { return to_string(link_start()) }
+    if cmd == "dry" { link_dry(w[1])  return "ok" }
+    if cmd == "ask" { link_ask(true)  return "ok" }
+    if cmd == "state" {
+        let (word, says) = link_state()
+        return link_helper() + " " + word + " " + says
+    }
+    if cmd == "up" {
+        let a = mem_new(128)
+        let parts = w[1].split(",")
+        let mut i = 0
+        while i < len(parts) {
+            net_parse(parts[i], a + i * 16)
+            i = i + 1
+        }
+        let r = link_up(a, if w[1] == "local" { 0 } else { len(parts) }, parse_int(w[2]), w[3] == "1", w[4] == "1", w[5] == "1", len(w) > 6 and w[6] == "1")
+        free_bytes(a, 128)
+        return "=" + r
+    }
+    if cmd == "down" { return "=" + link_down() }
+    if cmd == "keep" { return "=" + link_keep() }
+    if cmd == "trial" { return to_string(link_trial()) }
+    if cmd == "addrseq" { return to_string(link_address_seq()) }
+    if cmd == "asksays" { return "=" + link_ask_says() }
+    if cmd == "bye" { link_bye()  return "ok" }
+    if cmd == "dnssix" { link_dns_six(w[1] == "1")  return "ok" }
+    if cmd == "addresses" {
+        let a = mem_new(1024)
+        let n = link_addresses(parse_int(w[1]), a)
+        let mut s = to_string(n)
+        let mut i = 0
+        while i < n {
+            s = s + " " + net_text(a + i * 16)
+            i = i + 1
+        }
+        free_bytes(a, 1024)
+        return s
+    }
+    if cmd == "cert" {
+        let p = w[1]
+        return to_string(kryos_tls_identity(ptr_of(p), len(p)))
+    }
+    if cmd == "pool" {
+        // pool <port> <cert> <token hex>
+        let pin = mem_new(64)
+        let path = w[2]
+        kryos_tls_fingerprint(ptr_of(path), len(path), pin)
+        hex_to(w[3], pin + 32, 32)
+        let a = mem_new(16)
+        net_parse("127.0.0.1", a)
+        pool_set(a, 1, parse_int(w[1]), pin, pin + 32)
+        return "ok"
+    }
+    if cmd == "poolopen" { return to_string(pool_open(5000)) }
+    if cmd == "dnsset" { link_dns_set(w[1], w[2] == "1", len(w) > 3 and w[3] == "1")  return "ok" }
+    if cmd == "rule" { return to_string(rule_add(parse_int(w[1]), w[2], parse_int(w[3]))) }
+    if cmd == "trackers" { return to_string(trackers_load(w[1])) }
+    if cmd == "flowset" { flow_set(parse_int(w[1]), w[2] == "1", w[3] == "1")  return "ok" }
+    if cmd == "lookup" {
+        let a = mem_new(1024)
+        let n = link_lookup(w[1], a, 64)
+        let mut s = to_string(n)
+        let mut i = 0
+        while i < n {
+            s = s + " " + net_text(a + i * 16)
+            i = i + 1
+        }
+        free_bytes(a, 1024)
+        return s
+    }
+    if cmd == "tcppid" { return win_pid_name(win_port_pid(parse_int(w[1]), parse_int(w[2]))) }
+    if cmd == "udppid" { return win_pid_name(link_udp_pid(parse_int(w[1]))) }
+    if cmd == "server" {
+        // server <dir> <port>: a practice server on 127.0.0.1 and the pool for it
+        let port = parse_int(w[2])
+        let code = server_setup(w[1], "127.0.0.1", port, "::ffff:127.77.0.0/112")
+        if not code.starts_with("knet1.") { return code }
+        spawn serve(port)
+        sleep(500)
+        let m = mem_new(128)
+        pair_read(code, m, m + 32)
+        net_parse("127.0.0.1", m + 64)
+        pool_set(m + 64, 1, port, m, m + 32)
+        let opened = pool_open(5000)
+        let (flags, bits) = pool_hello(m + 80, m + 96)
+        exit_set("connection", 10, m + 80, bits)
+        flow_set(0, false, false)
+        return to_string(opened) + " " + to_string(flags) + " " + to_string(bits)
+    }
+    if cmd == "home" {
+        // home <ip,ip...> <port>: these name servers instead of the adapter's
+        let a = mem_new(128)
+        let parts = w[1].split(",")
+        let mut i = 0
+        while i < len(parts) {
+            net_parse(parts[i], a + i * 16)
+            i = i + 1
+        }
+        around_test(a, len(parts), parse_int(w[2]))
+        free_bytes(a, 128)
+        return "ok"
+    }
+    // as if the service (1) had been asked; with "owner|registry key" the stand-in of the tests
+    if cmd == "via" {
+        link_set(LINK_VIA, parse_int(w[1]))
+        link_put(LINK_DRY_SERVICE, 200, if len(w) > 2 { rest(w, 2) } else { "" })
+        return "ok"
+    }
+    if cmd == "peeris" { return to_string(link_peer_is(parse_int(w[1]), parse_int(w[2]), rest(w, 3))) }
+    if cmd == "source" {
+        let a = mem_new(32)
+        net_parse(w[1], a)
+        let ok = around_source(a, a + 16)
+        let text = if ok { net_text(a + 16) } else { "no" }
+        free_bytes(a, 32)
+        return text
+    }
+    if cmd == "nameof" {
+        let a = mem_new(16)
+        net_parse(w[1], a)
+        let s = dns_name_of(a)
+        free_bytes(a, 16)
+        return s
+    }
+    if cmd == "homedns" {
+        let a = mem_new(128)
+        let n = around_dns(a, 8)
+        let s = addresses(a, n)
+        free_bytes(a, 128)
+        return s
+    }
+    if cmd == "resolve" {
+        let a = mem_new(1024)
+        let n = around_resolve(w[1], a, 64)
+        let s = addresses(a, n)
+        free_bytes(a, 1024)
+        return s
+    }
+    return "?"
+}
+
+@capabilities(ffi)
+fn addresses(a: i64, n: i64) -> str {
+    let mut s = to_string(n)
+    let mut i = 0
+    while i < n {
+        s = s + " " + net_text(a + i * 16)
+        i = i + 1
+    }
+    return s
+}
+
+// The words from the i-th on, with their spaces.
+fn rest(w: [str], i: i64) -> str {
+    let mut s = w[i]
+    let mut k = i + 1
+    while k < len(w) {
+        s = s + " " + w[k]
+        k = k + 1
+    }
+    return s
+}
+
+@capabilities(all)
+fn serve(port: i64) {
+    let dir = args()[2]
+    server_main(dir, true, port, 0)
+}
+
+@capabilities(ffi)
+fn ptr_of(s: str) -> i64 { return str_to_ptr(s) }

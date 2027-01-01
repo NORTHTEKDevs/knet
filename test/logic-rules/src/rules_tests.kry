@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use rules
+use check
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_time_now_millis() -> i64
+}
+
+fn decided(program: str, host: str) -> i64 {
+    let (action, why) = rule_decide(program, host)
+    return action
+}
+
+fn why_of(program: str, host: str) -> str {
+    let (action, why) = rule_decide(program, host)
+    return why
+}
+
+@capabilities(ffi)
+fn hits_of(id: i64) -> i64 {
+    let mut i = 0
+    loop {
+        let (rid, kind, m, action, hits) = rule_at(i)
+        if rid == 0 { return -1 }
+        if rid == id { return hits }
+        i = i + 1
+    }
+    return -1
+}
+
+fn rules_count() -> i64 {
+    let mut i = 0
+    loop {
+        let (rid, kind, m, action, hits) = rule_at(i)
+        if rid == 0 { return i }
+        i = i + 1
+    }
+    return i
+}
+
+fn clear_rules() {
+    loop {
+        let (rid, kind, m, action, hits) = rule_at(0)
+        if rid == 0 { return }
+        rule_remove(rid)
+    }
+}
+
+@capabilities(ffi, fs:read, fs:write)
+fn test_rules() {
+    check("nothing set: tunnel, no reason", decided("comet.exe", "example.com") == 1 and why_of("comet.exe", "example.com") == "")
+    let site = rule_add(2, "Example.COM", 3)
+    check("site id", site > 0)
+    check("site exact", decided("a.exe", "example.com") == 3)
+    check("site subdomain", decided("a.exe", "WWW.Example.com") == 3)
+    check("site deep, final dot", decided("a.exe", "a.b.c.example.com.") == 3)
+    check("site not a suffix of letters", decided("a.exe", "notexample.com") == 1)
+    check("site not the parent", decided("a.exe", "com") == 1)
+    check("site not a longer name", decided("a.exe", "example.com.evil.net") == 1)
+    check("site why", why_of("a.exe", "example.com") == "a rule for this site")
+    let deeper = rule_add(2, "*.mail.example.com", 2)
+    check("longest site wins", decided("a.exe", "x.mail.example.com") == 2 and decided("a.exe", "www.example.com") == 3)
+    let again = rule_add(2, "example.com.", 1)
+    check("same match replaces and keeps the id", again == site and rules_count() == 2 and decided("a.exe", "example.com") == 1 and why_of("a.exe", "example.com") != "")
+    let prog = rule_add(1, "C:\\Program Files\\Comet\\Comet.exe", 2)
+    let (pid, pkind, pmatch, paction, phits) = rule_at(2)
+    check("program stored by file name", pid == prog and pkind == 1 and pmatch == "comet.exe" and paction == 2 and phits == 0)
+    check("program any folder, any case", decided("D:/x/COMET.EXE", "other.org") == 2 and decided("comet.exe", "other.org") == 2)
+    check("program before site", decided("comet.exe", "x.mail.example.com") == 2 and why_of("comet.exe", "x.mail.example.com") == "a rule for this program")
+    check("program not a part of a name", decided("notcomet.exe", "other.org") == 1 and decided("comet.exe.bak", "other.org") == 1)
+    check("unknown program", decided("", "other.org") == 1)
+    let before = hits_of(prog)
+    decided("comet.exe", "other.org")
+    check("hits count", hits_of(prog) == before + 1)
+    let four = rule_add(2, "1.2.3.4", 3)
+    check("address exact only", decided("a.exe", "1.2.3.4") == 3 and decided("a.exe", "11.2.3.4") == 1)
+    let part = rule_add(2, "2.3.4", 3)
+    check("an address has no parents", decided("a.exe", "9.2.3.4") == 1)
+    let six = rule_add(2, "[2001:DB8:0:0::1]", 3)
+    check("ipv6 any spelling", six > 0 and decided("a.exe", "2001:db8::1") == 3 and decided("a.exe", "[2001:0db8::0001]") == 3 and decided("a.exe", "2001:db8::2") == 1)
+    check("nonsense refused", rule_add(2, "", 1) == 0 and rule_add(2, "a b", 1) == 0 and rule_add(2, "https://x.com/", 1) == 0 and rule_add(3, "x.com", 1) == 0 and rule_add(1, "a.exe", 4) == 0 and rule_add(1, "C:\\x\\", 1) == 0)
+    check("remove", rule_remove(site) and not rule_remove(site) and decided("a.exe", "www.example.com") == 1)
+    check("others still found after remove", decided("a.exe", "x.mail.example.com") == 2 and decided("comet.exe", "z.org") == 2 and decided("a.exe", "1.2.3.4") == 3)
+    clear_rules()
+
+    let mut i = 0
+    let mut ok = true
+    while i < 512 {
+        if rule_add(2, "site{i}.test", 3) <= 0 { ok = false }
+        i = i + 1
+    }
+    check("512 fit", ok and rules_count() == 512)
+    check("513th is refused", rule_add(2, "one-more.test", 3) == -1)
+    check("full still replaces", rule_add(2, "site7.test", 2) > 0 and decided("a.exe", "site7.test") == 2)
+    i = 0
+    ok = true
+    while i < 512 {
+        let want = if i == 7 { 2 } else { 3 }
+        if decided("a.exe", "w.site{i}.test") != want { ok = false }
+        i = i + 1
+    }
+    check("all 512 found", ok)
+    clear_rules()
+    check("empty again", rules_count() == 0 and decided("a.exe", "site9.test") == 1)
+
+    rule_seen("C:\\a\\Comet.exe")
+    rule_seen("comet.exe")
+    rule_seen("curl.exe")
+    rule_seen("")
+    check("seen once each", rule_seen_at(0) == "Comet.exe" and rule_seen_at(1) == "curl.exe" and rule_seen_at(2) == "")
+    i = 0
+    while i < 300 {
+        rule_seen("p{i}.exe")
+        i = i + 1
+    }
+    check("seen stops at 200", rule_seen_at(199) != "" and rule_seen_at(200) == "")
+}
+
+@capabilities(ffi, fs:read, fs:write)
+fn test_trackers() {
+    check("missing file", trackers_load("build/not-there.txt") == -1)
+    let list = char_from(65279) + "# comment\r\n127.0.0.1 localhost\r\n::1 localhost ip6-localhost\r\n127.0.0.1 localhost.localdomain\r\n0.0.0.0 0.0.0.0\r\n0.0.0.0 Ads.Example.NET # trailing\r\n0.0.0.0\ttrack.one.org track.two.org\r\n127.0.0.1 ads.example.net\r\nplain.tracker.io.\r\n192.168.1.5 nas.home.lan\r\n||adblock.example\r\ntwo words.com here\r\ncom\r\n\r\n0.0.0.0 last.no.newline"
+    file_write("build/small.txt", list)
+    let n = trackers_load("build/small.txt")
+    check("small list count {n}", n == 5)
+    check("listed", trackers_has("ads.example.net") and trackers_has("track.one.org") and trackers_has("track.two.org") and trackers_has("plain.tracker.io") and trackers_has("LAST.no.newline."))
+    check("subdomains", trackers_has("a.b.ADS.example.net"))
+    check("not the parent or a look-alike", not trackers_has("example.net") and not trackers_has("badads.example.net") and not trackers_has("ads.example.net.org"))
+    check("not listed", not trackers_has("nas.home.lan") and not trackers_has("localhost") and not trackers_has("localhost.localdomain") and not trackers_has("words.com") and not trackers_has("adblock.example") and not trackers_has("com"))
+    check("decide blocks", decided("a.exe", "x.track.one.org") == 3 and why_of("a.exe", "x.track.one.org") == "on the tracker list")
+    check("blocked counted", trackers_blocked() == 2 and trackers_count() == 5)
+
+    // a name that is looked up: the connection counts the rule, a block counts once
+    let around = rule_add(2, "looked.example", 2)
+    let stop = rule_add(2, "stopped.example", 3)
+    let (a1, w1) = rule_decide_name("looked.example", true)
+    check("looked up: the rule holds and is not counted", a1 == 2 and hits_of(around) == 0)
+    check("its connection counts", decided("a.exe", "looked.example") == 2 and hits_of(around) == 1)
+    let (a2, w2) = rule_decide_name("stopped.example", true)
+    let (a3, w3) = rule_decide_name("stopped.example", false)
+    check("a block counts once for several questions", a2 == 3 and a3 == 3 and hits_of(stop) == 1)
+    rule_remove(around)
+    rule_remove(stop)
+    let allow = rule_add(2, "one.org", 1)
+    check("a site rule comes before the list", decided("a.exe", "x.track.one.org") == 1)
+    rule_remove(allow)
+    let allowp = rule_add(1, "a.exe", 2)
+    check("a program rule comes before the list", decided("a.exe", "track.one.org") == 2)
+    rule_remove(allowp)
+    trackers_on(false)
+    check("off", decided("a.exe", "track.one.org") == 1 and not trackers_has("track.one.org"))
+    trackers_on(true)
+    check("on again", decided("a.exe", "track.one.org") == 3)
+    file_write("build/empty.txt", "# nothing\n")
+    check("an empty file keeps the list", trackers_load("build/empty.txt") == 0 and trackers_has("track.one.org"))
+    check("a missing file keeps the list", trackers_load("build/not-there.txt") == -1 and trackers_has("track.one.org"))
+}
+
+// --- size and speed --------------------------------------------------------------
+
+@capabilities(ffi, fs:read)
+fn test_speed() {
+    let big = "build/big-hosts.txt"
+    if file_exists(big) != 1 {
+        check("build/big-hosts.txt is there (run.sh makes it)", false)
+        return
+    }
+    // a hosts file; the list knet comes with is a filter list and has its own test (test_filter)
+    let real = big
+    let t0 = kryos_time_now_millis()
+    let n1 = trackers_load(real)
+    let t1 = kryos_time_now_millis()
+    // the best of a few tries: the PC may have other things to do
+    let mut n2 = trackers_load(big)
+    let mut took = kryos_time_now_millis() - t1
+    let mut tries = 1
+    while took >= 2000 and tries < 4 {
+        let t2 = kryos_time_now_millis()
+        n2 = trackers_load(big)
+        took = kryos_time_now_millis() - t2
+        tries = tries + 1
+    }
+    println("load {n1} names in {t1 - t0} ms, {n2} names in {took} ms")
+    check("300,000 lines under 2 seconds", n2 >= 300000 and took < 2000)
+
+    // the big one took its place: the real one again
+    trackers_load(real)
+
+    // every line of the real list must be found, and made-up names must not
+    let lines = file_read(real).split("\n")
+    let mut seen = 0
+    let mut missed = 0
+    for line in lines {
+        if starts_with(line, "0.0.0.0 ") {
+            let parts = line.trim().split(" ")
+            let name = parts[1]
+            if name != "0.0.0.0" and contains(name, ".") {
+                seen = seen + 1
+                if not trackers_has(name) { missed = missed + 1 }
+            }
+        }
+    }
+    check("all {seen} names of the list found ({missed} missed)", missed == 0 and seen > 50000)
+    let mut i = 0
+    let mut wrong = 0
+    while i < 200000 {
+        if trackers_has("harmless-{i}.not-listed-{i}.example") { wrong = wrong + 1 }
+        i = i + 1
+    }
+    check("200,000 other names not listed ({wrong} were)", wrong == 0)
+
+    i = 0
+    while i < 512 {
+        rule_add(if i % 4 == 0 { 1 } else { 2 }, "rule{i}.example{i}.org", 2)
+        i = i + 1
+    }
+    let hosts = ["www.google.com", "a.b.c.d.cdn.example.co.uk", "api.github.com", "x.rule9.example9.org", "doubleclick.net", "very-long-host-name-for-a-content-network.eu-central-1.storage.provider.example.com", "example.com", "1.2.3.4"]
+    let rounds = 1250
+    let calls = rounds * len(hosts)
+    let mut sum = 0
+    let mut best = 1000000
+    let mut part = 0
+    while part < 20 {
+        let start = kryos_time_now_millis()
+        let mut r = 0
+        while r < rounds {
+            for h in hosts {
+                sum = sum + decided("C:\\Program Files\\Comet\\Comet.exe", h)
+            }
+            r = r + 1
+        }
+        let ms = kryos_time_now_millis() - start
+        if ms < best { best = ms }
+        part = part + 1
+    }
+    println("20 times {calls} decisions, the quickest in {best} ms = {best * 1000000 / calls} ns each (512 rules, {trackers_count()} trackers)")
+    check("under 20 us", best * 1000 / calls < 20 and sum > 0)
+    clear_rules()
+}
+
+// --- many threads ----------------------------------------------------------------
+
+// Shared numbers 300..: stop, finished threads, decisions, wrong ones.
+@capabilities(ffi)
+fn decider() {
+    let mut n = 0
+    let mut wrong = 0
+    while g_get(300) == 0 {
+        if decided("a.exe", "x.ads.example.net") != 3 { wrong = wrong + 1 }
+        if decided("keep.exe", "anything.org") != 2 { wrong = wrong + 1 }
+        if decided("a.exe", "www.kept-site.org") != 3 { wrong = wrong + 1 }
+        if not trackers_has("track.one.org") { wrong = wrong + 1 }
+        n = n + 4
+    }
+    g_add(302, n)
+    g_add(303, wrong)
+    g_add(301, 1)
+}
+
+@capabilities(ffi, fs:read, fs:write)
+fn test_threads() {
+    trackers_load("build/small.txt")
+    rule_add(1, "keep.exe", 2)
+    rule_add(2, "kept-site.org", 3)
+    let mut t = 0
+    while t < 4 {
+        spawn decider()
+        t = t + 1
+    }
+    let start = kryos_time_now_millis()
+    let mut rounds = 0
+    while kryos_time_now_millis() - start < 3000 {
+        let a = rule_add(2, "churn{rounds}.org", 3)
+        let b = rule_add(1, "churn{rounds}.exe", 3)
+        rule_remove(a)
+        rule_seen("p.exe")
+        trackers_load("build/small.txt")
+        rule_remove(b)
+        rounds = rounds + 1
+    }
+    g_set(300, 1)
+    while g_get(301) < 4 { sleep(5) }
+    println("{g_get(302)} decisions from 4 threads during {rounds} rounds of changes and reloads")
+    check("never wrong while changing ({g_get(303)} wrong)", g_get(303) == 0 and g_get(302) > 1000 and rounds > 50)
+    clear_rules()
+}

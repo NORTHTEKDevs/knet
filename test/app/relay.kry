@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Stands where a test wants a program of its own: what comes on standard input goes to
+// 127.0.0.1:<first argument>, what comes from there to standard output, and it ends as
+// soon as one side does. The test itself does the work (fake_tunnel.py): a Python that
+// has to start first takes seconds on a busy PC. The first line it sends is who it
+// is: process id, KNET_TEST and the other arguments, with tabs between them.
+use mem
+use std::ffi::{open, sym, call0, call1, call5, read_i64, write_i64}
+
+extern {
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+}
+
+@capabilities(all)
+fn relay_in(fd: i64) {
+    let k = open("kernel32.dll")
+    let h = call1(sym(k, "GetStdHandle"), -10)
+    let read = sym(k, "ReadFile")
+    let buf = mem_new(65536)
+    let got = mem_new(8)
+    loop {
+        write_i64(got, 0)
+        if (call5(read, h, buf, 65536, got, 0) & 4294967295) == 0 or read_i64(got) == 0 { break }
+        if kryos_tcp_send(fd, buf, read_i64(got)) < 0 { break }
+    }
+    call1(sym(k, "ExitProcess"), 0)
+}
+
+@capabilities(all)
+fn main() {
+    let k = open("kernel32.dll")
+    let a = args()
+    let to = mem_new(16)
+    put16(to + 10, 65535)
+    put8(to + 12, 127)
+    put8(to + 15, 1)
+    let fd = kryos_tcp_connect_addr(to, parse_int(a[1]), 0, 5000)
+    if fd <= 0 { return }
+    let mut line = to_string(call0(sym(k, "GetCurrentProcessId")) & 4294967295) + "\t" + env_get("KNET_TEST")
+    let mut i = 2
+    while i < len(a) {
+        line = line + "\t" + a[i]
+        i = i + 1
+    }
+    line = line + "\n"
+    kryos_tcp_send(fd, str_to_ptr(line), len(line))
+    spawn relay_in(fd)
+    let h = call1(sym(k, "GetStdHandle"), -11)
+    let write = sym(k, "WriteFile")
+    let buf = mem_new(65536)
+    let done = mem_new(8)
+    loop {
+        let n = kryos_tcp_recv_within(fd, buf, 65536, 3600000)
+        if n == -2 { continue }
+        if n <= 0 { break }
+        if (call5(write, h, buf, n, done, 0) & 4294967295) == 0 { break }
+    }
+    call1(sym(k, "ExitProcess"), 0)
+}

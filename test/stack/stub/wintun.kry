@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Stand-in for src/wintun.kry over UDP, so that dev.kry's adapter path runs
+// without an adapter. The "dll path" is "<mine>:<theirs>". One send in ten
+// finds the ring full, and one in five hundred finds it full for 30 ms.
+use mem
+use std::ffi::{open, sym, call1, call3, call4, call6, read_i64, write_i64, write_i32}
+
+extern {
+    fn kryos_random_bytes(buf: i64, len: i64) -> i64
+    fn kryos_time_now_millis() -> i64
+}
+
+let STUB = mem_new(128)
+
+@capabilities(ffi)
+fn wintun_load(dll_path: str) -> bool {
+    let b = STUB
+    let mut mine = 0
+    let mut theirs = 0
+    let mut second = false
+    let mut i = 0
+    while i < len(dll_path) {
+        let c = byte_at(dll_path, i)
+        if c == 58 {
+            second = true
+        } elif second {
+            theirs = theirs * 10 + c - 48
+        } else {
+            mine = mine * 10 + c - 48
+        }
+        i = i + 1
+    }
+    write_i64(b, mine)
+    write_i64(b + 8, theirs)
+    return mine > 0 and theirs > 0
+}
+
+@capabilities(ffi)
+fn wintun_adapter(name: str) -> i64 { return 1 }
+
+@capabilities(ffi)
+fn wintun_start(adapter: i64, ring_bytes: i64) -> i64 {
+    let b = STUB
+    let ws = open("ws2_32.dll")
+    let tmp = mem_new(512)
+    call3(sym(ws, "WSAStartup"), 514, tmp, 0)
+    let s = call3(sym(ws, "socket"), 2, 2, 17)
+    let sa = tmp + 448
+    put8(sa, 2)
+    put8(sa + 4, 127)
+    put8(sa + 7, 1)
+    put16(sa + 2, read_i64(b))
+    call3(sym(ws, "bind"), s, sa, 16)
+    put16(sa + 2, read_i64(b + 8))
+    call3(sym(ws, "connect"), s, sa, 16)
+    write_i64(b + 16, s)
+    write_i64(b + 24, sym(ws, "recv"))
+    write_i64(b + 32, sym(ws, "send"))
+    write_i64(b + 40, mem_new(65536))
+    write_i64(b + 48, mem_new(65536))
+    let one = tmp + 480
+    write_i32(one, 8388608)
+    call6(sym(ws, "setsockopt"), s, 65535, 4098, one, 4, 0)
+    write_i32(one, 1)
+    call3(sym(ws, "ioctlsocket"), s, 2147772030, one)
+    let pf = mem_new(16)
+    write_i64(pf, s)
+    write_i64(b + 56, pf)
+    write_i64(b + 64, sym(ws, "WSAPoll"))
+    return b
+}
+
+fn wintun_dead() -> bool { return false }
+
+@capabilities(ffi)
+fn wintun_wait(session: i64, ms: i64) -> bool {
+    let pf = read_i64(session + 56)
+    write_i32(pf + 8, 768)
+    return (call3(read_i64(session + 64), pf, 1, ms) & 4294967295) == 1
+}
+
+@capabilities(ffi)
+fn wintun_read(session: i64, len_out: i64) -> i64 {
+    // Nothing may be read while the last packet is still held.
+    if read_i64(session + 72) != 0 { exit(9) }
+    let buf = read_i64(session + 40)
+    let n = call4(read_i64(session + 24), read_i64(session + 16), buf, 65536, 0) & 4294967295
+    if n > 65536 { return 0 }
+    write_i32(len_out, n)
+    write_i64(session + 72, buf)
+    return buf
+}
+
+@capabilities(ffi)
+fn wintun_release(session: i64, packet: i64) {
+    if read_i64(session + 72) != packet { exit(9) }
+    write_i64(session + 72, 0)
+}
+
+@capabilities(ffi, crypto)
+fn wintun_room(session: i64, n: i64) -> i64 {
+    if kryos_time_now_millis() < read_i64(session + 80) { return 0 }
+    kryos_random_bytes(session + 88, 2)
+    let v = get16(session + 88)
+    if v % 500 == 0 { write_i64(session + 80, kryos_time_now_millis() + 30) }
+    if v % 10 == 0 { return 0 }
+    write_i64(session + 96, n)
+    return read_i64(session + 48)
+}
+
+@capabilities(ffi)
+fn wintun_send(session: i64, packet: i64) {
+    call4(read_i64(session + 32), read_i64(session + 16), packet, read_i64(session + 96), 0)
+}

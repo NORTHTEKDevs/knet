@@ -1,0 +1,9 @@
+build/
+__pycache__/
+*.exe
+*.lib
+*.exp
+# run.sh copies these in
+src/addr.kry
+src/mem.kry
+src/ovpn.kry

@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// DNS messages: reading questions, writing small answers, remembering which
+// name an address was asked under, and a cache. Nothing here talks to anybody.
+// Every message is a pointer and a length from outside and is never trusted.
+use mem
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+}
+
+let DNS_L: i64 = lock_new()
+// Learned addresses: 1024 sets of 8 entries of 296 bytes: order, address (16),
+// name slot (264), 1 when it was asked at home. An address has up to 4 names.
+let DNS_A: i64 = mem_new(2424832)
+// Cache: 256 sets of 4 entries of 2352 bytes:
+// order, expires, unused, key length, answer length, key (264), answer (2048).
+let DNS_C: i64 = mem_new(2408448)
+// 0: order counter for both tables. 8: query id counter.
+let DNS_N: i64 = mem_new(16)
+
+// --- names --------------------------------------------------------------------
+
+// Reads the name at `off`. `out` (272 bytes) gets the length of the lower case
+// dotted text, a mark when a label holds bytes that do not belong in text, and
+// the text. Returns the offset after the name, or -1.
+// A pointer must go to an earlier place than every one before it, so no
+// message can make this loop.
+@capabilities(ffi)
+fn dns_name(msg: i64, n: i64, off: i64, out: i64) -> i64 {
+    let mut pos = off
+    let mut end = -1
+    let mut limit = off
+    let mut wire = 1
+    let mut t = 0
+    let mut odd = 0
+    loop {
+        if pos < 0 or pos >= n { return -1 }
+        let c = get8(msg + pos)
+        if c == 0 {
+            if end < 0 { end = pos + 1 }
+            write_i64(out, t)
+            write_i64(out + 8, odd)
+            return end
+        }
+        if c >= 192 {
+            if pos + 2 > n { return -1 }
+            let to = ((c & 63) << 8) | get8(msg + pos + 1)
+            if to < 12 or to >= limit { return -1 }
+            if end < 0 { end = pos + 2 }
+            limit = to
+            pos = to
+        } else {
+            if c > 63 or pos + 1 + c > n { return -1 }
+            wire = wire + c + 1
+            if wire > 255 { return -1 }
+            if t > 0 {
+                put8(out + 16 + t, 46)
+                t = t + 1
+            }
+            let mut i = 0
+            while i < c {
+                let mut b = get8(msg + pos + 1 + i)
+                if b < 33 or b > 126 or b == 46 { odd = 1 }
+                if b >= 65 and b <= 90 { b = b + 32 }
+                put8(out + 16 + t, b)
+                t = t + 1
+                i = i + 1
+            }
+            pos = pos + 1 + c
+        }
+    }
+    return -1
+}
+
+@capabilities(ffi)
+fn dns_text(name: i64) -> str {
+    let n = read_i64(name)
+    if n == 0 { return "" }
+    return buf_to_str(name + 16, n)
+}
+
+// A record at `off`: returns the offset of its type field (the 10 fixed bytes),
+// with the whole record inside the message, or -1.
+@capabilities(ffi)
+fn dns_rr(msg: i64, n: i64, off: i64, name: i64) -> i64 {
+    let at = dns_name(msg, n, off, name)
+    if at < 0 or at + 10 > n { return -1 }
+    if at + 10 + get16(msg + at + 8) > n { return -1 }
+    return at
+}
+
+@capabilities(ffi)
+fn dns_records(msg: i64) -> i64 {
+    return get16(msg + 6) + get16(msg + 8) + get16(msg + 10)
+}
+
+// The end of the single question when the whole message holds together, else -1.
+// `name` (272 bytes) gets the question name.
+@capabilities(ffi)
+fn dns_check(msg: i64, n: i64, name: i64) -> i64 {
+    if n < 12 or n > 65535 { return -1 }
+    if get16(msg + 4) != 1 { return -1 }
+    let at = dns_name(msg, n, 12, name)
+    if at < 0 or at + 4 > n or read_i64(name + 8) != 0 { return -1 }
+    let qend = at + 4
+    let other = alloc(272)
+    let mut off = qend
+    let mut left = dns_records(msg)
+    while left > 0 and off >= 0 {
+        let fixed = dns_rr(msg, n, off, other)
+        off = if fixed < 0 { -1 } else { fixed + 10 + get16(msg + fixed + 8) }
+        left = left - 1
+    }
+    free_bytes(other, 272)
+    if off < 0 { return -1 }
+    return qend
+}
+
+// A normal query: not a response, opcode 0, one question of class IN, no
+// answers. Returns the end of the question or -1.
+@capabilities(ffi)
+fn dns_query_end(msg: i64, n: i64, name: i64) -> i64 {
+    if n < 12 { return -1 }
+    if (get16(msg + 2) & 63488) != 0 or get16(msg + 6) != 0 or get16(msg + 8) != 0 { return -1 }
+    let qend = dns_check(msg, n, name)
+    if qend < 0 or get16(msg + qend - 2) != 1 or get16(msg + qend - 4) == 0 { return -1 }
+    return qend
+}
+
+// A response with opcode 0 and one question of class IN, or -1.
+@capabilities(ffi)
+fn dns_answer_end(msg: i64, n: i64, name: i64) -> i64 {
+    if n < 12 { return -1 }
+    if (get16(msg + 2) & 63488) != 32768 { return -1 }
+    let qend = dns_check(msg, n, name)
+    if qend < 0 or get16(msg + qend - 2) != 1 { return -1 }
+    return qend
+}
+
+// --- questions and small answers -----------------------------------------------
+
+// (name in lower case without the final dot, type). Type 0 means this is not a
+// normal single question. The root has the name "" and a type that is not 0.
+@capabilities(ffi)
+fn dns_question(msg: i64, n: i64) -> (str, i64) {
+    let name = alloc(272)
+    let qend = dns_query_end(msg, n, name)
+    let text = if qend < 0 { "" } else { dns_text(name) }
+    let kind = if qend < 0 { 0 } else { get16(msg + qend - 4) }
+    free_bytes(name, 272)
+    return (text, kind)
+}
+
+// Writes a query (at most 271 bytes). Returns its length, or -1 when the name
+// or type cannot be asked. The id is a counter.
+@capabilities(ffi)
+fn dns_query(buf: i64, name: str, kind: i64) -> i64 {
+    let p = str_to_ptr(name)
+    let mut n = len(name)
+    if n > 0 and get8(p + n - 1) == 46 { n = n - 1 }
+    if n < 1 or n > 253 or kind < 1 or kind > 65535 { return -1 }
+    let mut at = 12
+    let mut label = 0
+    let mut i = 0
+    while i <= n {
+        let c = if i == n { 46 } else { get8(p + i) }
+        if c == 46 {
+            let size = i - label
+            if size < 1 or size > 63 { return -1 }
+            put8(buf + at, size)
+            kryos_mem_copy(buf + at + 1, p + label, size)
+            at = at + 1 + size
+            label = i + 1
+        } elif c < 33 or c > 126 {
+            return -1
+        }
+        i = i + 1
+    }
+    lock_take(DNS_L)
+    let id = read_i64(DNS_N + 8) + 1
+    write_i64(DNS_N + 8, id)
+    lock_give(DNS_L)
+    put16(buf, id & 65535)
+    put16(buf + 2, 256)
+    put16(buf + 4, 1)
+    put16(buf + 6, 0)
+    put32(buf + 8, 0)
+    put8(buf + at, 0)
+    put16(buf + at + 1, kind)
+    put16(buf + at + 3, 1)
+    return at + 5
+}
+
+// Header and question copied from msg, turned into a response with `rcode` and
+// nothing else. RD and CD stay as asked.
+@capabilities(ffi)
+fn dns_reply_head(msg: i64, qend: i64, out: i64, rcode: i64) {
+    kryos_mem_copy(out, msg, qend)
+    put16(out + 2, 32768 | 128 | (get16(msg + 2) & 272) | rcode)
+    put16(out + 6, 0)
+    put32(out + 8, 0)
+}
+
+// "No such address": 0.0.0.0 or :: for 60 seconds, nothing for other types.
+// out needs 300 bytes. 0 when msg is not a normal question.
+@capabilities(ffi)
+fn dns_blocked(msg: i64, n: i64, out: i64) -> i64 {
+    let name = alloc(272)
+    let qend = dns_query_end(msg, n, name)
+    free_bytes(name, 272)
+    if qend < 0 { return 0 }
+    dns_reply_head(msg, qend, out, 0)
+    let kind = get16(msg + qend - 4)
+    if kind != 1 and kind != 28 { return qend }
+    let size = if kind == 1 { 4 } else { 16 }
+    put16(out + 6, 1)
+    put16(out + qend, 49164)
+    put16(out + qend + 2, kind)
+    put16(out + qend + 4, 1)
+    put32(out + qend + 6, 60)
+    put16(out + qend + 10, size)
+    kryos_mem_zero(out + qend + 12, size)
+    return qend + 12 + size
+}
+
+// SERVFAIL. out needs 300 bytes. When the question cannot be read, only a
+// header. 0 for anything that is itself a response, so two ends cannot loop.
+@capabilities(ffi)
+fn dns_failed(msg: i64, n: i64, out: i64) -> i64 {
+    if n < 12 or (get8(msg + 2) & 128) != 0 { return 0 }
+    let name = alloc(272)
+    let qend = dns_query_end(msg, n, name)
+    free_bytes(name, 272)
+    if qend >= 0 {
+        dns_reply_head(msg, qend, out, 2)
+        return qend
+    }
+    kryos_mem_zero(out, 12)
+    put16(out, get16(msg))
+    put16(out + 2, 32768 | 128 | (get16(msg + 2) & 30976) | 2)
+    return 12
+}
+
+// The empty A answer for a name that also has IPv6: header and question of
+// `answer` (a response or the query itself), no records. out needs 300 bytes.
+@capabilities(ffi)
+fn dns_only6(answer: i64, n: i64, out: i64) -> i64 {
+    let name = alloc(272)
+    let qend = dns_check(answer, n, name)
+    free_bytes(name, 272)
+    if qend < 0 { return 0 }
+    dns_reply_head(answer, qend, out, 0)
+    return qend
+}
+
+// --- addresses and names --------------------------------------------------------
+
+// Answer records looked at when learning. Real answers have a few dozen; the
+// limit bounds the work a huge message can ask for.
+@capabilities(ffi)
+fn dns_answers(msg: i64) -> i64 {
+    let n = get16(msg + 6)
+    if n > 200 { return 200 }
+    return n
+}
+
+// The chain of names from the question through CNAMEs, at most 16 steps.
+@capabilities(ffi)
+fn dns_chain(msg: i64, n: i64, qend: i64, first: str) -> [str] {
+    let mut chain: [str] = []
+    chain = push(chain, first)
+    let owner = alloc(272)
+    let target = alloc(272)
+    let answers = dns_answers(msg)
+    let mut step = 0
+    while step < 16 {
+        let last = chain[len(chain) - 1]
+        let mut off = qend
+        let mut i = 0
+        let mut found = false
+        while i < answers and not found {
+            let fixed = dns_rr(msg, n, off, owner)
+            let size = get16(msg + fixed + 8)
+            if get16(msg + fixed) == 5 and get16(msg + fixed + 2) == 1 and read_i64(owner + 8) == 0 and dns_text(owner) == last {
+                let after = dns_name(msg, n, fixed + 10, target)
+                if after == fixed + 10 + size and read_i64(target + 8) == 0 {
+                    chain = push(chain, dns_text(target))
+                    found = true
+                }
+            }
+            off = fixed + 10 + size
+            i = i + 1
+        }
+        step = if found { step + 1 } else { 16 }
+    }
+    free_bytes(owner, 272)
+    free_bytes(target, 272)
+    return chain
+}
+
+// Spreads every input bit over the low bits, which pick the set.
+fn dns_mix(v: i64) -> i64 {
+    let a = wrapping_mul(v ^ ((v >> 33) & 2147483647), -49064778989728563)
+    let b = wrapping_mul(a ^ ((a >> 29) & 34359738367), -4265267296055464877)
+    return b ^ ((b >> 32) & 4294967295)
+}
+
+@capabilities(ffi)
+fn dns_address_set(a: i64) -> i64 {
+    return dns_mix(dns_mix(read_i64(a)) ^ read_i64(a + 8)) & 1023
+}
+
+@capabilities(ffi)
+fn dns_is(e: i64, a: i64) -> bool {
+    return read_i64(e) != 0 and read_i64(e + 8) == read_i64(a) and read_i64(e + 16) == read_i64(a + 8)
+}
+
+// Many sites can share an address, so one name does not push out another: the
+// fifth takes the place of one asked at home, else of the oldest.
+@capabilities(ffi)
+fn dns_keep(a: i64, name: str, home: bool) {
+    let set = DNS_A + dns_address_set(a) * 2368
+    lock_take(DNS_L)
+    let order = read_i64(DNS_N) + 1
+    write_i64(DNS_N, order)
+    let mut at = 0
+    let mut other = 0
+    let mut own = 0
+    let mut names = 0
+    let mut i = 0
+    while i < 8 {
+        let e = set + i * 296
+        if not dns_is(e, a) {
+            if other == 0 or read_i64(e) < read_i64(other) { other = e }
+        } elif text_get(e + 24) == name {
+            at = e
+        } else {
+            names = names + 1
+            if own == 0 or read_i64(e + 288) > read_i64(own + 288) or (read_i64(e + 288) == read_i64(own + 288) and read_i64(e) < read_i64(own)) { own = e }
+        }
+        i = i + 1
+    }
+    if at == 0 { at = if names < 4 { other } else { own } }
+    write_i64(at, order)
+    kryos_mem_copy(at + 8, a, 16)
+    text_put(at + 24, 264, name)
+    write_i64(at + 288, if home { 1 } else { 0 })
+    lock_give(DNS_L)
+}
+
+// Goes through the A and AAAA answers that belong to the question. With `keep`
+// each address is remembered under the asked name (home: it was asked there).
+// Returns how many were of type `count`.
+@capabilities(ffi)
+fn dns_addresses(msg: i64, n: i64, keep: bool, home: bool, count: i64) -> i64 {
+    let name = alloc(272)
+    let qend = dns_answer_end(msg, n, name)
+    let mut hits = 0
+    if qend >= 0 and (get16(msg + 2) & 15) == 0 and read_i64(name) > 0 {
+        let asked = dns_text(name)
+        let chain = dns_chain(msg, n, qend, asked)
+        let a = alloc(16)
+        let mut off = qend
+        let mut i = 0
+        while i < dns_answers(msg) {
+            let fixed = dns_rr(msg, n, off, name)
+            let kind = get16(msg + fixed)
+            let size = get16(msg + fixed + 8)
+            let is_a = kind == 1 and size == 4
+            let is_aaaa = kind == 28 and size == 16
+            if (is_a or is_aaaa) and get16(msg + fixed + 2) == 1 and read_i64(name + 8) == 0 {
+                if chain.contains(dns_text(name)) {
+                    kryos_mem_zero(a, 16)
+                    if is_a {
+                        put16(a + 10, 65535)
+                        kryos_mem_copy(a + 12, msg + fixed + 10, 4)
+                    } else {
+                        kryos_mem_copy(a, msg + fixed + 10, 16)
+                    }
+                    // 0.0.0.0 and :: are a resolver saying no, not a place
+                    let empty = if is_a { get32(a + 12) == 0 } else { read_i64(a) == 0 and read_i64(a + 8) == 0 }
+                    if not empty {
+                        if kind == count { hits = hits + 1 }
+                        if keep { dns_keep(a, asked, home) }
+                    }
+                }
+            }
+            off = fixed + 10 + size
+            i = i + 1
+        }
+        free_bytes(a, 16)
+    }
+    free_bytes(name, 272)
+    return hits
+}
+
+@capabilities(ffi)
+fn dns_learn(msg: i64, n: i64, home: bool) {
+    dns_addresses(msg, n, true, home, 0)
+}
+
+// Does this answer give the asked name an IPv6 address?
+@capabilities(ffi)
+fn dns_has6(answer: i64, n: i64) -> bool {
+    return dns_addresses(answer, n, false, false, 28) > 0
+}
+
+// The names an address (16 bytes) was asked under, the newest first.
+@capabilities(ffi)
+fn dns_names_of(a: i64) -> [str] {
+    let set = DNS_A + dns_address_set(a) * 2368
+    let mut names: [str] = []
+    let mut last = 0
+    lock_take(DNS_L)
+    loop {
+        let mut best = 0
+        let mut i = 0
+        while i < 8 {
+            let e = set + i * 296
+            if dns_is(e, a) and (last == 0 or read_i64(e) < last) and (best == 0 or read_i64(e) > read_i64(best)) { best = e }
+            i = i + 1
+        }
+        if best == 0 { break }
+        names = push(names, text_get(best + 24))
+        last = read_i64(best)
+    }
+    lock_give(DNS_L)
+    return names
+}
+
+// The one it was last asked under, or "".
+@capabilities(ffi)
+fn dns_name_of(a: i64) -> str {
+    let names = dns_names_of(a)
+    return if len(names) == 0 { "" } else { names[0] }
+}
+
+// --- the cache --------------------------------------------------------------------
+
+// Writes what makes two queries the same into `key` (264 bytes): the name in
+// lower case, type, class and the flags that change an answer. Returns the
+// length, or -1 when the query must not be answered from the cache.
+@capabilities(ffi)
+fn dns_key(msg: i64, n: i64, key: i64) -> i64 {
+    let name = alloc(272)
+    let qend = dns_query_end(msg, n, name)
+    let mut size = -1
+    // a name written with a pointer cannot be the first one; this is its wire length
+    let wire = if qend < 0 { 0 } else { qend - 16 }
+    if qend >= 0 and wire >= 1 and wire <= 255 {
+        let mut i = 0
+        while i < wire {
+            let mut c = get8(msg + 12 + i)
+            if c >= 65 and c <= 90 { c = c + 32 }
+            put8(key + i, c)
+            i = i + 1
+        }
+        kryos_mem_copy(key + wire, msg + qend - 4, 4)
+        let flags = get16(msg + 2)
+        // RD and CD from the header, AD, then: has OPT, DNSSEC OK
+        let mut bits = ((flags >> 8) & 1) | (((flags >> 4) & 1) << 1) | (((flags >> 5) & 1) << 2)
+        let mut ok = true
+        let mut off = qend
+        let mut left = dns_records(msg)
+        while left > 0 and ok {
+            let fixed = dns_rr(msg, n, off, name)
+            let rdlen = get16(msg + fixed + 8)
+            if get16(msg + fixed) == 41 {
+                bits = bits | 8
+                if (get16(msg + fixed + 6) & 32768) != 0 { bits = bits | 16 }
+                // a cookie or a client subnet makes the answer this client's own
+                let mut o = fixed + 10
+                let stop = o + rdlen
+                while o + 4 <= stop {
+                    let code = get16(msg + o)
+                    if code == 8 or code == 10 { ok = false }
+                    o = o + 4 + get16(msg + o + 2)
+                }
+            }
+            off = fixed + 10 + rdlen
+            left = left - 1
+        }
+        if ok {
+            put8(key + wire + 4, bits)
+            size = wire + 5
+        }
+    }
+    free_bytes(name, 272)
+    return size
+}
+
+@capabilities(ffi)
+fn dns_key_set(key: i64, size: i64) -> i64 {
+    let mut h = -3750763034362895579
+    let mut i = 0
+    while i < size {
+        h = wrapping_mul(h ^ get8(key + i), 1099511628211)
+        i = i + 1
+    }
+    return dns_mix(h) & 255
+}
+
+// The entry holding this key, or 0. Lock held.
+@capabilities(ffi)
+fn dns_find(set: i64, key: i64, size: i64) -> i64 {
+    let mut i = 0
+    while i < 4 {
+        let e = set + i * 2352
+        if read_i64(e) != 0 and read_i64(e + 24) == size and mem_same(e + 40, key, size) { return e }
+        i = i + 1
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn dns_ttl(msg: i64, fixed: i64) -> i64 {
+    let t = get32(msg + fixed + 4)
+    if t >= 2147483648 { return 0 }
+    return t
+}
+
+// How long an answer may be kept, between 5 seconds and an hour, or 0 when it
+// may not be kept at all.
+@capabilities(ffi)
+fn dns_life(msg: i64, n: i64, qend: i64) -> i64 {
+    let rcode = get16(msg + 2) & 15
+    let asked = get16(msg + qend - 4)
+    let answers = get16(msg + 6)
+    let authority = get16(msg + 8)
+    let name = alloc(272)
+    let mut off = qend
+    let mut i = 0
+    let mut least = 3600
+    let mut has = false
+    let mut soa = false
+    while i < dns_records(msg) {
+        let fixed = dns_rr(msg, n, off, name)
+        let kind = get16(msg + fixed)
+        let size = get16(msg + fixed + 8)
+        if kind != 41 {
+            let t = dns_ttl(msg, fixed)
+            if t < least { least = t }
+        }
+        if i < answers and (kind == asked or asked == 255) { has = true }
+        // the last field of an SOA is how long "there is none" may be believed
+        if kind == 6 and i >= answers and i < answers + authority and size >= 22 {
+            soa = true
+            let m = get32(msg + fixed + 10 + size - 4)
+            if m < least { least = m }
+        }
+        off = fixed + 10 + size
+        i = i + 1
+    }
+    free_bytes(name, 272)
+    if (rcode == 3 or not has) and not soa { return 0 }
+    if least < 5 { return 5 }
+    return least
+}
+
+// Keeps `answer` (m bytes) for the query `msg`. Silently does nothing when the
+// answer does not belong to the query, is cut, failed, or over 2048 bytes.
+@capabilities(ffi)
+fn dns_cache_put(msg: i64, n: i64, answer: i64, m: i64, now: i64) {
+    if m < 12 or m > 2048 { return }
+    let key = alloc(264)
+    let other = alloc(272)
+    let size = dns_key(msg, n, key)
+    let qend = dns_answer_end(answer, m, other)
+    if size > 0 and qend >= 0 {
+        let wire = size - 5
+        let flags = get16(answer + 2)
+        let rcode = flags & 15
+        // same id, not truncated, rcode 0 or 3, and the same question byte for byte
+        let mut same = get16(answer) == get16(msg) and (flags & 512) == 0 and (rcode == 0 or rcode == 3) and qend == 16 + wire
+        let mut i = 0
+        while same and i < wire {
+            let mut c = get8(answer + 12 + i)
+            if c >= 65 and c <= 90 { c = c + 32 }
+            if c != get8(key + i) { same = false }
+            i = i + 1
+        }
+        if same and mem_same(answer + 12 + wire, key + wire, 4) {
+            let life = dns_life(answer, m, qend)
+            if life > 0 {
+                let set = DNS_C + dns_key_set(key, size) * 9408
+                lock_take(DNS_L)
+                let order = read_i64(DNS_N) + 1
+                write_i64(DNS_N, order)
+                let mut e = dns_find(set, key, size)
+                if e == 0 {
+                    // an empty or expired entry, else the oldest
+                    e = set
+                    let mut k = 0
+                    while k < 4 {
+                        let c = set + k * 2352
+                        if read_i64(c) == 0 or read_i64(c + 8) <= now {
+                            e = c
+                            k = 4
+                        } else {
+                            if read_i64(c) < read_i64(e) { e = c }
+                            k = k + 1
+                        }
+                    }
+                }
+                write_i64(e, order)
+                write_i64(e + 8, now + life)
+                write_i64(e + 24, size)
+                write_i64(e + 32, m)
+                kryos_mem_copy(e + 40, key, size)
+                kryos_mem_copy(e + 304, answer, m)
+                lock_give(DNS_L)
+            }
+        }
+    }
+    free_bytes(key, 264)
+    free_bytes(other, 272)
+}
+
+// Writes the kept answer for this query to `out` with its id and its spelling of
+// the name. No TTL says more than the time the answer has left here, which is
+// the smallest TTL less the time passed. Returns the length, or 0 when there is
+// none or it does not fit in `room`.
+@capabilities(ffi)
+fn dns_cache_get(msg: i64, n: i64, out: i64, room: i64, now: i64) -> i64 {
+    let key = alloc(264)
+    let size = dns_key(msg, n, key)
+    let mut m = 0
+    let mut left = 0
+    if size > 0 {
+        let set = DNS_C + dns_key_set(key, size) * 9408
+        lock_take(DNS_L)
+        let e = dns_find(set, key, size)
+        if e != 0 and read_i64(e + 8) > now and read_i64(e + 32) <= room {
+            m = read_i64(e + 32)
+            left = read_i64(e + 8) - now
+            kryos_mem_copy(out, e + 304, m)
+        }
+        lock_give(DNS_L)
+    }
+    free_bytes(key, 264)
+    if m == 0 { return 0 }
+    // if the clock went back, no record may outlive what it was stored with
+    if left > 3600 { left = 3600 }
+    let wire = size - 5
+    put16(out, get16(msg))
+    kryos_mem_copy(out + 12, msg + 12, wire)
+    let name = alloc(272)
+    let mut off = 16 + wire
+    let mut i = 0
+    while i < dns_records(out) {
+        let fixed = dns_rr(out, m, off, name)
+        // a record may point into the question; the pointers were checked at put
+        if fixed < 0 {
+            m = 0
+            i = 200000
+        } else {
+            if get16(out + fixed) != 41 {
+                let mut t = dns_ttl(out, fixed)
+                if t > left { t = left }
+                put32(out + fixed + 4, t)
+            }
+            off = fixed + 10 + get16(out + fixed + 8)
+            i = i + 1
+        }
+    }
+    free_bytes(name, 272)
+    return m
+}

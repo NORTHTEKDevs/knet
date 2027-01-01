@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Names every function of far.kry, so that the compiler keeps them all. The
+// harness calls them directly (build.sh turns this into an object file).
+use mem
+use far
+
+@capabilities(ffi, crypto)
+fn main() {
+    let f = far_new()
+    far_net(f, 0, 0, 1500)
+    far_input(f, f, 0, 1)
+    let c = far_tcp(f, f, 1, 1)
+    let u = far_udp(f)
+    far_finish(f, c, 1)
+    far_put(f, c, far_room(f, c, f), 1)
+    far_take(f, c, far_ready(f, c, f), 1)
+    far_close(f, c, 1)
+    if far_udp_send(f, u, f, 1, f, 0, 1) { far_udp_take(f, u) }
+    let n = far_udp_next(f, u, f, f) + far_changed(f) + far_state(f, c) + far_why(f, c) + far_count(f, 0)
+    far_udp_close(f, u)
+    println(to_string(n + far_output(f, f, 1) + far_due(f, 1)))
+    far_free(f)
+}

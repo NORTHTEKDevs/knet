@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use rules
+use check
+use rules_tests
+
+extern {
+    fn kryos_time_now_millis() -> i64
+}
+
+// A filter list for name servers, which is what knet comes with (AdGuard's DNS filter):
+// names, names that are never blocked, entries taken back, and lines knet leaves out.
+@capabilities(ffi, fs:read, fs:write)
+fn test_filter() {
+    clear_rules()
+    trackers_on(true)
+    let list = "! Title: a list\n! Homepage: https://comment.example\n[Adblock Plus 2.0]\n||ads.one.example^\n||Track.Two.Example^\r\n||three.example^$important\n||wide.example^\n@@||good.wide.example^\n@@||fine.wide.example^|\n@@|exact.wide.example^|\n@@||Loud.wide.example^$important\n||back.example^\n||back.example^$badfilter\n||sub.back.example^\n||never.example^$badfilter\n||part.example\n||star*.example^\n||opt.example^$dnstype=AAAA\n||client.example^$client=192.168.0.1\n@@||narrow.wide.example^$client=192.168.0.1\n|single.example^\n/^regex.example/\n.dot.example\nplain.example\n0.0.0.0 hosts.example # as before\n0.0.0.0 ||odd.example^\n# a comment\n  ! and one more\n||last.example^"
+    file_write("build/filter.txt", list)
+    let n = trackers_load("build/filter.txt")
+    // ads.one, track.two, three, wide, sub.back, plain, hosts, last; back was taken back
+    check("filter list: {n} names", n == 8 and trackers_count() == 8)
+    check("filter list: listed", trackers_has("ads.one.example") and trackers_has("three.example") and trackers_has("wide.example") and trackers_has("plain.example") and trackers_has("hosts.example") and trackers_has("last.example"))
+    check("filter list: any case, and those under a name", trackers_has("track.two.example") and trackers_has("A.b.ads.ONE.example") and trackers_has("other.wide.example"))
+    check("filter list: never blocked", not trackers_has("good.wide.example") and not trackers_has("deep.under.good.wide.example") and not trackers_has("fine.wide.example") and not trackers_has("exact.wide.example") and not trackers_has("loud.WIDE.example"))
+    check("filter list: an exception for one name alone leaves those under it listed", trackers_has("under.exact.wide.example") and decided("a.exe", "exact.wide.example") == 1 and decided("a.exe", "c.exact.wide.example") == 3)
+    check("filter list: taken back", not trackers_has("back.example") and not trackers_has("x.back.example") and trackers_has("sub.back.example") and trackers_has("x.sub.back.example") and not trackers_has("never.example"))
+    check("filter list: lines for part of a name are left out", not trackers_has("part.example") and not trackers_has("part.example.org") and not trackers_has("star1.example") and not trackers_has("single.example") and not trackers_has("regex.example") and not trackers_has("dot.example"))
+    check("filter list: lines with options are left out", not trackers_has("opt.example") and not trackers_has("client.example") and trackers_has("narrow.wide.example"))
+    check("filter list: comments", not trackers_has("comment.example") and not trackers_has("odd.example"))
+    check("filter list: decided", decided("a.exe", "x.ads.one.example") == 3 and why_of("a.exe", "wide.example") == "on the tracker list" and decided("a.exe", "good.wide.example") == 1 and decided("a.exe", "back.example") == 1)
+    // a rule of the user's counts more than what the list says
+    let id = rule_add(2, "good.wide.example", 3)
+    check("filter list: the user's own rule wins", decided("a.exe", "good.wide.example") == 3 and why_of("a.exe", "good.wide.example") == "a rule for this site")
+    rule_remove(id)
+    file_write("build/only.txt", "@@||good.wide.example^\n! nothing to block\n")
+    check("filter list: one without a name to block keeps the list", trackers_load("build/only.txt") == 0 and trackers_has("wide.example") and not trackers_has("good.wide.example"))
+    file_write("build/back.txt", "||a.example^\n||b.example^$badfilter\n||b.example^\n||a.example^$badfilter\n")
+    check("filter list: one that takes all its names back keeps the list", trackers_load("build/back.txt") == 0 and trackers_has("wide.example") and trackers_count() == 8)
+    // another list takes the place of all of it
+    file_write("build/hosts.txt", "0.0.0.0 good.wide.example\n")
+    check("filter list: replaced by a hosts file", trackers_load("build/hosts.txt") == 1 and trackers_has("good.wide.example") and not trackers_has("wide.example"))
+
+    // the list knet comes with, where setup.sh has fetched it
+    let real = "build/real-filter.txt"
+    if file_exists(real) == 1 {
+        let t0 = kryos_time_now_millis()
+        let count = trackers_load(real)
+        let took = kryos_time_now_millis() - t0
+        println("the real filter list: {count} names in {took} ms")
+        check("real filter list: read", count > 100000 and took < 2000)
+        let lines = file_read(real).split("\n")
+        let mut seen = 0
+        let mut missed = 0
+        let mut spared = 0
+        let mut wrong = 0
+        for line in lines {
+            let mut l = line.trim()
+            if l.ends_with("|") { l = substr(l, 0, len(l) - 1) }
+            if l.starts_with("@@||") and l.ends_with("^") and not contains(l, "*") {
+                spared = spared + 1
+                if trackers_has(substr(l, 4, len(l) - 1)) { wrong = wrong + 1 }
+            }
+        }
+        // a name the list blocks is found unless the list itself says otherwise somewhere
+        let mut i = 0
+        while i < len(lines) {
+            let l = lines[i].trim()
+            if l.starts_with("||") and l.ends_with("^") and not contains(l, "*") {
+                seen = seen + 1
+                if decided("a.exe", "www." + substr(l, 2, len(l) - 1)) != 3 { missed = missed + 1 }
+            }
+            i = i + 37
+        }
+        check("real filter list: {spared} names it never blocks ({wrong} blocked)", spared > 50 and wrong == 0)
+        check("real filter list: {seen} of its names tried ({missed} not blocked)", seen > 2000 and missed * 50 < seen)
+    }
+    trackers_load("build/hosts.txt")
+}

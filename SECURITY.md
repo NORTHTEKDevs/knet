@@ -1,0 +1,87 @@
+# Security
+
+## Report a problem
+
+Please do not open a public issue for a security hole.
+
+Report it privately: on this repository, open **Security**, then **Report a vulnerability**. Say
+which version of knet and of Windows you have, what you did, what happened and what you expected.
+Leave out keys, pairing codes, VPN files and your own addresses.
+
+This is a small project. No response time is promised. Fixes are named in the release notes.
+
+## Supported versions
+
+Only the newest release gets fixes. knet does not update itself and does not tell you about new
+versions. To hear about them, on GitHub choose Watch, Custom, Releases. A rented server stays on its
+old version until you install it again.
+
+## Status
+
+**Nobody outside this project has audited knet.** It is new, written in Kryos, a young language,
+with parts in Rust. Tests exist, but tests do not prove that there are no holes.
+
+knet does not use the official WireGuard or OpenVPN programs. The basic ciphers and TLS come from
+well-known libraries (rustls, ring, aws-lc and RustCrypto crates). Written for this project and not
+reviewed by others:
+
+- the WireGuard handshake and packet handling, including BLAKE2s and HChaCha20
+- the OpenVPN protocol, including its certificate rules and certificate reading
+- the TCP/IP stacks
+- the readers for DNS, HTTP, JSON and config files
+- the local proxy and the window's control interface
+- the protocol between knet and your own server
+
+The Rust libraries inside knet 1.0.0 were checked against the advisory database at
+[osv.dev](https://osv.dev) on 2026-12-31. No known hole was open. One library, rustls-pemfile, is no
+longer maintained by its authors; Kryos's runtime reads certificate files with it (see
+[ROADMAP.md](ROADMAP.md)).
+
+## What knet is meant to protect against
+
+- **Your Wi-Fi and internet company** seeing which sites you visit through the tunnel, or changing
+  that traffic.
+- **Web pages**: they should not be able to control knet or use its local proxy.
+- **Other Windows accounts and sandboxed programs**: they should not be able to control knet, its
+  helper or its service, or read your saved keys and passwords.
+- **A lost tunnel**: with "Everything on this PC" and the kill switch on, traffic is blocked instead
+  of going out directly.
+- **Saved secrets**: server keys, imported VPN files and logins are encrypted with Windows data
+  protection for your account.
+
+## What it does not protect against
+
+- **Other accounts using the tunnel.** The local proxy listens on 127.0.0.1, which every account
+  signed in to the PC at the same time can reach. While knet is on, they can send their traffic
+  through your server.
+- **Programs running as you.** They can read your saved secrets, change knet's settings, run
+  knet.exe or alter a running knet.
+- **The optional service** ("Approve once"): with it installed, such a program can also send all
+  traffic of the PC through a server of its choosing, without a Windows question. Do not install it
+  if that matters to you.
+- **Administrators of the PC.** If Windows or an administrator ends knet's Windows part, the block
+  is gone.
+- **Changed files before an approval.** knet is installed in your user folder and is not signed.
+  When you approve a Windows question, you trust the files there.
+- **Tampered downloads.** Releases are not signed. Download only from this repository.
+- **Traffic past the kill switch:** WSL and Hyper-V machines, and knet's own program, which the kill
+  switch lets through.
+- **Times without the kill switch:** before knet is on, after a restart, and in the other two
+  choices. In "Browsers and most apps", a crash of knet returns Windows to the normal connection.
+- **Whoever runs the server.** knet is not an anonymity tool.
+- **Sites that recognise you** by cookies, your browser or your account.
+- **Being noticed or blocked.** The tunnel is not disguised.
+
+## Administrator rights
+
+knet runs as an ordinary program. Administrator rights are used only for "Everything on this PC" and
+spare addresses (a copy in Program Files), the optional service, two firewall rules that block
+incoming connections to knet, and removing all of these.
+
+## Of most interest
+
+- Traffic that leaves outside the tunnel when knet says it cannot.
+- Getting administrator rights through knet's helper, service or installer.
+- A web page, another program of another account or a server controlling knet.
+- Reading another account's saved keys.
+- A crash or takeover of knet or the server program from the network.

@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use rules
+use check
+use std::ffi::{read_i64, write_i64}
+
+// Text made of the given bytes, which need not be UTF-8.
+@capabilities(ffi)
+fn raw_text(a: i64, b: i64, c: i64) -> str {
+    let p = alloc(8)
+    put8(p, a)
+    put8(p + 1, b)
+    put8(p + 2, c)
+    let s = buf_to_str(p, 3)
+    free_bytes(p, 8)
+    return s
+}
+
+fn action_of(program: str, host: str) -> i64 {
+    let (action, why) = rule_decide(program, host)
+    return action
+}
+
+fn drop_all() {
+    loop {
+        let (id, kind, m, action, hits) = rule_at(0)
+        if id == 0 { return }
+        rule_remove(id)
+    }
+}
+
+// Names and paths come from other programs. None of them may end knet.
+@capabilities(ffi, fs:read, fs:write)
+fn test_bad_text() {
+    drop_all()
+    let site = rule_add(2, "example.com", 3)
+    let prog = rule_add(1, "comet.exe", 2)
+    let junk = raw_text(255, 46, 195)
+    check("a host that is not text is decided", action_of("a.exe", junk) == 1)
+    check("with a colon too", action_of("a.exe", junk + ":" + junk) == 1)
+    check("its parent rule still counts", action_of("a.exe", junk + ".example.com") == 3)
+    check("a program path that is not text", action_of("C:\\" + junk + "\\Comet.exe", "a.org") == 2)
+    check("a program name that is not text", action_of("C:\\x\\" + junk, "example.com") == 3)
+    check("such a site rule is refused", rule_add(2, junk + ".com", 3) == 0)
+    check("such a program rule is refused", rule_add(1, junk + ".exe", 3) == 0)
+    rule_seen(junk + ".exe")
+    check("not listed as seen", rule_seen_at(0) != junk + ".exe")
+    check("tracker lookup", not trackers_has(junk))
+    drop_all()
+}
+
+// Rules that are accepted must be able to match.
+@capabilities(ffi, fs:read, fs:write)
+fn test_dead_rules() {
+    drop_all()
+    // Windows "Copy as path" puts quotes around the path
+    let id = rule_add(1, "\"C:\\Program Files\\Comet\\comet.exe\"", 3)
+    check("a quoted path blocks the program", id > 0 and action_of("C:\\Program Files\\Comet\\comet.exe", "a.org") == 3)
+    drop_all()
+    // browsers send xn-- names, so a rule spelled with other letters never matches
+    check("a site with letters outside ASCII is refused", rule_add(2, "b" + char_from(252) + "cher.de", 3) == 0)
+    check("the xn-- spelling works", rule_add(2, "xn--bcher-kva.de", 3) > 0 and action_of("a.exe", "www.xn--bcher-kva.de") == 3)
+    check("IPv4 written inside IPv6", rule_add(2, "1.2.3.4", 3) > 0 and action_of("a.exe", "::ffff:1.2.3.4") == 3 and action_of("a.exe", "[::ffff:102:304]") == 3)
+    drop_all()
+}
+
+// Random bytes as hosts, programs, rules and hosts files.
+@capabilities(ffi, fs:read, fs:write)
+fn test_junk() {
+    let parts = [".", ":", "/", "\\", " ", "\"", "[", "]", "#", "*", "0.0.0.0", "::1", "a", "Z", "9", "-", "_", "\n", "\t", "\r", "com"]
+    let p = alloc(1024)
+    let mut x = 12345
+    let mut i = 0
+    while i < 20000 {
+        let mut s = ""
+        let mut k = 0
+        while k < x % 14 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            let pick = (x >> 8) % (len(parts) + 4)
+            if pick < len(parts) {
+                s = s + parts[pick]
+            } else {
+                put8(p, x >> 16)
+                s = s + buf_to_str(p, 1)
+            }
+            k = k + 1
+        }
+        x = (x * 1103515245 + 12345) % 2147483648
+        rule_decide(s, s)
+        trackers_has(s)
+        rule_seen(s)
+        rule_add(1 + i % 2, s, 3)
+        if i % 100 == 0 {
+            file_write("build/junk.txt", s + "\n0.0.0.0 " + s + " x.y\n" + s)
+            trackers_load("build/junk.txt")
+            drop_all()
+        }
+        i = i + 1
+    }
+    check("20,000 rounds of junk survived", true)
+    drop_all()
+}
+
+// Two threads reloading while a third reads.
+@capabilities(ffi, fs:read)
+fn reloader() {
+    let mut i = 0
+    let mut wrong = 0
+    while i < 300 {
+        if trackers_load("build/small.txt") != 5 { wrong = wrong + 1 }
+        if not trackers_has("track.one.org") or trackers_count() != 5 { wrong = wrong + 1 }
+        i = i + 1
+    }
+    g_add(341, wrong)
+    g_add(340, 1)
+}
+
+@capabilities(ffi, fs:read)
+fn test_two_loads() {
+    trackers_load("build/small.txt")
+    spawn reloader()
+    spawn reloader()
+    while g_get(340) < 2 { sleep(5) }
+    check("two loads at once ({g_get(341)} wrong)", g_get(341) == 0)
+}

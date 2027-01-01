@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Test stand-in: the port of a real proxy comes from the environment.
+use mem
+fn proxy_port() -> i64 { return g_get(399) }

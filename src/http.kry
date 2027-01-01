@@ -1,0 +1,651 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// What the window asks knet, and what a second knet.exe asks the running one: HTTP with
+// JSON on 127.0.0.1 only, keep-alive, everything behind a key.
+//
+//     let srv = http_open()                 // 0 when it cannot listen
+//     spawn http_run(srv, api_handle)       // fn api_handle(req: i64, out: i64) -> i64
+//     ... http_new_code(srv) is for the window, http_stop(srv) ends it.
+//
+// A thread per connection. The handler runs on it, so requests on different
+// connections run side by side and a slow one does not hold up the rest.
+//
+// Winsock is called directly: waits have limits and binary data passes as is.
+use mem
+use win
+use json
+use std::ffi::{call1, call2, call3, call4, call5, read_i64, write_i16, write_i32, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_random_bytes(buf: i64, n: i64) -> i64     // 0 is success
+}
+
+// --- limits ------------------------------------------------------------------
+
+// Head: 8 KB, 4 KB a line, 64 headers. Body: 64 KB. A whole request has 10
+// seconds from its first byte, a new connection 10 seconds to send one, a kept
+// one 30 seconds. Above 32 connections the one idle longest is dropped.
+fn http_head_max() -> i64 { return 8192 }
+fn http_body_max() -> i64 { return 65536 }
+fn http_room() -> i64 { return 8192 + 65536 + 16 }
+fn http_request_ms() -> i64 { return 10000 }
+fn http_keep_ms() -> i64 { return 30000 }
+fn http_soft() -> i64 { return 32 }
+fn http_slots() -> i64 { return 64 }
+
+// --- sockets -----------------------------------------------------------------
+
+@capabilities(ffi)
+fn http_ws(slot: i64, name: str) -> i64 { return win_fn(slot, "ws2_32.dll", name) }
+
+// Winsock's int results: -1 sits in the low half only.
+fn http_int(r: i64) -> i64 {
+    let v = r & 4294967295
+    return if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+@capabilities(ffi)
+fn http_close(s: i64) { call1(http_ws(44, "closesocket"), s) }
+
+// True when s can be read (or has ended) within ms.
+@capabilities(ffi)
+fn http_readable(s: i64, fds: i64, ms: i64) -> bool {
+    write_i64(fds, s)
+    // POLLRDNORM asked, nothing answered.
+    write_i16(fds + 8, 256)
+    write_i16(fds + 10, 0)
+    return http_int(call3(http_ws(45, "WSAPoll"), fds, 1, ms)) != 0
+}
+
+@capabilities(ffi)
+fn http_recv(s: i64, p: i64, n: i64) -> i64 {
+    return http_int(call4(http_ws(46, "recv"), s, p, n, 0))
+}
+
+@capabilities(ffi)
+fn http_send(s: i64, p: i64, n: i64) -> bool {
+    let started = mem_ms()
+    let mut done = 0
+    while done < n {
+        let r = http_int(call4(http_ws(47, "send"), s, p + done, n - done, 0))
+        if r <= 0 or mem_ms() - started > http_request_ms() { return false }
+        done = done + r
+    }
+    return true
+}
+
+// --- the server block --------------------------------------------------------
+
+// Numbers: 0 listening socket, 8 port, 16 stopping, 24 lock, 32 connections
+// being served, 40 code ran out at. Texts: 1100 key, 1180 code,
+// 1260 wake secret. Then 64 connection slots of 24 bytes at 1400: state (0
+// free, 1 idle, 2 reading, 3 working), since, told to leave.
+fn http_size() -> i64 { return 1400 + 64 * 24 }
+
+@capabilities(ffi)
+fn http_slot(srv: i64, i: i64) -> i64 { return srv + 1400 + i * 24 }
+
+@capabilities(ffi, crypto)
+fn http_secret(n: i64) -> str {
+    let p = mem_new(n)
+    if (kryos_random_bytes(p, n) & 4294967295) != 0 { throw "Windows gave no random bytes. Restart knet." }
+    let s = hex_of(p, n)
+    free_bytes(p, n)
+    return s
+}
+
+// Listens on a free port of 127.0.0.1. 0 when that is not possible.
+@capabilities(ffi, crypto, net)
+fn http_open() -> i64 {
+    let data = mem_new(512)
+    call2(http_ws(48, "WSAStartup"), 514, data)
+    free_bytes(data, 512)
+    let s = call3(http_ws(49, "socket"), 2, 1, 6)
+    if s == -1 { return 0 }
+    // Nobody else may bind the same port while we hold it.
+    let one = mem_new(8)
+    write_i32(one, 1)
+    call5(http_ws(50, "setsockopt"), s, 65535, -5, one, 4)
+    free_bytes(one, 8)
+    let addr = mem_new(16)
+    write_i16(addr, 2)
+    put32(addr + 4, 2130706433)
+    let size = mem_new(8)
+    write_i32(size, 16)
+    let ok = http_int(call3(http_ws(51, "bind"), s, addr, 16)) == 0 and http_int(call2(http_ws(52, "listen"), s, 256)) == 0 and http_int(call3(http_ws(53, "getsockname"), s, addr, size)) == 0
+    let port = get16(addr + 2)
+    free_bytes(size, 8)
+    free_bytes(addr, 16)
+    if not ok {
+        http_close(s)
+        return 0
+    }
+    let srv = mem_new(http_size())
+    write_i64(srv, s)
+    write_i64(srv + 8, port)
+    write_i64(srv + 24, lock_new())
+    text_put(srv + 1100, 80, http_secret(32))
+    return srv
+}
+
+@capabilities(ffi)
+fn http_port(srv: i64) -> i64 { return read_i64(srv + 8) }
+
+// A new one-time code, good for one minute. An older unused one stops working.
+@capabilities(ffi, crypto)
+fn http_new_code(srv: i64) -> str {
+    let code = http_secret(16)
+    let lock = read_i64(srv + 24)
+    lock_take(lock)
+    text_put(srv + 1180, 80, code)
+    write_i64(srv + 40, mem_ms() + 60000)
+    lock_give(lock)
+    return code
+}
+
+// For tests: where it listens, with a new code, or with the key itself when the window
+// is to have the code.
+@capabilities(ffi, crypto)
+fn http_url(srv: i64) -> str { return "http://127.0.0.1:" + to_string(http_port(srv)) + "/#c=" + http_new_code(srv) }
+@capabilities(ffi)
+fn http_key_url(srv: i64) -> str { return "http://127.0.0.1:" + to_string(http_port(srv)) + "/#k=" + text_get(srv + 1100) }
+
+// Lets a second knet.exe, which read this secret from run.json, ask for the
+// window with POST /api/wake and the header X-Knet-Wake. The answer is empty:
+// the running program opens it itself (shared number 93).
+@capabilities(ffi)
+fn http_set_wake(srv: i64, secret: str) { text_put(srv + 1260, 136, secret) }
+
+// Stops listening; http_run then returns. Safe to call from the handler: its
+// answer is still sent.
+@capabilities(ffi)
+fn http_stop(srv: i64) {
+    let lock = read_i64(srv + 24)
+    lock_take(lock)
+    let first = read_i64(srv + 16) == 0
+    write_i64(srv + 16, 1)
+    lock_give(lock)
+    if first { http_close(read_i64(srv)) }
+}
+
+// --- what the handler sees ---------------------------------------------------
+
+// A request is 80 bytes: server, then address and length of method, path,
+// query and body. They point into the connection's buffer.
+@capabilities(ffi)
+fn http_part(req: i64, at: i64) -> str {
+    let n = read_i64(req + at + 8)
+    if n <= 0 { return "" }
+    return buf_to_str(read_i64(req + at), n)
+}
+
+@capabilities(ffi)
+fn http_server_of(req: i64) -> i64 { return read_i64(req) }
+@capabilities(ffi)
+fn http_method(req: i64) -> str { return http_part(req, 8) }
+@capabilities(ffi)
+fn http_path(req: i64) -> str { return http_part(req, 24) }
+// What follows the question mark, as sent.
+@capabilities(ffi)
+fn http_query(req: i64) -> str { return http_part(req, 40) }
+@capabilities(ffi)
+fn http_body_ptr(req: i64) -> i64 { return read_i64(req + 56) }
+@capabilities(ffi)
+fn http_body_len(req: i64) -> i64 { return read_i64(req + 64) }
+
+// The body as a JSON document (json_get and friends), 0 when it is not
+// acceptable JSON. Give it back with json_done.
+@capabilities(ffi)
+fn http_json(req: i64) -> i64 { return json_read_at(http_body_ptr(req), http_body_len(req)) }
+
+// Puts the error object into out and returns status, so a handler can write
+// `return http_fail(out, 404, "There is no such server.")`.
+@capabilities(ffi)
+fn http_fail(out: i64, status: i64, sentence: str) -> i64 {
+    write_i64(out + 8, 0)
+    json_obj(out)
+    json_kstr(out, "error", sentence)
+    json_obj_end(out)
+    return status
+}
+
+// --- answers -----------------------------------------------------------------
+
+fn http_reason(status: i64) -> str {
+    if status == 200 { return "OK" }
+    if status == 400 { return "Bad Request" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 408 { return "Request Timeout" }
+    if status == 409 { return "Conflict" }
+    if status == 413 { return "Content Too Large" }
+    if status == 431 { return "Request Header Fields Too Large" }
+    if status == 503 { return "Service Unavailable" }
+    return "Error"
+}
+
+// Head and body go out in one send. What is said is JSON, always.
+@capabilities(ffi)
+fn http_answer(s: i64, status: i64, body: i64, n: i64, keep: bool) -> bool {
+    let w = json_new()
+    json_plain(w, "HTTP/1.1 " + to_string(status) + " " + http_reason(status) + "\r\nContent-Type: application/json\r\nContent-Length: " + to_string(n) + "\r\n")
+    json_plain(w, "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n")
+    json_plain(w, if keep { "\r\n" } else { "Connection: close\r\n\r\n" })
+    json_put(w, body, n)
+    let ok = http_send(s, json_buf(w), json_len(w))
+    json_free(w)
+    return ok
+}
+
+@capabilities(ffi)
+fn http_error(s: i64, status: i64, sentence: str, keep: bool) -> bool {
+    let w = json_new()
+    http_fail(w, status, sentence)
+    let ok = http_answer(s, status, json_buf(w), json_len(w), keep)
+    json_free(w)
+    return ok
+}
+
+// --- reading a request -------------------------------------------------------
+
+// Header name at p (n bytes) equals the lower-case word.
+@capabilities(ffi)
+fn http_is(p: i64, n: i64, word: str) -> bool {
+    if n != len(word) { return false }
+    let w = str_to_ptr(word)
+    let mut i = 0
+    while i < n {
+        let mut c = get8(p + i)
+        if c >= 65 and c <= 90 { c = c + 32 }
+        if c != get8(w + i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+@capabilities(ffi)
+fn http_eq(p: i64, n: i64, want: str) -> bool {
+    return n == len(want) and mem_same(p, str_to_ptr(want), n)
+}
+
+// What one head says. All offsets are pointers into the buffer.
+struct HttpHead {
+    bad: i64,
+    method: i64,
+    method_n: i64,
+    path: i64,
+    path_n: i64,
+    query: i64,
+    query_n: i64,
+    length: i64,
+    keep: bool,
+    host: i64,
+    host_n: i64,
+    origin: i64,
+    origin_n: i64,
+    key: i64,
+    key_n: i64,
+    wake: i64,
+    wake_n: i64
+}
+
+fn http_bad(status: i64) -> HttpHead {
+    return HttpHead { bad: status, method: 0, method_n: 0, path: 0, path_n: 0, query: 0, query_n: 0, length: 0, keep: false, host: 0, host_n: -1, origin: 0, origin_n: -1, key: 0, key_n: -1, wake: 0, wake_n: -1 }
+}
+
+// The length of the line at p before its CR LF, -1 when it holds a bare CR or
+// LF or another control byte.
+@capabilities(ffi)
+fn http_line(p: i64, left: i64) -> i64 {
+    let mut i = 0
+    while i + 1 < left {
+        let c = get8(p + i)
+        if c == 13 { return if get8(p + i + 1) == 10 { i } else { -1 } }
+        if (c < 32 and c != 9) or c == 127 { return -1 }
+        i = i + 1
+    }
+    return -1
+}
+
+// p holds n bytes ending in the empty line.
+@capabilities(ffi)
+fn http_parse(p: i64, n: i64) -> HttpHead {
+    let mut h = http_bad(400)
+    let first = http_line(p, n)
+    if first < 0 { return h }
+    if first > 4096 { return http_bad(431) }
+    let mut i = 0
+    while i < first and get8(p + i) >= 65 and get8(p + i) <= 90 { i = i + 1 }
+    if i == 0 or i > 8 or get8(p + i) != 32 { return h }
+    h.method = p
+    h.method_n = i
+    i = i + 1
+    let target = i
+    while i < first and get8(p + i) > 32 and get8(p + i) < 127 { i = i + 1 }
+    if i == target or get8(p + target) != 47 or get8(p + i) != 32 { return h }
+    let end = i
+    let mut q = target
+    while q < end and get8(p + q) != 63 { q = q + 1 }
+    h.path = p + target
+    h.path_n = q - target
+    if q < end {
+        h.query = p + q + 1
+        h.query_n = end - q - 1
+    }
+    let ver = p + end + 1
+    let ver_n = first - end - 1
+    if http_eq(ver, ver_n, "HTTP/1.1") { h.keep = true }
+    elif not http_eq(ver, ver_n, "HTTP/1.0") { return h }
+
+    let mut at = first + 2
+    let mut count = 0
+    let mut had_length = false
+    loop {
+        let size = http_line(p + at, n - at)
+        if size < 0 { return h }
+        if size == 0 { break }
+        if size > 4096 { return http_bad(431) }
+        count = count + 1
+        if count > 64 { return http_bad(431) }
+        let line = p + at
+        let mut c = 0
+        while c < size and get8(line + c) != 58 and get8(line + c) > 32 { c = c + 1 }
+        // A space before the colon, or a folded line, is how requests get
+        // read two ways.
+        if c == 0 or c >= size or get8(line + c) != 58 { return h }
+        let mut from = c + 1
+        let mut to = size
+        while from < to and (get8(line + from) == 32 or get8(line + from) == 9) { from = from + 1 }
+        while to > from and (get8(line + to - 1) == 32 or get8(line + to - 1) == 9) { to = to - 1 }
+        let v = line + from
+        let vn = to - from
+        if http_is(line, c, "host") {
+            if h.host_n >= 0 { return h }
+            h.host = v
+            h.host_n = vn
+        } elif http_is(line, c, "origin") {
+            if h.origin_n >= 0 { return h }
+            h.origin = v
+            h.origin_n = vn
+        } elif http_is(line, c, "x-knet-key") {
+            h.key = v
+            h.key_n = vn
+        } elif http_is(line, c, "x-knet-wake") {
+            h.wake = v
+            h.wake_n = vn
+        } elif http_is(line, c, "content-length") {
+            if had_length or vn == 0 or vn > 9 { return h }
+            had_length = true
+            let mut k = 0
+            while k < vn {
+                let d = get8(v + k)
+                if d < 48 or d > 57 { return h }
+                h.length = h.length * 10 + d - 48
+                k = k + 1
+            }
+        } elif http_is(line, c, "transfer-encoding") {
+            return h
+        } elif http_is(line, c, "connection") {
+            if http_is(v, vn, "close") { h.keep = false }
+        }
+        at = at + size + 2
+    }
+    h.bad = if h.length > http_body_max() { 413 } else { 0 }
+    return h
+}
+
+// --- one request -------------------------------------------------------------
+
+// True when the given bytes are the secret in the slot. An empty slot matches
+// nothing. The time taken does not depend on where they differ.
+@capabilities(ffi)
+fn http_matches(p: i64, n: i64, slot: i64) -> bool {
+    let want = read_i64(slot)
+    return want > 0 and n == want and mem_same(p, slot + 8, n)
+}
+
+// Trades the code for the key, once.
+@capabilities(ffi)
+fn http_hello(s: i64, srv: i64, body: i64, n: i64, keep: bool) -> bool {
+    let d = json_read_at(body, n)
+    let code = json_text(d, json_get(d, 0, "code"))
+    json_done(d)
+    let got = mem_new(96)
+    text_put(got, 96, code)
+    let lock = read_i64(srv + 24)
+    lock_take(lock)
+    let good = mem_ms() < read_i64(srv + 40) and len(code) == 32 and http_matches(got + 8, len(code), srv + 1180)
+    if good { write_i64(srv + 1180, 0) }
+    lock_give(lock)
+    free_bytes(got, 96)
+    if not good { return http_error(s, 403, "This window's one-time code is used or too old. Close it and open knet again.", keep) }
+    let w = json_new()
+    json_obj(w)
+    json_kstr(w, "key", text_get(srv + 1100))
+    json_obj_end(w)
+    let ok = http_answer(s, 200, json_buf(w), json_len(w), keep)
+    json_free(w)
+    return ok
+}
+
+@capabilities(ffi)
+fn http_wake(s: i64, keep: bool) -> bool {
+    if g_get(90) != 0 { return http_error(s, 503, "knet is quitting.", keep) }
+    g_set(93, 1)
+    let w = json_new()
+    json_obj(w)
+    json_obj_end(w)
+    let ok = http_answer(s, 200, json_buf(w), json_len(w), keep)
+    json_free(w)
+    return ok
+}
+
+// Answers one complete request. False when the connection is no longer good.
+@capabilities(ffi, crypto)
+fn http_route(s: i64, srv: i64, h: HttpHead, body: i64, keep: bool, handler: fn(i64, i64) -> i64) -> bool {
+    let host = "127.0.0.1:" + to_string(read_i64(srv + 8))
+    let origin = "http://" + host
+    if h.host_n < 0 or not http_eq(h.host, h.host_n, host) { return http_error(s, 403, "This is not the address of the knet window.", keep) }
+    if h.origin_n >= 0 and not http_eq(h.origin, h.origin_n, origin) { return http_error(s, 403, "Another web page may not talk to knet.", keep) }
+    let path = buf_to_str(h.path, h.path_n)
+    let post = http_eq(h.method, h.method_n, "POST")
+    // the window draws itself; for a browser there is nothing here
+    if not path.starts_with("/api/") { return http_error(s, 404, "There is no page here. Open knet from the Start menu.", keep) }
+    if post and path == "/api/hello" { return http_hello(s, srv, body, h.length, keep) }
+    if post and path == "/api/wake" {
+        if not http_matches(h.wake, h.wake_n, srv + 1260) { return http_error(s, 403, "Wrong wake-up secret.", keep) }
+        return http_wake(s, keep)
+    }
+    if not http_matches(h.key, h.key_n, srv + 1100) { return http_error(s, 403, "The key is missing or wrong. Close this window and open knet again.", keep) }
+    let req = mem_new(80)
+    write_i64(req, srv)
+    write_i64(req + 8, h.method)
+    write_i64(req + 16, h.method_n)
+    write_i64(req + 24, h.path)
+    write_i64(req + 32, h.path_n)
+    write_i64(req + 40, h.query)
+    write_i64(req + 48, h.query_n)
+    write_i64(req + 56, body)
+    write_i64(req + 64, h.length)
+    let out = json_new()
+    let mut status = 500
+    try {
+        status = handler(req, out)
+    } catch e {
+        // What was thrown may name a destination, so it is not passed on.
+        status = http_fail(out, 500, "knet could not do that. Try again.")
+    }
+    if json_len(out) == 0 {
+        if status == 200 {
+            json_obj(out)
+            json_obj_end(out)
+        } else {
+            http_fail(out, status, "knet could not do that.")
+        }
+    }
+    let ok = http_answer(s, status, json_buf(out), json_len(out), keep)
+    json_free(out)
+    free_bytes(req, 80)
+    return ok
+}
+
+// --- one connection ----------------------------------------------------------
+
+@capabilities(ffi, crypto)
+fn http_conn(srv: i64, index: i64, s: i64, handler: fn(i64, i64) -> i64) {
+    let buf = alloc(http_room())
+    let fds = mem_new(16)
+    let slot = http_slot(srv, index)
+    let mut have = 0
+    let mut first = true
+    let mut open = true
+    while open {
+        // Collect the head, then the body.
+        let mut head = 0
+        let mut seen = 0
+        let mut h = http_bad(0)
+        let mut since = mem_ms()
+        let mut complete = false
+        write_i64(slot + 8, since)
+        write_i64(slot, if have == 0 { 1 } else { 2 })
+        loop {
+            while head == 0 and seen + 4 <= have {
+                if get8(buf + seen) == 13 and get8(buf + seen + 1) == 10 and get8(buf + seen + 2) == 13 and get8(buf + seen + 3) == 10 { head = seen + 4 }
+                seen = seen + 1
+            }
+            if head > 0 and h.method == 0 and h.bad == 0 {
+                h = if head > http_head_max() { http_bad(431) } else { http_parse(buf, head) }
+            }
+            if h.bad != 0 { break }
+            if head == 0 and have >= http_head_max() {
+                h = http_bad(431)
+                break
+            }
+            if head > 0 and have >= head + h.length {
+                complete = true
+                break
+            }
+            let limit = if have == 0 and not first { http_keep_ms() } else { http_request_ms() }
+            let left = since + limit - mem_ms()
+            if left <= 0 {
+                if have > 0 { h = http_bad(408) }
+                break
+            }
+            if read_i64(slot + 16) != 0 or read_i64(srv + 16) != 0 { break }
+            if http_readable(s, fds, if left < 100 { left } else { 100 }) {
+                let got = http_recv(s, buf + have, http_room() - have)
+                if got <= 0 { break }
+                if have == 0 {
+                    since = mem_ms()
+                    write_i64(slot + 8, since)
+                    write_i64(slot, 2)
+                }
+                have = have + got
+            }
+        }
+        if not complete {
+            if h.bad == 408 { http_error(s, 408, "The request took too long.", false) }
+            if h.bad == 431 { http_error(s, 431, "The request headers are too large.", false) }
+            if h.bad == 413 { http_error(s, 413, "That is too much data.", false) }
+            if h.bad == 400 { http_error(s, 400, "That request was not understood.", false) }
+            break
+        }
+        write_i64(slot, 3)
+        let keep = h.keep and read_i64(srv + 16) == 0
+        open = http_route(s, srv, h, buf + head, keep, handler) and keep and read_i64(srv + 16) == 0
+        // Keep what already arrived of the next request.
+        let used = head + h.length
+        kryos_mem_copy(buf, buf + used, have - used)
+        have = have - used
+        first = false
+    }
+    // Say goodbye and swallow what is still coming, or Windows resets the
+    // connection and the other side loses our last answer.
+    call2(http_ws(54, "shutdown"), s, 1)
+    let until = mem_ms() + 500
+    while mem_ms() < until and read_i64(slot + 16) == 0 and http_readable(s, fds, 50) {
+        if http_recv(s, buf, http_room()) <= 0 { break }
+    }
+    http_close(s)
+    free_bytes(fds, 16)
+    free_bytes(buf, http_room())
+    let lock = read_i64(srv + 24)
+    lock_take(lock)
+    write_i64(slot, 0)
+    write_i64(srv + 32, read_i64(srv + 32) - 1)
+    lock_give(lock)
+}
+
+// --- accepting ---------------------------------------------------------------
+
+// A free slot, or -1. With more than the soft limit in use, the connection
+// that has waited longest is told to leave, idle ones before half-sent ones.
+@capabilities(ffi)
+fn http_place(srv: i64) -> i64 {
+    let mut free = -1
+    let mut staying = 0
+    let mut oldest = -1
+    let mut best_state = 9
+    let mut best_since = 0
+    let mut i = 0
+    while i < http_slots() {
+        let slot = http_slot(srv, i)
+        let state = read_i64(slot)
+        if state == 0 {
+            if free < 0 { free = i }
+        } elif read_i64(slot + 16) == 0 {
+            staying = staying + 1
+            let since = read_i64(slot + 8)
+            if state < 3 and (state < best_state or (state == best_state and since < best_since)) {
+                oldest = i
+                best_state = state
+                best_since = since
+            }
+        }
+        i = i + 1
+    }
+    if staying >= http_soft() and oldest >= 0 { write_i64(http_slot(srv, oldest) + 16, 1) }
+    return free
+}
+
+// Accepts until http_stop, then waits up to 2 seconds for answers in flight.
+@capabilities(ffi, crypto, net)
+fn http_run(srv: i64, handler: fn(i64, i64) -> i64) {
+    let listener = read_i64(srv)
+    while read_i64(srv + 16) == 0 {
+        let s = call3(http_ws(55, "accept"), listener, 0, 0)
+        if s == -1 {
+            sleep(10)
+            continue
+        }
+        let mut index = http_place(srv)
+        let mut tries = 0
+        while index < 0 and tries < 100 {
+            sleep(10)
+            index = http_place(srv)
+            tries = tries + 1
+        }
+        if index < 0 {
+            http_close(s)
+            continue
+        }
+        let ms = mem_new(8)
+        write_i32(ms, 5000)
+        // SO_SNDTIMEO: a reader that stops reading must not hold the thread.
+        call5(http_ws(50, "setsockopt"), s, 65535, 4101, ms, 4)
+        free_bytes(ms, 8)
+        let slot = http_slot(srv, index)
+        write_i64(slot + 16, 0)
+        write_i64(slot + 8, mem_ms())
+        write_i64(slot, 1)
+        let lock = read_i64(srv + 24)
+        lock_take(lock)
+        write_i64(srv + 32, read_i64(srv + 32) + 1)
+        lock_give(lock)
+        spawn http_conn(srv, index, s, handler)
+    }
+    let until = mem_ms() + 2000
+    while read_i64(srv + 32) > 0 and mem_ms() < until { sleep(10) }
+}

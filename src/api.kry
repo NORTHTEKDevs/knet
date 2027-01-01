@@ -1,0 +1,1224 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// What the window can ask. Requests run on many threads at once, so shared things go
+// through the other modules' locks, and no body may be able to end the program:
+// every field is checked for its kind and size before it is used.
+use mem
+use win
+use addr
+use wire
+use config
+use wg
+use ovpn
+use free
+use way
+use core
+use http
+use json
+use rules
+use stats
+use exit
+use flow
+use pool
+use proxy
+use link
+use tools
+use web
+use about
+use comfort
+use nets
+use std::utf8::{is_valid}
+use std::ffi::{read_i64, write_i64}
+
+// one change to servers or rules at a time
+let API_LOCK: i64 = lock_new()
+// 0 idle, 1 while the tracker list is fetched
+let API_BUSY: i64 = mem_new(8)
+
+extern {
+    fn kryos_mem_cas64(p: i64, expect: i64, value: i64) -> i64
+}
+
+@capabilities(all)
+fn api_bad(out: i64, sentence: str) -> i64 { return http_fail(out, 400, sentence) }
+
+@capabilities(all)
+fn api_empty(out: i64) -> i64 {
+    json_obj(out)
+    json_obj_end(out)
+    return 200
+}
+
+// "" when the body is an object with no other names than these.
+@capabilities(all)
+fn api_only(d: i64, names: [str]) -> str {
+    let n = json_count(d, 0)
+    let mut i = 0
+    while i < n {
+        let name = json_name(d, json_at(d, 0, i))
+        if cfg_place(names, name) < 0 { return "That has a part knet does not know." }
+        i = i + 1
+    }
+    return ""
+}
+
+// The text under name, "" when it is missing, not text, or longer than most.
+@capabilities(all)
+fn api_text(d: i64, name: str, most: i64) -> str {
+    let node = json_get(d, 0, name)
+    if node < 0 or json_kind(d, node) != 5 { return "" }
+    let s = json_text(d, node)
+    return if len(s) > most { "" } else { s }
+}
+
+@capabilities(all)
+fn api_int(d: i64, name: str) -> i64 {
+    let node = json_get(d, 0, name)
+    if node < 0 or json_kind(d, node) != 3 { return -1 }
+    return json_int(d, node, -1)
+}
+
+// Digits only, at most 15 of them; -1 otherwise.
+@capabilities(all)
+fn api_number(s: str) -> i64 {
+    if len(s) == 0 or len(s) > 15 { return -1 }
+    let mut n = 0
+    let mut i = 0
+    while i < len(s) {
+        let c = byte_at(s, i)
+        if c < 48 or c > 57 { return -1 }
+        n = n * 10 + (c - 48)
+        i = i + 1
+    }
+    return n
+}
+
+@capabilities(all)
+fn api_num_or_null(w: i64, key: str, v: i64, empty: bool) {
+    if empty { json_knull(w, key) } else { json_knum(w, key, v) }
+}
+
+// --- reading -----------------------------------------------------------------
+
+@capabilities(all)
+fn api_seen(w: i64, key: str, i: i64) {
+    let ip = core_text(600 + i * 88)
+    json_key(w, key)
+    if ip == "" {
+        json_null(w)
+        return
+    }
+    json_obj(w)
+    json_kstr(w, "ip", ip)
+    json_kstr(w, "country", core_text(672 + i * 88))
+    json_knull(w, "city")
+    json_obj_end(w)
+}
+
+@capabilities(all)
+fn api_kind(row: i64) -> str { return ["rented", "practice", "way", "free"][cfg_row_num(row, 48)] }
+
+// Asked once a second. Reads only; never waits for the worker.
+@capabilities(all)
+fn api_state(w: i64) -> i64 {
+    g_set(23, mem_ms())
+    let now = time_now()
+    let status = core_status()
+    let row = core_row()
+    let practice = cfg_practice(row)
+    json_obj(w)
+    json_kstr(w, "version", about_version())
+    json_knum(w, "now", now)
+    json_kstr(w, "status", core_status_word(status))
+    json_kstr(w, "why", core_why())
+    json_kstr(w, "mode", cfg_list(0)[cfg_num(0)])
+    json_knum(w, "since", if status == 2 and g_get(4) != 0 { (mem_ms() - g_get(4)) / 1000 } else { 0 })
+    json_key(w, "pause")
+    if g_get(57) != 0 {
+        json_obj(w)
+        json_knum(w, "left", comfort_pause_left())
+        json_obj_end(w)
+    } else {
+        json_null(w)
+    }
+    nets_state(w)
+    json_key(w, "server")
+    json_obj(w)
+    json_kstr(w, "id", cfg_row_text(row, 64))
+    json_kstr(w, "name", core_name(row))
+    json_kstr(w, "kind", api_kind(row))
+    json_knum(w, "flags", cfg_row_num(row, 16))
+    // where the free server in use is and who runs it
+    let there = cfg_free(row) and status == 2
+    json_kstr(w, "country", if there { core_text(CORE_HERE) } else { "" })
+    json_kstr(w, "chosen_country", if cfg_free(row) { cfg_country() } else { "" })
+    json_kstr(w, "city", if there { core_text(CORE_CITY) } else { "" })
+    json_kstr(w, "by", if there { core_text(CORE_BY) } else { "" })
+    json_obj_end(w)
+
+    let prefix = mem_new(16)
+    let mut bits = core_range(prefix)
+    let can = if practice { cfg_num(15) > 0 } else { (cfg_row_num(row, 16) & 2) != 0 }
+    let mut text = ""
+    if bits > 0 { text = addr_text(prefix) } else { bits = 64 }
+    free_bytes(prefix, 16)
+    let next = if status != 2 { 0 } elif cfg_free(row) { core_move_in() } else { exit_next_change(now) }
+    let current = exit_current()
+    json_key(w, "address")
+    json_obj(w)
+    json_kstr(w, "choice", cfg_list(2)[cfg_num(2)])
+    json_knum(w, "minutes", cfg_num(3))
+    api_num_or_null(w, "next_at", now + next, next == 0)
+    json_kbool(w, "can_generate", can)
+    json_kbool(w, "can_move", core_can_move())
+    json_kstr(w, "prefix", text)
+    json_knum(w, "prefix_len", bits)
+    json_kstr(w, "current", current)
+    json_knum(w, "used", exit_used())
+    json_obj_end(w)
+
+    json_key(w, "seen")
+    json_obj(w)
+    api_seen(w, "tunnel4", 0)
+    api_seen(w, "tunnel6", 1)
+    api_seen(w, "home4", 2)
+    api_seen(w, "home6", 3)
+    api_num_or_null(w, "checked", g_get(29), g_get(29) == 0)
+    json_obj_end(w)
+
+    let t = mem_new(64)
+    stats_totals(t)
+    json_key(w, "traffic")
+    json_obj(w)
+    let names = ["up", "down", "up_rate", "down_rate", "open", "total", "blocked"]
+    let mut i = 0
+    while i < 7 {
+        json_knum(w, names[i], read_i64(t + i * 8))
+        i = i + 1
+    }
+    json_obj_end(w)
+    free_bytes(t, 64)
+
+    api_num_or_null(w, "latency_ms", g_get(5), status != 2 or g_get(5) < 0)
+    let wanted = core_wanted()
+    // the page's switch: off once knet has given up, whatever it still holds
+    json_kbool(w, "wanted", wanted and g_get(25) == 0)
+    // not on, and knet goes on trying by itself
+    json_kbool(w, "retrying", wanted and status != 2 and g_get(25) == 0 and g_get(31) == 0)
+    json_knum(w, "changes", g_get(42))
+    json_kbool(w, "local", cfg_num(0) == 2 and practice)
+    let left = link_trial()
+    json_key(w, "trial")
+    if left > 0 and wanted {
+        json_obj(w)
+        json_knum(w, "left", left)
+        json_obj_end(w)
+    } else {
+        json_null(w)
+    }
+    json_key(w, "proxy")
+    json_obj(w)
+    json_knum(w, "port", cfg_num(6))
+    json_kbool(w, "listening", proxy_port() > 0)
+    json_obj_end(w)
+    json_key(w, "protection")
+    json_obj(w)
+    json_kstr(w, "helper", core_helper_word(g_get(6)))
+    json_kbool(w, "kill_switch", cfg_num(8) != 0)
+    json_kbool(w, "blocking", status == 3)
+    json_kbool(w, "holding", core_holding())
+    // turned on again in a mode that needs no helper, the old block is still there
+    json_kbool(w, "leftover", g_get(35) == 1 and not (wanted and cfg_num(0) == 2))
+    json_kstr(w, "part", core_part())
+    json_obj_end(w)
+    json_kstr(w, "service", core_service())
+    json_knum(w, "last_event", event_last())
+    json_obj_end(w)
+    return 200
+}
+
+@capabilities(all)
+fn api_history(w: i64) -> i64 {
+    let up = mem_new(2400)
+    let down = mem_new(2400)
+    let n = stats_history(up, down)
+    json_obj(w)
+    json_knum(w, "step", 1)
+    let mut side = 0
+    while side < 2 {
+        json_key(w, if side == 0 { "up" } else { "down" })
+        json_arr(w)
+        let mut i = 0
+        while i < n {
+            json_num(w, read_i64((if side == 0 { up } else { down }) + i * 8))
+            i = i + 1
+        }
+        json_arr_end(w)
+        side = side + 1
+    }
+    json_obj_end(w)
+    free_bytes(up, 2400)
+    free_bytes(down, 2400)
+    return 200
+}
+
+@capabilities(all)
+fn api_rows(w: i64, recent: bool) {
+    json_arr(w)
+    let most = if recent { 100 } else { 2048 }
+    let mut i = 0
+    while i < most {
+        let c = stats_row(i, recent)
+        if c.id == 0 { break }
+        json_obj(w)
+        json_knum(w, "id", c.id)
+        json_kstr(w, "program", c.program)
+        json_kstr(w, "host", c.host)
+        json_knum(w, "port", c.port)
+        json_kstr(w, "via", c.via)
+        json_kstr(w, "why", c.why)
+        if c.address == "" { json_knull(w, "address") } else { json_kstr(w, "address", c.address) }
+        json_knum(w, "up", c.up)
+        json_knum(w, "down", c.down)
+        json_knum(w, "since", c.since)
+        api_num_or_null(w, "ended", c.ended, c.ended == 0)
+        json_kstr(w, "state", c.state)
+        json_kstr(w, "says", c.says)
+        json_obj_end(w)
+        i = i + 1
+    }
+    json_arr_end(w)
+}
+
+@capabilities(all)
+fn api_connections(w: i64) -> i64 {
+    json_obj(w)
+    json_key(w, "open")
+    api_rows(w, false)
+    json_key(w, "recent")
+    api_rows(w, true)
+    json_obj_end(w)
+    return 200
+}
+
+@capabilities(all)
+fn api_addresses(w: i64) -> i64 {
+    json_obj(w)
+    json_key(w, "now")
+    json_arr(w)
+    // choice 0 is "the server's own": nothing is made up then
+    if core_status() == 2 and cfg_num(2) != 0 {
+        let mut i = 0
+        while i < 200 {
+            let (site, address, since, connections) = exit_list(i)
+            if site == "" { break }
+            json_obj(w)
+            json_kstr(w, "site", site)
+            json_kstr(w, "address", address)
+            json_knum(w, "since", since)
+            json_knum(w, "connections", connections)
+            json_obj_end(w)
+            i = i + 1
+        }
+    }
+    json_arr_end(w)
+    json_knum(w, "used", exit_used())
+    json_obj_end(w)
+    return 200
+}
+
+@capabilities(all)
+fn api_events(w: i64, query: str) -> i64 {
+    let mut after = 0
+    if query.starts_with("after=") { after = api_number(substr(query, 6, len(query))) }
+    if after < 0 { after = 0 }
+    let last = event_last()
+    let mut n = after + 1
+    if n < last - 199 { n = last - 199 }
+    json_arr(w)
+    while n <= last {
+        let (kind, at, text) = event_at(n)
+        if kind > 0 {
+            json_obj(w)
+            json_knum(w, "n", n)
+            json_knum(w, "at", at)
+            json_kstr(w, "kind", ["info", "good", "warning", "bad"][if kind > 4 { 3 } else { kind - 1 }])
+            json_kstr(w, "text", text)
+            json_obj_end(w)
+        }
+        n = n + 1
+    }
+    json_arr_end(w)
+    return 200
+}
+
+// --- the switch and the settings ---------------------------------------------
+
+@capabilities(all)
+fn api_startup() {
+    let command = if cfg_num(11) != 0 { win_quote(core_exe()) + " --background" } else { "" }
+    win_startup(cfg_run_key(), "knet", command)
+}
+
+// All or nothing: every name and value is checked before the first is changed.
+// Returns "" or a sentence.
+@capabilities(all)
+fn api_change(d: i64, allowed: [str]) -> str {
+    let names = cfg_names()
+    let count = json_count(d, 0)
+    let mut i = 0
+    while i < count {
+        let node = json_at(d, 0, i)
+        let which = cfg_place(names, json_name(d, node))
+        if which < 0 or cfg_place(allowed, names[which]) < 0 { return "knet does not know that setting." }
+        let says = cfg_check(which, d, node)
+        if says != "" { return says }
+        i = i + 1
+    }
+    let mut no = api_no_country(d)
+    // while knet is on another server or country counts at once
+    // (as the window sees it: a knet that has given up is off, and a choice is only a choice)
+    if no == "" and core_wanted() and g_get(25) == 0 and (json_get(d, 0, "server") >= 0 or json_get(d, 0, "country") >= 0) { no = api_unasked(d) }
+    if no != "" { return no }
+    let l = API_LOCK
+    lock_take(l)
+    let server = cfg_server_id()
+    let country = cfg_country()
+    let mode = cfg_num(0)
+    let port = cfg_num(6)
+    let check = cfg_num(14)
+    let auto = cfg_num(17)
+    let minutes = cfg_num(21)
+    let riseup = cfg_num(22)
+    i = 0
+    while i < count {
+        let node = json_at(d, 0, i)
+        cfg_apply(cfg_place(names, json_name(d, node)), d, node)
+        i = i + 1
+    }
+    // volunteers' servers were switched off: not one of them is used any longer,
+    // also when its country has left the list meanwhile
+    let by = core_text(CORE_BY)
+    let gone = core_strangers(cfg_country()) != "" or (cfg_num(20) == 0 and by != "" and by != "riseup")
+    // the same for Riseup's: knet lets go of the one in use, and then says what is missing
+    let left = riseup != 0 and cfg_num(22) == 0 and by == "riseup"
+    if gone { cfg_set_text(cfg_at_country(), 16, "") }
+    lock_give(l)
+    if gone { event_add(1, if cfg_num(22) != 0 { "Servers of volunteers are off, so knet uses the fastest free server from now on." } else { "Servers of volunteers are off. The other free servers are Riseup's: turn knet on and say yes once to use them." }) }
+    // where the PC is when this is switched on is no new network
+    if auto == 0 and cfg_num(17) != 0 { nets_mark(true) }
+    // "another free server every ... minutes" counts from the click
+    if cfg_num(21) != minutes { g_set(63, comfort_clock()) }
+    free_allow(cfg_num(22) != 0)
+    cfg_save()
+    let other = left or cfg_server_id() != server or (cfg_free(core_row()) and cfg_country() != country)
+    if other { core_server_changed() }
+    core_changed()
+    core_apply_live()
+    if json_get(d, 0, "start_with_windows") >= 0 { api_startup() }
+    if check == 0 and cfg_num(14) != 0 { g_add(22, 1) }
+    // mode and server connect again; so does a new port after "port taken"
+    if core_wanted() and (other or cfg_num(0) != mode or (cfg_num(6) != port and g_get(25) == 1)) { core_want(true) }
+    g_add(7, 1)
+    return ""
+}
+
+// Why the country in d cannot be chosen, or "". Without a list nothing is known
+// yet: then the worker finds out.
+@capabilities(all)
+fn api_no_country(d: i64) -> str {
+    let code = api_text(d, "country", 2)
+    if code == "" or free_at() == 0 { return "" }
+    if not free_known(code) { return "There is no free server in that country right now." }
+    // allowed with the same click
+    if json_flag(d, json_get(d, 0, "volunteers"), cfg_num(20) != 0) { return "" }
+    let (name, by, servers, all) = core_land(code)
+    return if by == "riseup" { "" } else { core_strangers_say(name) }
+}
+
+// Whose server would be used after d, when the user has not said yes to them: a sentence, or "".
+@capabilities(all)
+fn api_unasked(d: i64) -> str {
+    let id = if json_get(d, 0, "server") >= 0 { api_text(d, "server", 30) } else { cfg_server_id() }
+    if id != "free" { return "" }
+    let code = if json_get(d, 0, "country") >= 0 { api_text(d, "country", 2) } else { cfg_country() }
+    let (name, by, servers, all) = core_land(code)
+    // allowed with the same click
+    let yes = if code == "" or by == "riseup" { "riseup" } else { "volunteers" }
+    return if json_flag(d, json_get(d, 0, yes), false) { "" } else { core_unasked(code) }
+}
+
+@capabilities(all)
+fn api_connect(d: i64, w: i64) -> i64 {
+    let first = api_unasked(d)
+    if first != "" { return api_bad(w, first) }
+    let says = api_change(d, ["mode", "server", "country"])
+    if says != "" { return api_bad(w, says) }
+    core_turn_on()
+    return api_state(w)
+}
+
+// --- the free servers --------------------------------------------------------
+
+@capabilities(all)
+fn api_free(w: i64) -> i64 {
+    json_obj(w)
+    json_knum(w, "at", free_at())
+    json_kbool(w, "loading", free_loading())
+    json_kstr(w, "says", free_says())
+    // the user's own country, which "the fastest" keeps away from
+    let home = free_home_code()
+    json_kstr(w, "home", home)
+    json_kstr(w, "home_name", if home == "" { "" } else { free_name(free_code(home)) })
+    json_key(w, "countries")
+    free_countries(w)
+    json_obj_end(w)
+    return 200
+}
+
+// --- servers -----------------------------------------------------------------
+
+@capabilities(all)
+fn api_server(w: i64, row: i64) {
+    let prefix = cfg_row_text(row, 672)
+    json_obj(w)
+    json_kstr(w, "id", cfg_row_text(row, 64))
+    json_kstr(w, "name", cfg_row_text(row, 104))
+    json_kstr(w, "kind", api_kind(row))
+    json_kstr(w, "host", cfg_row_text(row, 320))
+    // for a tunnel out place 8 is the port of the practice server in front of it
+    json_knum(w, "port", if cfg_way(row) { cfg_row_num(row, 2208) } elif cfg_free(row) { 0 } else { cfg_row_num(row, 8) })
+    json_knum(w, "flags", cfg_row_num(row, 16))
+    json_kstr(w, "prefix", if prefix == "" { "" } else { prefix + "/" + to_string(cfg_row_num(row, 24)) })
+    api_num_or_null(w, "latency_ms", cfg_row_num(row, 32), cfg_row_num(row, 32) < 0)
+    api_num_or_null(w, "last_ok", cfg_row_num(row, 40), cfg_row_num(row, 40) == 0)
+    json_kbool(w, "chosen", cfg_row_text(row, 64) == cfg_server_id())
+    json_obj_end(w)
+}
+
+@capabilities(all)
+fn api_servers(w: i64) -> i64 {
+    let order = cfg_order()
+    json_arr(w)
+    for row in order { api_server(w, row) }
+    json_arr_end(w)
+    return 200
+}
+
+@capabilities(all)
+fn api_no_break(s: str) -> bool {
+    let mut i = 0
+    while i < len(s) {
+        if byte_at(s, i) >= 0 and byte_at(s, i) < 32 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+@capabilities(all)
+fn api_pair(d: i64, w: i64) -> i64 {
+    let code = api_text(d, "code", 600)
+    let mut name = api_text(d, "name", 200).trim()
+    if json_get(d, 0, "name") >= 0 and name != "" and not api_no_break(name) { return api_bad(w, "That name has characters knet cannot show.") }
+    let bad = "That code does not work. Copy the whole line that starts with knet1. and paste it again."
+    let keys = mem_new(64)
+    let addrs = mem_new(128)
+    let (host, port) = pair_read(code, keys, keys + 32)
+    let mut status = 200
+    if port == 0 {
+        status = api_bad(w, bad)
+    } else {
+        let count = core_lookup(host, addrs)
+        if count < 1 {
+            status = api_bad(w, "That server's name could not be found. Check your internet connection.")
+        } else {
+            let (ms, problem) = core_probe(addrs, count, port, keys, keys + 32)
+            if ms < 0 {
+                status = api_bad(w, pool_says(problem))
+            } else {
+                status = api_keep(w, host, port, name, keys, ms, core_address_list(addrs, count))
+            }
+        }
+    }
+    mem_zero(keys, 64)
+    free_bytes(keys, 64)
+    free_bytes(addrs, 128)
+    return status
+}
+
+// Adds the server, or renews the one with the same address and port.
+@capabilities(all)
+fn api_keep(w: i64, host: str, port: i64, name: str, keys: i64, ms: i64, last: str) -> i64 {
+    let l = API_LOCK
+    lock_take(l)
+    let mut row = -1
+    for r in cfg_order() {
+        if cfg_rented(r) and cfg_row_text(r, 320) == host and cfg_row_num(r, 8) == port { row = r }
+    }
+    let new = row < 0
+    if new { row = cfg_insert() }
+    if row >= 0 {
+        if new {
+            let id = mem_new(8)
+            exit_random(id, 8)
+            cfg_row_set(row, 64, 40, "s" + hex_of(id, 8))
+            free_bytes(id, 8)
+            cfg_row_set(row, 104, 216, if name != "" { name } else { "My server" })
+            cfg_row_set(row, 320, 272, host)
+            cfg_row_put(row, 8, port)
+        } elif name != "" {
+            cfg_row_set(row, 104, 216, name)
+        }
+        cfg_row_set(row, 592, 80, hex_of(keys, 32))
+        cfg_row_set(row, 744, 1056, win_protect(hex_of(keys + 32, 32)))
+        cfg_row_put(row, 32, ms)
+        cfg_row_put(row, 40, time_now())
+        cfg_row_set(row, 1800, 400, last)
+    }
+    lock_give(l)
+    if row < 0 { return api_bad(w, "knet keeps at most 16 servers. Remove one first.") }
+    // off: the new server is the chosen one. On, or paused: the present one stays.
+    if not core_wanted() and g_get(57) == 0 and cfg_row_text(row, 64) != cfg_server_id() {
+        cfg_set_text(cfg_at_server(), 72, cfg_row_text(row, 64))
+        core_server_changed()
+        core_apply_live()
+    }
+    cfg_save()
+    core_changed()
+    api_server(w, row)
+    return 200
+}
+
+// Adds a server from the WireGuard or OpenVPN file of another VPN service, or
+// renews the one with the same address. The file's text comes from the page; it
+// holds a private key and is only kept protected.
+@capabilities(all)
+fn api_way(d: i64, w: i64) -> i64 {
+    let name = api_text(d, "name", 200).trim()
+    if name != "" and not api_no_break(name) { return api_bad(w, "That name has characters knet cannot show.") }
+    let given = json_text(d, json_get(d, 0, "text"))
+    if len(given) > 40000 { return api_bad(w, "That file is too long for knet. Download a plain WireGuard or OpenVPN file from your VPN service.") }
+    let user = api_text(d, "user", 1000)
+    let pass = api_text(d, "pass", 1000)
+    let kind = way_kind(given)
+    if kind == 0 { return api_bad(w, "That is not a file of a VPN service. Choose the .conf (WireGuard) or .ovpn (OpenVPN) file you downloaded from it.") }
+    let mut host = ""
+    let mut port = 0
+    let mut login = false
+    let mut says = ""
+    if kind == 1 {
+        let conf = wg_conf_text(given)
+        says = conf.error
+        host = conf.host
+        port = conf.port
+        if says == "" { wg_conf_free(conf) }
+    } else {
+        let conf = ovpn_conf_text(given)
+        says = conf.error
+        host = conf.host
+        port = conf.port
+        login = conf.login
+        if says == "" { ovpn_conf_free(conf) }
+    }
+    if says != "" { return api_bad(w, says) }
+    if login and (user == "" or pass == "") {
+        json_obj(w)
+        json_kstr(w, "error", "This file needs the user name and password of your VPN service.")
+        json_kstr(w, "needs", "login")
+        json_obj_end(w)
+        return 400
+    }
+    let l = API_LOCK
+    lock_take(l)
+    let mut row = -1
+    for r in cfg_order() {
+        if cfg_way(r) and cfg_row_num(r, 2200) == kind and cfg_row_text(r, 320) == host and cfg_row_num(r, 2208) == port { row = r }
+    }
+    let new = row < 0
+    if new { row = cfg_insert() }
+    let mut kept = false
+    if row >= 0 {
+        if new {
+            let id = mem_new(8)
+            exit_random(id, 8)
+            cfg_row_set(row, 64, 40, "w" + hex_of(id, 8))
+            free_bytes(id, 8)
+            cfg_row_set(row, 104, 216, if name != "" { name } else { "VPN server" })
+            cfg_row_set(row, 320, 272, host)
+            cfg_row_put(row, 2200, kind)
+            cfg_row_put(row, 2208, port)
+        }
+        kept = cfg_way_save(cfg_row_text(row, 64), if kind == 1 { way_lines(given) } else { given }, if login { user } else { "" }, if login { pass } else { "" })
+        if kept {
+            // given again, it keeps the name the user knows it by
+            cfg_row_put(row, 16, 4)
+            // nobody knows yet whether this one works
+            cfg_row_put(row, 40, 0)
+            cfg_row_put(row, 2216, cfg_row_num(row, 2216) + 1)
+            core_way_clear(row)
+            cfg_row_put(row, 48, 2)
+        } elif new {
+            cfg_remove(row)
+        }
+    }
+    lock_give(l)
+    if row < 0 { return api_bad(w, "knet keeps at most 16 servers. Remove one first.") }
+    if not kept { return api_bad(w, "The key in that file could not be kept safely. Check that the disk is not full, then try again.") }
+    // off, and still without a way out of its own: this one is it now
+    if not core_wanted() and g_get(57) == 0 and cfg_server_id() == "laptop" {
+        cfg_set_text(cfg_at_server(), 72, cfg_row_text(row, 64))
+        core_server_changed()
+        core_apply_live()
+    }
+    cfg_save()
+    core_changed()
+    // the one in use, given again: with the new file from now on
+    if core_wanted() and row == core_row() { core_want(true) }
+    api_server(w, row)
+    return 200
+}
+
+// 1 a WireGuard file, 2 an OpenVPN one, 0 neither. By its lines: the name of a
+// file says nothing.
+@capabilities(all)
+fn way_kind(text: str) -> i64 {
+    let mut kind = 0
+    for raw in text.split("\n") {
+        let line = raw.trim().to_lower()
+        if line == "[interface]" or line == "[peer]" { return 1 }
+        for word in ["client", "remote ", "dev ", "proto ", "<ca>", "<connection>", "tls-client"] {
+            if line == word or (word.ends_with(" ") and line.starts_with(word)) { kind = 2 }
+        }
+    }
+    return kind
+}
+
+// The lines knet uses, without comments and commands: that is what is kept.
+@capabilities(all)
+fn way_lines(text: str) -> str {
+    let mut out = ""
+    for raw in text.split("\n") {
+        let line = raw.split("#")[0].trim()
+        let low = line.to_lower()
+        let command = low.starts_with("postup") or low.starts_with("preup") or low.starts_with("postdown") or low.starts_with("predown")
+        if line != "" and not command { out = out + line + "\n" }
+    }
+    return out
+}
+
+// A rented server's row for the id in the body, or -1.
+@capabilities(all)
+fn api_row(d: i64) -> i64 {
+    let id = api_text(d, "id", 30)
+    return if id == "" { -1 } else { cfg_find(id) }
+}
+
+@capabilities(all)
+fn api_rename(d: i64, w: i64) -> i64 {
+    let name = api_text(d, "name", 200).trim()
+    if name == "" or not api_no_break(name) { return api_bad(w, "Type a name, at most 200 letters.") }
+    let l = API_LOCK
+    lock_take(l)
+    let row = api_row(d)
+    let ok = row >= 0 and (cfg_rented(row) or cfg_way(row))
+    if ok { cfg_row_set(row, 104, 216, name) }
+    lock_give(l)
+    if not ok { return api_bad(w, "There is no such server.") }
+    cfg_save()
+    core_changed()
+    return api_empty(w)
+}
+
+@capabilities(all)
+fn api_remove(d: i64, w: i64) -> i64 {
+    let l = API_LOCK
+    lock_take(l)
+    let row = api_row(d)
+    let ok = row >= 0 and (cfg_rented(row) or cfg_way(row))
+    let mut chosen = false
+    if ok {
+        chosen = cfg_row_text(row, 64) == cfg_server_id()
+        if chosen {
+            core_want(false)
+            cfg_set_text(cfg_at_server(), 72, "free")
+        }
+        if cfg_way(row) { cfg_way_forget(cfg_row_text(row, 64)) }
+        cfg_remove(row)
+    }
+    lock_give(l)
+    if not ok { return api_bad(w, "There is no such server.") }
+    if chosen { core_server_changed() }
+    cfg_save()
+    core_changed()
+    return api_empty(w)
+}
+
+@capabilities(all)
+fn api_test(d: i64, w: i64) -> i64 {
+    let row = api_row(d)
+    if row < 0 { return api_bad(w, "There is no such server.") }
+    let mut ms = -1
+    let mut says = ""
+    let used = g_get(20) == 1 and row == core_row()
+    if core_out(row) and used {
+        ms = way_far()
+        says = if ms >= 0 { "It answered in " + to_string(ms) + " ms." } else { "It works. How far it is, knet has not measured yet." }
+    } elif cfg_free(row) {
+        says = "knet looks for one that answers when you turn it on."
+    } elif cfg_way(row) {
+        ms = tools_distance(cfg_row_text(row, 320))
+        says = if ms >= 0 { "It answered in " + to_string(ms) + " ms." } else { "It did not answer a quick test. Turn knet on with it to be sure." }
+        if ms < 0 { ms = -1 }
+    } elif cfg_practice(row) and (g_get(15) == 0 or core_practice_dead()) {
+        says = "The practice server only runs while knet is on. Turn knet on to test it."
+    } else {
+        let keys = mem_new(64)
+        let addrs = mem_new(128)
+        if not core_keys(row, keys) {
+            says = "The key for this server cannot be read. Remove the server and pair it again."
+        } else {
+            let count = core_addresses(row, addrs)
+            if count < 1 {
+                says = "That server's name could not be found. Check your internet connection."
+            } else {
+                let (took, problem) = core_probe(addrs, count, cfg_row_num(row, 8), keys, keys + 32)
+                ms = took
+                says = if took >= 0 { "It answered in " + to_string(took) + " ms." } else { pool_says(problem) }
+            }
+        }
+        mem_zero(keys, 64)
+        free_bytes(keys, 64)
+        free_bytes(addrs, 128)
+    }
+    if ms >= 0 {
+        cfg_row_put(row, 32, ms)
+        cfg_row_put(row, 40, time_now())
+        cfg_save()
+        core_changed()
+    }
+    json_obj(w)
+    json_kbool(w, "ok", ms >= 0)
+    api_num_or_null(w, "latency_ms", ms, ms < 0)
+    json_kstr(w, "says", says)
+    json_obj_end(w)
+    return 200
+}
+
+// Which server of another VPN service is the quickest to answer right now. It is
+// only named here; the page then asks for it like for any other.
+@capabilities(all)
+fn api_fastest(w: i64) -> i64 {
+    let mut best = -1
+    let mut least = 0
+    let mut ways = 0
+    for row in cfg_order() {
+        if cfg_way(row) {
+            ways = ways + 1
+            let id = cfg_row_text(row, 64)
+            let ms = tools_distance(cfg_row_text(row, 320))
+            // the list may have changed while this one was asked
+            if ms >= 0 and cfg_row_text(row, 64) == id {
+                cfg_row_put(row, 32, ms)
+                cfg_row_put(row, 40, time_now())
+                if best < 0 or ms < least {
+                    best = row
+                    least = ms
+                }
+            }
+        }
+    }
+    if ways == 0 { return api_bad(w, "Add a country first.") }
+    if best < 0 { return api_bad(w, "None of them answered a quick test. Choose one yourself.") }
+    cfg_save()
+    core_changed()
+    api_server(w, best)
+    return 200
+}
+
+// [a-z_][a-z0-9_-]{0,31}
+@capabilities(all)
+fn api_user(s: str) -> bool {
+    if len(s) < 1 or len(s) > 32 { return false }
+    let mut i = 0
+    while i < len(s) {
+        let c = byte_at(s, i)
+        let letter = (c >= 97 and c <= 122) or c == 95
+        if not (letter or (i > 0 and ((c >= 48 and c <= 57) or c == 45))) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The line for cmd.exe. Only checked text goes in: host_valid allows letters,
+// digits, . - _ and IPv6 colons and brackets, none of which cmd treats as more.
+@capabilities(all)
+fn api_install_line(host: str, user: str, port: i64) -> str {
+    let mut bare = host
+    if len(host) > 2 and host.starts_with("[") { bare = substr(host, 1, len(host) - 1) }
+    let copy_to = if bare.contains(":") { "[" + bare + "]" } else { bare }
+    let p = to_string(port)
+    let run = if user == "root" { "sh" } else { "sudo sh" }
+    // scp into a folder that is already there nests the new one inside it, and the old files would run again
+    let clear = "ssh -p " + p + " " + user + "@" + bare + " \"rm -rf knet-server\" && "
+    return clear + "scp -r -P " + p + " \"" + cfg_program() + "\\server\" " + user + "@" + copy_to + ":knet-server && ssh -t -p " + p + " " + user + "@" + bare + " \"" + run + " knet-server/install.sh --host " + bare + "\""
+}
+
+@capabilities(all)
+fn api_install(d: i64, w: i64) -> i64 {
+    let host = api_text(d, "host", 253)
+    let user = api_text(d, "user", 32)
+    let port = api_int(d, "port")
+    if host == "" or not host_valid(host) { return api_bad(w, "Type the server address, like 203.0.113.5 or a name.") }
+    if not api_user(user) { return api_bad(w, "The user name may have small letters, numbers, - and _. Usually it is root.") }
+    if port < 1 or port > 65535 { return api_bad(w, "The port must be a number from 1 to 65535. Usually it is 22.") }
+    let line = api_install_line(host, user, port)
+    let cmd = win_system_dir() + "\\cmd.exe"
+    let full = "\"" + cmd + "\" /s /k \"" + line + "\""
+    if cfg_testing() {
+        // tests look at the line; no window is ever opened
+        cfg_write_file(cfg_text(cfg_at_test()) + "\\install.txt", full)
+    } else {
+        let handle = core_raw_start(cmd, full, 16)
+        if handle == 0 { return api_bad(w, "The terminal did not open.") }
+        win_close(handle)
+    }
+    return api_empty(w)
+}
+
+// --- rules and trackers ------------------------------------------------------
+
+@capabilities(all)
+fn api_rule(w: i64, id: i64, match_text: str, action: i64, hits: i64) {
+    json_obj(w)
+    json_knum(w, "id", id)
+    json_kstr(w, "match", match_text)
+    json_kstr(w, "action", ["tunnel", "direct", "block"][action - 1])
+    json_knum(w, "hits", hits)
+    json_obj_end(w)
+}
+
+@capabilities(all)
+fn api_trackers(w: i64) {
+    json_obj(w)
+    json_kbool(w, "on", cfg_num(28) != 0)
+    json_knum(w, "count", trackers_count())
+    json_knum(w, "updated", cfg_num(29))
+    json_knum(w, "blocked", trackers_blocked())
+    json_obj_end(w)
+}
+
+@capabilities(all)
+fn api_rules(w: i64) -> i64 {
+    json_obj(w)
+    let mut kind = 1
+    while kind <= 2 {
+        json_key(w, if kind == 1 { "programs" } else { "sites" })
+        json_arr(w)
+        let mut i = 0
+        while i < 512 {
+            let (id, k, match_text, action, hits) = rule_at(i)
+            if id == 0 { break }
+            if k == kind { api_rule(w, id, match_text, action, hits) }
+            i = i + 1
+        }
+        json_arr_end(w)
+        kind = kind + 1
+    }
+    json_key(w, "seen")
+    json_arr(w)
+    let mut i = 0
+    while i < 200 {
+        let name = rule_seen_at(i)
+        if name == "" { break }
+        json_str(w, name)
+        i = i + 1
+    }
+    json_arr_end(w)
+    json_key(w, "trackers")
+    api_trackers(w)
+    json_obj_end(w)
+    return 200
+}
+
+@capabilities(all)
+fn api_add_rule(d: i64, w: i64) -> i64 {
+    let kind = cfg_place(["program", "site"], api_text(d, "kind", 16)) + 1
+    let action = cfg_place(["tunnel", "direct", "block"], api_text(d, "action", 16)) + 1
+    let match_text = api_text(d, "match", 1024)
+    if kind == 0 or action == 0 or match_text == "" { return api_bad(w, "That rule is not complete.") }
+    let id = rule_add(kind, match_text, action)
+    if id == 0 { return api_bad(w, "That is not a program or site name knet can use. Type a name like steam or example.com.") }
+    if id < 0 { return api_bad(w, "There are 512 rules already. Remove one first.") }
+    cfg_save()
+    core_changed()
+    let mut i = 0
+    while i < 512 {
+        let (found, k, stored, a, hits) = rule_at(i)
+        if found == id {
+            api_rule(w, found, stored, a, hits)
+            return 200
+        }
+        if found == 0 { break }
+        i = i + 1
+    }
+    return api_bad(w, "That rule was removed again.")
+}
+
+@capabilities(all)
+fn api_update_trackers(w: i64) -> i64 {
+    if kryos_mem_cas64(API_BUSY, 0, 1) == 0 { return api_bad(w, "The list is being updated already.") }
+    let file = cfg_dir() + "\\trackers.txt"
+    let fresh = cfg_dir() + "\\trackers.new"
+    let before = trackers_count()
+    // while knet is on, nothing of ours goes around the tunnel either
+    let way = if core_wanted() { 1 } else { 0 }
+    // AdGuard's DNS filter, the list knet comes with
+    let got = web_save("adguardteam.github.io", "/AdGuardSDNSFilter/Filters/filter.txt", fresh, 33554432, way)
+    let mut says = ""
+    if got <= 0 {
+        says = "The new list could not be fetched. Check your internet connection and try again."
+    } else {
+        let count = trackers_load(fresh)
+        if count <= 0 or count < before / 2 {
+            says = "The new list looked wrong, so the old one is still used."
+            // the old one again
+            if count > 0 { trackers_load(if file_exists(file) == 1 { file } else { cfg_program() + "\\trackers.txt" }) }
+        } elif cfg_move(fresh, file) {
+            cfg_put(29, time_now())
+            cfg_save()
+            core_changed()
+        } else {
+            says = "The new list could not be saved."
+        }
+    }
+    cfg_delete(fresh)
+    write_i64(API_BUSY, 0)
+    if says != "" { return api_bad(w, says) }
+    api_trackers(w)
+    return 200
+}
+
+@capabilities(all)
+fn api_set_trackers(d: i64, w: i64) -> i64 {
+    let on = json_get(d, 0, "on")
+    let update = json_get(d, 0, "update")
+    if (on < 0) == (update < 0) { return api_bad(w, "Say either on or update.") }
+    if update >= 0 {
+        if json_kind(d, update) != 1 or not json_flag(d, update, false) { return api_bad(w, "update must be true.") }
+        return api_update_trackers(w)
+    }
+    if json_kind(d, on) != 1 { return api_bad(w, "on must be true or false.") }
+    cfg_put(28, if json_flag(d, on, true) { 1 } else { 0 })
+    trackers_on(cfg_num(28) != 0)
+    cfg_save()
+    core_changed()
+    api_trackers(w)
+    return 200
+}
+
+// --- connections, tools ------------------------------------------------------
+
+@capabilities(all)
+fn api_close(d: i64, w: i64) -> i64 {
+    let all = json_get(d, 0, "all")
+    let id = api_int(d, "id")
+    if all >= 0 and json_kind(d, all) == 1 and json_flag(d, all, false) and json_get(d, 0, "id") < 0 {
+        flow_end_all()
+    } elif all < 0 and id > 0 {
+        flow_end(id)
+    } else {
+        return api_bad(w, "Say which connection, or all of them.")
+    }
+    return api_empty(w)
+}
+
+@capabilities(all)
+fn api_tool(name: str, d: i64, w: i64) -> i64 {
+    if cfg_place(["leaks", "speed", "devices", "ports", "dns", "trace", "ping", "addresses"], name) < 0 { return api_bad(w, "There is no such tool.") }
+    // the port check also accepts the user's own servers
+    let order = cfg_order()
+    let mut i = 0
+    for row in order {
+        if cfg_rented(row) {
+            tools_mine(i, cfg_row_text(row, 320))
+            i = i + 1
+        }
+    }
+    while i < 16 {
+        tools_mine(i, "")
+        i = i + 1
+    }
+    let id = tools_start(name, d)
+    if id == -2 { return api_bad(w, "Four tools are running already. Wait for one to finish.") }
+    if id == -3 { return api_bad(w, tools_why()) }
+    if id < 0 { return api_bad(w, "That tool could not be started.") }
+    json_obj(w)
+    json_knum(w, "job", id)
+    json_obj_end(w)
+    return 200
+}
+
+@capabilities(all)
+fn api_job(rest: str, post: bool, w: i64) -> i64 {
+    let stop = rest.ends_with("/stop")
+    let id = api_number(if stop { substr(rest, 0, len(rest) - 5) } else { rest })
+    if id < 0 or stop != post { return api_bad(w, "There is no such thing to ask for.") }
+    if stop { tools_stop(id) }
+    if not tools_job(id, w) { return api_bad(w, "That job is gone.") }
+    return 200
+}
+
+// --- which is which ----------------------------------------------------------
+
+@capabilities(all)
+fn api_get(route: str, query: str, w: i64) -> i64 {
+    if route == "state" { return api_state(w) }
+    if route == "history" { return api_history(w) }
+    if route == "connections" { return api_connections(w) }
+    if route == "addresses" { return api_addresses(w) }
+    if route == "settings" {
+        cfg_settings_json(w)
+        return 200
+    }
+    if route == "servers" { return api_servers(w) }
+    if route == "free" {
+        core_free_want()
+        return api_free(w)
+    }
+    if route == "rules" { return api_rules(w) }
+    if route == "events" { return api_events(w, query) }
+    if route.starts_with("jobs/") { return api_job(substr(route, 5, len(route)), false, w) }
+    return api_bad(w, "There is no such thing to ask for.")
+}
+
+// Which names a body may have. ["?"] when there is no such thing.
+@capabilities(all)
+fn api_fields(method: str, route: str) -> [str] {
+    if method == "PUT" and route == "settings" { return cfg_names() }
+    if method == "POST" {
+        if route == "connect" { return ["mode", "server", "country"] }
+        if route == "pause" { return ["minutes"] }
+        if route == "network/known" { return ["known"] }
+        if route == "disconnect" or route == "keep" or route == "restore" or route == "address/new" or route == "servers/fastest" or route == "free/load" or route == "quit" or route == "service/install" or route == "service/remove" { return ["", ""] }
+        if route == "connections/close" { return ["id", "all"] }
+        if route == "servers/pair" { return ["code", "name"] }
+        if route == "servers/way" { return ["text", "name", "user", "pass"] }
+        if route == "servers/rename" { return ["id", "name"] }
+        if route == "servers/remove" or route == "servers/test" or route == "rules/remove" { return ["id"] }
+        if route == "servers/install" { return ["host", "user", "port"] }
+        if route == "rules" { return ["kind", "match", "action"] }
+        if route == "rules/trackers" { return ["on", "update"] }
+        if route.starts_with("tools/") { return ["host"] }
+        if route.starts_with("jobs/") { return ["", ""] }
+    }
+    return ["?"]
+}
+
+@capabilities(all)
+fn api_post(method: str, route: str, d: i64, w: i64) -> i64 {
+    if method == "PUT" {
+        // the proxy goes on listening where it is, so the user hears it here
+        let port = api_int(d, "proxy_port")
+        if port > 0 and port < 65536 and proxy_port() > 0 and port != proxy_port() and not core_port_free(port) { return api_bad(w, core_port_taken(port)) }
+        let says = api_change(d, cfg_names())
+        if says != "" { return api_bad(w, says) }
+        cfg_settings_json(w)
+        return 200
+    }
+    if route == "connect" { return api_connect(d, w) }
+    if route == "disconnect" {
+        core_want(false)
+        return api_state(w)
+    }
+    if route == "pause" {
+        let says = comfort_pause(api_int(d, "minutes"))
+        if says != "" { return api_bad(w, says) }
+        return api_state(w)
+    }
+    if route == "network/known" {
+        let node = json_get(d, 0, "known")
+        if node < 0 or json_kind(d, node) != 1 { return api_bad(w, "Say whether this network is known.") }
+        if not nets_mark(json_flag(d, node, false)) { return api_bad(w, "This PC is not on a network knet can tell apart.") }
+        cfg_save()
+        core_changed()
+        return api_state(w)
+    }
+    if route == "keep" {
+        let says = core_keep()
+        if says != "" { return api_bad(w, says) }
+        return api_state(w)
+    }
+    // the worker does it: Windows may ask first
+    if route == "restore" {
+        g_set(36, 1)
+        return api_state(w)
+    }
+    // answered when Windows' one question is
+    if route == "service/install" or route == "service/remove" {
+        let says = core_service_change(route == "service/install")
+        if says != "" { return api_bad(w, says) }
+        json_obj(w)
+        json_kstr(w, "service", core_service())
+        json_obj_end(w)
+        return 200
+    }
+    if route == "address/new" {
+        let says = core_new_address()
+        if says != "" { return api_bad(w, says) }
+        return api_empty(w)
+    }
+    if route == "free/load" {
+        // answered when the list is here
+        free_again(60000)
+        return api_free(w)
+    }
+    if route == "connections/close" { return api_close(d, w) }
+    if route == "servers/pair" { return api_pair(d, w) }
+    if route == "servers/way" { return api_way(d, w) }
+    if route == "servers/rename" { return api_rename(d, w) }
+    if route == "servers/remove" { return api_remove(d, w) }
+    if route == "servers/test" { return api_test(d, w) }
+    if route == "servers/fastest" { return api_fastest(w) }
+    if route == "servers/install" { return api_install(d, w) }
+    if route == "rules" { return api_add_rule(d, w) }
+    if route == "rules/remove" {
+        let id = api_int(d, "id")
+        if id <= 0 { return api_bad(w, "Say which rule.") }
+        // one that is already gone is done, so a second click shows no error
+        if rule_remove(id) {
+            cfg_save()
+            core_changed()
+        }
+        return api_empty(w)
+    }
+    if route == "rules/trackers" { return api_set_trackers(d, w) }
+    if route.starts_with("tools/") { return api_tool(substr(route, 6, len(route)), d, w) }
+    if route.starts_with("jobs/") { return api_job(substr(route, 5, len(route)), true, w) }
+    // the main thread looks at this
+    if route == "quit" { g_set(90, 1) }
+    return api_empty(w)
+}
+
+@capabilities(all)
+fn api_handle(req: i64, out: i64) -> i64 {
+    let method = http_method(req)
+    let path = http_path(req)
+    if not is_valid(path) or not path.starts_with("/api/") { return api_bad(out, "There is no such thing to ask for.") }
+    let route = substr(path, 5, len(path))
+    let query = http_query(req)
+    if method == "GET" { return api_get(route, if is_valid(query) { query } else { "" }, out) }
+    let allowed = api_fields(method, route)
+    if len(allowed) == 1 and allowed[0] == "?" { return api_bad(out, "There is no such thing to ask for.") }
+    let n = http_body_len(req)
+    // no body is the same as an empty one
+    let blank = "{{}}"
+    let d = if n == 0 { json_read(blank) } else { http_json(req) }
+    if d == 0 or json_kind(d, 0) != 7 {
+        json_done(d)
+        return api_bad(out, "That was not understood.")
+    }
+    let says = api_only(d, allowed)
+    let status = if says != "" { api_bad(out, says) } else { api_post(method, route, d, out) }
+    json_done(d)
+    return status
+}

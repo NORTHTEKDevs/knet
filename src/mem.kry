@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Raw memory: bytes, network byte order, fixed text slots, locks and the
+// program-wide block of numbers every thread shares.
+//
+// Why raw memory: spawn copies arrays, structs and maps, so threads can only
+// share numbers. A pointer is a number.
+use std::ffi::{read_i8, read_i64, write_i8, write_i64}
+
+extern {
+    fn kryos_mutex_new() -> i64
+    fn kryos_mutex_lock(m: i64) -> i32
+    fn kryos_mutex_unlock(m: i64) -> i32
+    fn kryos_time_steady_millis() -> i64
+}
+
+// Milliseconds on a clock that never jumps, for every interval and limit. Its
+// value means nothing by itself; it starts high, so 0 can stand for "never".
+@capabilities(ffi)
+fn mem_ms() -> i64 { return kryos_time_steady_millis() }
+
+@capabilities(ffi)
+fn mem_zero(p: i64, n: i64) {
+    let mut i = 0
+    while i + 8 <= n { write_i64(p + i, 0)  i = i + 8 }
+    while i < n { write_i8(p + i, 0)  i = i + 1 }
+}
+
+// Zeroed memory. Free it with free_bytes(p, n).
+@capabilities(ffi)
+fn mem_new(n: i64) -> i64 {
+    let p = alloc(n)
+    mem_zero(p, n)
+    return p
+}
+
+@capabilities(ffi)
+fn mem_copy(to: i64, from: i64, n: i64) {
+    let mut i = 0
+    while i + 8 <= n { write_i64(to + i, read_i64(from + i))  i = i + 8 }
+    while i < n { write_i8(to + i, read_i8(from + i))  i = i + 1 }
+}
+
+// True when both blocks hold the same bytes. Takes the same time either way,
+// so it is safe for secrets.
+@capabilities(ffi)
+fn mem_same(a: i64, b: i64, n: i64) -> bool {
+    let mut diff = 0
+    let mut i = 0
+    while i < n { diff = diff | (get8(a + i) ^ get8(b + i))  i = i + 1 }
+    return diff == 0
+}
+
+// --- numbers in network byte order -------------------------------------------
+
+@capabilities(ffi)
+fn get8(p: i64) -> i64 { return read_i8(p) & 255 }
+@capabilities(ffi)
+fn put8(p: i64, v: i64) { write_i8(p, v & 255) }
+@capabilities(ffi)
+fn get16(p: i64) -> i64 { return (get8(p) << 8) | get8(p + 1) }
+@capabilities(ffi)
+fn put16(p: i64, v: i64) { put8(p, v >> 8)  put8(p + 1, v) }
+@capabilities(ffi)
+fn get32(p: i64) -> i64 { return (get16(p) << 16) | get16(p + 2) }
+@capabilities(ffi)
+fn put32(p: i64, v: i64) { put16(p, v >> 16)  put16(p + 2, v) }
+
+// --- hex and text ------------------------------------------------------------
+
+@capabilities(ffi)
+fn hex_of(p: i64, n: i64) -> str {
+    let digits = "0123456789abcdef"
+    let d = str_to_ptr(digits)
+    let out = alloc(n * 2 + 1)
+    let mut i = 0
+    while i < n {
+        let b = get8(p + i)
+        put8(out + i * 2, get8(d + (b >> 4)))
+        put8(out + i * 2 + 1, get8(d + (b & 15)))
+        i = i + 1
+    }
+    let s = buf_to_str(out, n * 2)
+    free_bytes(out, n * 2 + 1)
+    return s
+}
+
+@capabilities(ffi)
+fn hex_digit(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    return -1
+}
+
+// Reads exactly n bytes from hex text. False when the text is anything else.
+@capabilities(ffi)
+fn hex_to(s: str, p: i64, n: i64) -> bool {
+    if len(s) != n * 2 { return false }
+    let t = str_to_ptr(s)
+    let mut i = 0
+    while i < n {
+        let a = hex_digit(get8(t + i * 2))
+        let b = hex_digit(get8(t + i * 2 + 1))
+        if a < 0 or b < 0 { return false }
+        put8(p + i, a * 16 + b)
+        i = i + 1
+    }
+    return true
+}
+
+// Text in a fixed slot: 8 bytes length, then the bytes. `room` is the whole
+// slot; longer text is cut.
+@capabilities(ffi)
+fn text_put(slot: i64, room: i64, s: str) {
+    let mut n = len(s)
+    if n > room - 8 { n = room - 8 }
+    if n > 0 { mem_copy(slot + 8, str_to_ptr(s), n) }
+    write_i64(slot, n)
+}
+@capabilities(ffi)
+fn text_get(slot: i64) -> str {
+    let n = read_i64(slot)
+    if n <= 0 { return "" }
+    return buf_to_str(slot + 8, n)
+}
+
+// --- locks -------------------------------------------------------------------
+
+@capabilities(ffi)
+fn lock_new() -> i64 { return kryos_mutex_new() }
+@capabilities(ffi)
+fn lock_take(l: i64) { kryos_mutex_lock(l) }
+@capabilities(ffi)
+fn lock_give(l: i64) { kryos_mutex_unlock(l) }
+
+// --- the shared block --------------------------------------------------------
+
+// 512 numbers shared by the whole program. The slot numbers are in docs/architecture.md.
+// Reading G itself costs about 100 ns, so hot loops take `let g = G` once and
+// use read_i64(g + slot * 8).
+let G: i64 = mem_new(4096)
+let G_LOCK: i64 = lock_new()
+
+@capabilities(ffi)
+fn g_get(slot: i64) -> i64 { return read_i64(G + slot * 8) }
+@capabilities(ffi)
+fn g_set(slot: i64, v: i64) { write_i64(G + slot * 8, v) }
+@capabilities(ffi)
+fn g_add(slot: i64, v: i64) -> i64 {
+    let g = G
+    let l = G_LOCK
+    lock_take(l)
+    let now = read_i64(g + slot * 8) + v
+    write_i64(g + slot * 8, now)
+    lock_give(l)
+    return now
+}

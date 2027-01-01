@@ -1,0 +1,1172 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Text and drawing for knet's window: DirectWrite measures and shapes, Direct2D
+// draws. No browser and no other library, only these two parts of Windows.
+//
+// Lengths are whole numbers in 1/64 of a CSS pixel ("u"), colours 0xRRGGBBAA.
+// One thread only: the window's.
+use mem
+use doc
+use win
+use std::ffi::{read_i64, write_i64, read_i32, write_i32, read_i16, write_i16}
+
+extern {
+    fn kryos_win_call(f: i64, argv: i64, argc: i64) -> i64
+}
+
+// --- calling Windows' objects ----------------------------------------------------
+// GX holds everything this module keeps. Its first 128 bytes are the arguments of
+// the call that is being made.
+let GX: i64 = mem_new(1024)
+
+let GX_WRITE = 128       // DirectWrite
+let GX_FONTS = 136       // the collection with our one font family, 0: Windows' own font
+let GX_FAMILY = 144      // its name, UTF-16
+let GX_LOCALE = 152
+let GX_FONT = 160        // first font record
+let GX_RUNS = 168        // 4096 chains of measured texts
+let GX_COUNT = 176       // how many
+let GX_TICK = 184        // number of the drawing
+let GX_BUF = 192         // room for one text in UTF-16, and its size
+let GX_BUF_N = 200
+let GX_FIGURES = 208     // figures of one width, as a typography object
+
+// A function of a Windows DLL that lies in System32, never beside the program.
+@capabilities(ffi)
+fn gx_dll(dll: str, name: str) -> i64 {
+    let w = win_wide(dll)
+    let h = win_calln(win_fn(65, "kernel32.dll", "LoadLibraryExW"), [w, 0, 2048])
+    win_wfree(w)
+    return if h == 0 { 0 } else { win_calln(win_fn(116, "kernel32.dll", "GetProcAddress"), [h, str_to_ptr(name)]) }
+}
+
+// object->function number m (n arguments, already at g + 8 ..)
+@capabilities(ffi)
+fn gx_do(g: i64, object: i64, m: i64, n: i64) -> i64 {
+    ptr_write_i64(g, 0, object)
+    return kryos_win_call(ptr_read_i64(ptr_read_i64(object, 0), m), g, n + 1) & 4294967295
+}
+@capabilities(ffi)
+fn gx_1(g: i64, object: i64, m: i64, a: i64) -> i64 {
+    ptr_write_i64(g, 1, a)
+    return gx_do(g, object, m, 1)
+}
+@capabilities(ffi)
+fn gx_2(g: i64, object: i64, m: i64, a: i64, b: i64) -> i64 {
+    ptr_write_i64(g, 1, a)
+    ptr_write_i64(g, 2, b)
+    return gx_do(g, object, m, 2)
+}
+@capabilities(ffi)
+fn gx_3(g: i64, object: i64, m: i64, a: i64, b: i64, c: i64) -> i64 {
+    ptr_write_i64(g, 1, a)
+    ptr_write_i64(g, 2, b)
+    ptr_write_i64(g, 3, c)
+    return gx_do(g, object, m, 3)
+}
+
+@capabilities(ffi)
+fn gx_release(g: i64, object: i64) { if object != 0 { gx_do(g, object, 2, 0) } }
+
+// A name like 958DB99A-BE2A-4F09-AF7D-65189803D1D3 as the 16 bytes Windows wants.
+@capabilities(ffi)
+fn gx_guid(out: i64, text: str) {
+    let p = str_to_ptr(text)
+    // which two digits make byte 0, 1, ..
+    let places = [6, 4, 2, 0, 11, 9, 16, 14, 19, 21, 24, 26, 28, 30, 32, 34]
+    let mut i = 0
+    while i < 16 {
+        let at = places[i]
+        ptr_set_byte(out, i, hex_digit(ptr_byte_at(p, at)) * 16 + hex_digit(ptr_byte_at(p, at + 1)))
+        i = i + 1
+    }
+}
+
+// The bits of a 32-bit float as a whole number of 1/1024.
+@capabilities()
+fn gx_k(bits: i64) -> i64 {
+    let e = (bits >> 23) & 255
+    if e == 0 { return 0 }
+    let m = (bits & 8388607) | 8388608
+    let v = if e >= 140 { m << (e - 140) } elif e < 100 { 0 } else { (m + (1 << (139 - e))) >> (140 - e) }
+    return if (bits >> 31) & 1 == 1 { 0 - v } else { v }
+}
+
+// The bits of the 32-bit float v / 2^down. Whole numbers all the way: a float handed
+// to a function outside Kryos arrives as 0 in the quick build.
+@capabilities()
+fn gx_bits(v: i64, down: i64) -> i64 {
+    if v == 0 { return 0 }
+    let m = if v < 0 { 0 - v } else { v }
+    let mut h = 0
+    let mut t = m
+    if t >= 4294967296 { h = 32  t = t >> 32 }
+    if t >= 65536 { h = h + 16  t = t >> 16 }
+    if t >= 256 { h = h + 8  t = t >> 8 }
+    if t >= 16 { h = h + 4  t = t >> 4 }
+    if t >= 4 { h = h + 2  t = t >> 2 }
+    if t >= 2 { h = h + 1 }
+    let part = if h <= 23 { m << (23 - h) } else { m >> (h - 23) }
+    return (if v < 0 { 2147483648 } else { 0 }) | ((127 + h - down) << 23) | (part & 8388607)
+}
+
+// A slot of 8 bytes with a float in its lower half; v is in u.
+@capabilities(ffi)
+fn gx_f(p: i64, v: i64) { ptr_write_i64(p, 0, gx_bits(v, 6)) }
+
+// --- fonts -------------------------------------------------------------------------
+// A font: next, size, weight, spacing, tabular, IDWriteTextFormat, up, down, half the
+// x-height, width of "0".
+let GF_SIZE = 8
+let GF_WEIGHT = 16
+let GF_SPACING = 24
+let GF_TABULAR = 32
+let GF_FORMAT = 40
+let GF_UP = 48
+let GF_DOWN = 56
+let GF_MID = 64
+let GF_ZERO = 72
+
+// Our font file becomes a collection of its own. False: this Windows cannot, and its
+// own font is used.
+@capabilities(ffi)
+fn gt_load(g: i64, data: i64, n: i64) -> bool {
+    let id = mem_new(16)
+    let out = mem_new(16)
+    gx_guid(id, "F3744D80-21F7-42EB-B35D-995BC72FC223")
+    let mut six = 0
+    if gx_2(g, read_i64(g + GX_WRITE), 0, id, out) == 0 { six = read_i64(out) }
+    free_bytes(id, 16)
+    let mut done = false
+    if six != 0 {
+        // the packed file (woff2) as a plain font in memory
+        if gx_do(g, gx_pass4(g, six, 2, data, n, out), 47, 4) == 0 {
+            let stream = read_i64(out)
+            gx_1(g, stream, 5, out)
+            let size = read_i64(out)
+            let at = mem_new(16)
+            ptr_write_i64(g, 1, at)
+            ptr_write_i64(g, 2, 0)
+            ptr_write_i64(g, 3, size)
+            ptr_write_i64(g, 4, at + 8)
+            if gx_do(g, stream, 3, 4) == 0 {
+                gx_1(g, six, 44, out)
+                let loader = read_i64(out)
+                gx_1(g, six, 13, loader)
+                ptr_write_i64(g, 1, six)
+                ptr_write_i64(g, 2, read_i64(at))
+                ptr_write_i64(g, 3, size)
+                ptr_write_i64(g, 4, 0)
+                ptr_write_i64(g, 5, out)
+                if gx_do(g, loader, 4, 5) == 0 {
+                    let file = read_i64(out)
+                    gx_1(g, six, 43, out)
+                    let builder = read_i64(out)
+                    if gx_1(g, builder, 7, file) == 0 and gx_1(g, builder, 6, out) == 0 {
+                        let set = read_i64(out)
+                        if gx_3(g, six, 52, set, 0, out) == 0 {
+                            write_i64(g + GX_FONTS, read_i64(out))
+                            done = true
+                        }
+                        gx_release(g, set)
+                    }
+                    gx_release(g, builder)
+                    gx_release(g, file)
+                }
+                gx_1(g, stream, 4, read_i64(at + 8))
+            }
+            free_bytes(at, 16)
+            gx_release(g, stream)
+        }
+        if done { write_i64(g + GX_WRITE, six) } else { gx_release(g, six) }
+    }
+    free_bytes(out, 16)
+    return done
+}
+
+// Four arguments after the object; gives the object back.
+@capabilities(ffi)
+fn gx_pass4(g: i64, object: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    ptr_write_i64(g, 1, a)
+    ptr_write_i64(g, 2, b)
+    ptr_write_i64(g, 3, c)
+    ptr_write_i64(g, 4, d)
+    return object
+}
+
+// Once, with the bytes of the font file. False: Windows has no DirectWrite.
+@capabilities(ffi)
+fn gt_open(data: i64, n: i64) -> bool {
+    let g = GX
+    if read_i64(g + GX_WRITE) != 0 { return true }
+    let make = gx_dll("dwrite.dll", "DWriteCreateFactory")
+    if make == 0 { return false }
+    let id = mem_new(16)
+    let out = mem_new(8)
+    gx_guid(id, "B859EE5A-D838-4B5B-A2E8-1ADC7D93DB48")
+    let r = win_u32(win_calln(make, [0, id, out]))
+    write_i64(g + GX_WRITE, read_i64(out))
+    free_bytes(id, 16)
+    if r != 0 {
+        free_bytes(out, 8)
+        return false
+    }
+    write_i64(g + GX_RUNS, mem_new(32768))
+    write_i64(g + GX_LOCALE, win_wide("en-us"))
+    write_i64(g + GX_FAMILY, win_wide(if n > 0 and gt_load(g, data, n) { "Inter" } else { "Segoe UI" }))
+    let w = read_i64(g + GX_WRITE)
+    if gx_1(g, w, 16, out) == 0 {
+        let t = read_i64(out)
+        // Naming one feature leaves only the named ones, so what is usual is named too.
+        for tag in ["tnum", "kern", "calt", "ccmp", "locl", "liga", "mark", "mkmk"] { gx_1(g, t, 3, gt_tag(tag) | (1 << 32)) }
+        write_i64(g + GX_FIGURES, t)
+    }
+    free_bytes(out, 8)
+    return true
+}
+
+@capabilities(ffi)
+fn gt_tag(name: str) -> i64 { return read_i32(str_to_ptr(name)) & 4294967295 }
+
+// The font of this size (u), weight and letter spacing (u); tabular 1: figures of one width.
+@capabilities(ffi)
+fn gt_font(size: i64, weight: i64, spacing: i64, tabular: i64) -> i64 {
+    let g = GX
+    let mut f = ptr_read_i64(g + GX_FONT, 0)
+    while f != 0 {
+        if ptr_read_i64(f + GF_SIZE, 0) == size and ptr_read_i64(f + GF_WEIGHT, 0) == weight and ptr_read_i64(f + GF_SPACING, 0) == spacing and ptr_read_i64(f + GF_TABULAR, 0) == tabular { return f }
+        f = ptr_read_i64(f, 0)
+    }
+    f = mem_new(80)
+    write_i64(f + GF_SIZE, size)
+    write_i64(f + GF_WEIGHT, weight)
+    write_i64(f + GF_SPACING, spacing)
+    write_i64(f + GF_TABULAR, tabular)
+    let w = read_i64(g + GX_WRITE)
+    let out = mem_new(8)
+    let axes = mem_new(16)
+    ptr_write_i64(g, 1, read_i64(g + GX_FAMILY))
+    ptr_write_i64(g, 2, read_i64(g + GX_FONTS))
+    if read_i64(g + GX_FONTS) != 0 {
+        // the font's own two axes: weight, and the size it is drawn for
+        ptr_write_i64(axes, 0, gt_tag("wght") | (gx_bits(weight, 0) << 32))
+        ptr_write_i64(axes, 1, gt_tag("opsz") | (gx_bits(max(896, min(size, 2048)), 6) << 32))
+        ptr_write_i64(g, 3, axes)
+        ptr_write_i64(g, 4, 2)
+        gx_f(g + 40, size)
+        ptr_write_i64(g, 6, read_i64(g + GX_LOCALE))
+        ptr_write_i64(g, 7, out)
+        gx_do(g, w, 54, 7)
+    }
+    else {
+        ptr_write_i64(g, 3, weight)
+        ptr_write_i64(g, 4, 0)
+        ptr_write_i64(g, 5, 5)
+        gx_f(g + 48, size)
+        ptr_write_i64(g, 7, read_i64(g + GX_LOCALE))
+        ptr_write_i64(g, 8, out)
+        gx_do(g, w, 15, 8)
+    }
+    let format = read_i64(out)
+    // one line, whatever its length
+    gx_1(g, format, 5, 1)
+    write_i64(f + GF_FORMAT, format)
+    // Inter's own measures; whole pixels, as Chromium takes them
+    write_i64(f + GF_UP, (size * 1984 + 65536) / 131072 * 64)
+    write_i64(f + GF_DOWN, (size * 494 + 65536) / 131072 * 64)
+    write_i64(f + GF_MID, (size * 559 + 1024) / 2048)
+    write_i64(f, read_i64(g + GX_FONT))
+    write_i64(g + GX_FONT, f)
+    free_bytes(axes, 16)
+    free_bytes(out, 8)
+    write_i64(f + GF_ZERO, (gt_x(gt_run(f, str_to_ptr("0"), 1), 1) + 8) / 16)
+    return f
+}
+
+@capabilities(ffi)
+fn gt_up(font: i64) -> i64 { return ptr_read_i64(font + GF_UP, 0) }
+@capabilities(ffi)
+fn gt_down(font: i64) -> i64 { return ptr_read_i64(font + GF_DOWN, 0) }
+@capabilities(ffi)
+fn gt_mid(font: i64) -> i64 { return ptr_read_i64(font + GF_MID, 0) }
+@capabilities(ffi)
+fn gt_zero(font: i64) -> i64 { return ptr_read_i64(font + GF_ZERO, 0) }
+
+// --- measured texts -------------------------------------------------------------------
+// A run: next, hash, font, text, bytes, IDWriteTextLayout, clusters, their records
+// (three numbers each: byte offset, start in 1/1024 px, flags; one more for the end),
+// drawing it was last used in, distance from the layout's top to its baseline (1/1024 px,
+// -1 not asked yet).
+let GR_HASH = 8
+let GR_FONT = 16
+let GR_TEXT = 24
+let GR_BYTES = 32
+let GR_LAYOUT = 40
+let GR_N = 48
+let GR_AT = 56
+let GR_TICK = 64
+let GR_BASE = 72
+let GR_SIZE = 80
+
+// UTF-8 to UTF-16 in the shared room, without a zero at the end; gives the units.
+// What is no UTF-8 becomes U+FFFD.
+@capabilities(ffi)
+fn gt_wide16(g: i64, p: i64, n: i64) -> i64 {
+    if ptr_read_i64(g + GX_BUF_N, 0) < n * 2 + 2 {
+        if read_i64(g + GX_BUF_N) != 0 { free_bytes(read_i64(g + GX_BUF), read_i64(g + GX_BUF_N)) }
+        write_i64(g + GX_BUF_N, n * 2 + 1024)
+        write_i64(g + GX_BUF, alloc(n * 2 + 1024))
+    }
+    let out = ptr_read_i64(g + GX_BUF, 0)
+    let mut i = 0
+    let mut o = 0
+    while i < n {
+        let c = ptr_byte_at(p, i) & 255
+        if c < 128 {
+            ptr_set_byte(out, o, c)
+            ptr_set_byte(out, o + 1, 0)
+            o = o + 2
+            i = i + 1
+            continue
+        }
+        let step = gt_step(p, i, n)
+        let mut v = 65533
+        if step == 2 { v = ((c & 31) << 6) | (ptr_byte_at(p, i + 1) & 63) }
+        elif step == 3 { v = ((c & 15) << 12) | ((ptr_byte_at(p, i + 1) & 63) << 6) | (ptr_byte_at(p, i + 2) & 63) }
+        elif step == 4 { v = ((c & 7) << 18) | ((ptr_byte_at(p, i + 1) & 63) << 12) | ((ptr_byte_at(p, i + 2) & 63) << 6) | (ptr_byte_at(p, i + 3) & 63) }
+        if v >= 65536 {
+            write_i16(out + o, 55296 + ((v - 65536) >> 10))
+            write_i16(out + o + 2, 56320 + ((v - 65536) & 1023))
+            o = o + 4
+        }
+        else {
+            write_i16(out + o, v)
+            o = o + 2
+        }
+        i = i + step
+    }
+    return o / 2
+}
+
+// Bytes of the character at i: 1 for ASCII and for a byte that is no part of one.
+@capabilities(ffi)
+fn gt_step(p: i64, i: i64, n: i64) -> i64 {
+    let c = ptr_byte_at(p, i) & 255
+    let want = if c < 194 { 1 } elif c < 224 { 2 } elif c < 240 { 3 } elif c < 245 { 4 } else { 1 }
+    if i + want > n { return 1 }
+    let mut k = 1
+    while k < want {
+        if (ptr_byte_at(p, i + k) & 192) != 128 { return 1 }
+        k = k + 1
+    }
+    return want
+}
+
+// This text in this font, measured. Kept while it is in use.
+@capabilities(ffi)
+fn gt_run(font: i64, p: i64, n: i64) -> i64 {
+    let g = GX
+    let h = (d_hash(p, n) ^ (font >> 4)) & 1152921504606846975
+    let slot = ptr_read_i64(g + GX_RUNS, 0) + (h & 4095) * 8
+    let mut r = ptr_read_i64(slot, 0)
+    while r != 0 {
+        if ptr_read_i64(r, 1) == h and ptr_read_i64(r, 2) == font and ptr_read_i64(r, 4) == n and mem_same(ptr_read_i64(r, 3), p, n) {
+            ptr_write_i64(r, 8, ptr_read_i64(g + GX_TICK, 0))
+            return r
+        }
+        r = ptr_read_i64(r, 0)
+    }
+    r = mem_new(GR_SIZE)
+    let text = alloc(n + 1)
+    kryos_mem_copy(text, p, n)
+    let units = gt_wide16(g, p, n)
+    let out = mem_new(16)
+    ptr_write_i64(g, 1, read_i64(g + GX_BUF))
+    ptr_write_i64(g, 2, units)
+    ptr_write_i64(g, 3, read_i64(font + GF_FORMAT))
+    gx_f(g + 32, 64000000)
+    gx_f(g + 40, 64000)
+    ptr_write_i64(g, 6, out)
+    let mut layout = 0
+    if gx_do(g, read_i64(g + GX_WRITE), 18, 6) == 0 { layout = read_i64(out) }
+    if layout != 0 and read_i64(font + GF_TABULAR) == 1 and read_i64(g + GX_FIGURES) != 0 { gx_2(g, layout, 40, read_i64(g + GX_FIGURES), units << 32) }
+    if layout != 0 and read_i64(font + GF_SPACING) != 0 { gt_space(g, layout, read_i64(font + GF_SPACING), units) }
+    // eight bytes each: width (float), units, flags
+    let raw = alloc((units + 1) * 8)
+    let mut count = 0
+    if layout != 0 and units > 0 and gx_3(g, layout, 62, raw, units, out) == 0 { count = read_i32(out) }
+    let at = alloc((count + 1) * 24)
+    let mut i = 0
+    let mut byte = 0
+    let mut x = 0
+    while i < count {
+        let c = ptr_read_i64(raw, i)
+        ptr_write_i64(at, i * 3, byte)
+        ptr_write_i64(at, i * 3 + 1, x)
+        let marks = (c >> 48) & 7
+        ptr_write_i64(at, i * 3 + 2, (if marks & 2 != 0 { 1 } else { 0 }) | (if marks & 1 != 0 { 2 } else { 0 }) | (marks & 4))
+        x = x + gx_k(c & 4294967295)
+        let mut left = (c >> 32) & 65535
+        while left > 0 and byte < n {
+            let step = gt_step(p, byte, n)
+            left = left - (if step == 4 { 2 } else { 1 })
+            byte = byte + step
+        }
+        i = i + 1
+    }
+    ptr_write_i64(at, count * 3, n)
+    ptr_write_i64(at, count * 3 + 1, x)
+    ptr_write_i64(at, count * 3 + 2, 0)
+    free_bytes(raw, (units + 1) * 8)
+    free_bytes(out, 16)
+    write_i64(r, read_i64(slot))
+    write_i64(r + GR_HASH, h)
+    write_i64(r + GR_FONT, font)
+    write_i64(r + GR_TEXT, text)
+    write_i64(r + GR_BYTES, n)
+    write_i64(r + GR_LAYOUT, layout)
+    write_i64(r + GR_N, count)
+    write_i64(r + GR_AT, at)
+    write_i64(r + GR_TICK, read_i64(g + GX_TICK))
+    write_i64(r + GR_BASE, 0 - 1)
+    write_i64(slot, r)
+    write_i64(g + GX_COUNT, read_i64(g + GX_COUNT) + 1)
+    return r
+}
+
+// Letter spacing after every character of a layout.
+@capabilities(ffi)
+fn gt_space(g: i64, layout: i64, spacing: i64, units: i64) {
+    let id = mem_new(24)
+    gx_guid(id, "9064D822-80A7-465C-A986-DF65F78B8FEB")
+    if gx_2(g, layout, 0, id, id + 16) == 0 {
+        let one = read_i64(id + 16)
+        ptr_write_i64(g, 1, 0)
+        gx_f(g + 16, spacing)
+        ptr_write_i64(g, 3, 0)
+        ptr_write_i64(g, 4, units << 32)
+        gx_do(g, one, 69, 4)
+        gx_release(g, one)
+    }
+    free_bytes(id, 24)
+}
+
+// Its width in u, rounded up as Chromium does.
+@capabilities(ffi)
+fn gt_wide(run: i64) -> i64 { return (gt_x(run, ptr_read_i64(run, 6)) + 15) / 16 }
+// Pieces that cannot be cut.
+@capabilities(ffi)
+fn gt_count(run: i64) -> i64 { return ptr_read_i64(run, 6) }
+// The byte where piece i starts; i = count: the end.
+@capabilities(ffi)
+fn gt_at(run: i64, i: i64) -> i64 { return ptr_read_i64(ptr_read_i64(run, 7), i * 3) }
+// Where it starts, in 1/1024 px.
+@capabilities(ffi)
+fn gt_x(run: i64, i: i64) -> i64 { return ptr_read_i64(ptr_read_i64(run, 7), i * 3 + 1) }
+// 1 white space, 2 a line may break after it, 4 new line.
+@capabilities(ffi)
+fn gt_flag(run: i64, i: i64) -> i64 { return ptr_read_i64(ptr_read_i64(run, 7), i * 3 + 2) }
+
+@capabilities(ffi)
+fn gt_drop(g: i64, r: i64) {
+    gx_release(g, read_i64(r + GR_LAYOUT))
+    free_bytes(read_i64(r + GR_TEXT), read_i64(r + GR_BYTES) + 1)
+    free_bytes(read_i64(r + GR_AT), (read_i64(r + GR_N) + 1) * 24)
+    free_bytes(r, GR_SIZE)
+}
+
+// A new drawing begins. When many texts are kept, those not used lately go.
+@capabilities(ffi)
+fn gt_tick() {
+    let g = GX
+    let tick = read_i64(g + GX_TICK) + 1
+    write_i64(g + GX_TICK, tick)
+    if tick % 64 != 0 or read_i64(g + GX_COUNT) < 4000 { return }
+    let runs = read_i64(g + GX_RUNS)
+    let mut i = 0
+    while i < 4096 {
+        let mut at = runs + i * 8
+        while read_i64(at) != 0 {
+            let r = read_i64(at)
+            if read_i64(r + GR_TICK) < tick - 64 {
+                write_i64(at, read_i64(r))
+                gt_drop(g, r)
+                write_i64(g + GX_COUNT, read_i64(g + GX_COUNT) - 1)
+            }
+            else { at = r }
+        }
+        i = i + 1
+    }
+}
+
+// --- drawing ------------------------------------------------------------------------------
+// Lengths from here on are in 1/64 of a screen pixel ("v"): a multiple of 64 is an edge
+// that stays sharp. Colours as above. Everything between gx_begin and gx_end is one drawing.
+let GX_FACTORY = 216     // Direct2D
+let GX_TARGET = 224      // what is drawn into
+let GX_BRUSH = 232
+let GX_COLOR = 240       // the colour it has, -1: none yet
+let GX_WINDOW = 248      // the window, 0: a picture in memory
+let GX_W = 256           // the size in screen pixels
+let GX_H = 264
+let GX_DPI = 272
+let GX_MOVED = 280       // 1: a transform is on
+let GX_SOFT = 288        // 1: without the graphics card
+let GX_FAILED = 296      // drawings lost one after the other
+let GX_DC = 304          // the picture: its device context,
+let GX_BITS = 312        //   its bytes (blue, green, red, nothing; from the top),
+let GX_BITMAP = 320      //   its handle
+let GX_STYLES = 328      // four kinds of lines: 1 round ends, 2 round corners
+let GX_PATHS = 360       // 256 chains of kept paths
+let GX_LETTERS = 368     // how letters are smoothed
+let GX_LOST = 376        // 1: the last drawing reached no display
+let GX_S = 384           // room for one shape (128 bytes)
+let GX_C = 512           // and for one colour (16 bytes)
+
+@capabilities(ffi)
+fn gx_start(g: i64) -> bool {
+    if read_i64(g + GX_FACTORY) != 0 { return true }
+    let make = gx_dll("d2d1.dll", "D2D1CreateFactory")
+    if make == 0 { return false }
+    let id = mem_new(16)
+    let out = mem_new(8)
+    gx_guid(id, "06152247-6F50-465A-9245-118BFD3B6007")
+    let r = win_u32(win_calln(make, [0, id, 0, out]))
+    write_i64(g + GX_FACTORY, read_i64(out))
+    free_bytes(id, 16)
+    if r != 0 or read_i64(g + GX_FACTORY) == 0 {
+        write_i64(g + GX_FACTORY, 0)
+        free_bytes(out, 8)
+        return false
+    }
+    write_i64(g + GX_PATHS, mem_new(2048))
+    let mut i = 0
+    while i < 4 {
+        write_i64(g + GX_STYLES + i * 8, gx_style(g, i & 1, i / 2, 0, 0, 0))
+        i = i + 1
+    }
+    // How letters are smoothed: gamma, contrast, no colour fringes, the same at every size.
+    // Measured: closest to what Edge paints (95 % of its weight).
+    ptr_write_i64(g, 1, gx_bits(2306867, 20))       // 2.2
+    ptr_write_i64(g, 2, gx_bits(1, 1))              // 0.5
+    ptr_write_i64(g, 3, 0)
+    ptr_write_i64(g, 4, 0)
+    ptr_write_i64(g, 5, 5)
+    ptr_write_i64(g, 6, out)
+    if read_i64(g + GX_WRITE) != 0 and gx_do(g, read_i64(g + GX_WRITE), 12, 6) == 0 { write_i64(g + GX_LETTERS, read_i64(out)) }
+    free_bytes(out, 8)
+    return true
+}
+
+// A kind of line. dash, gap and where it begins are in 1/1024 of the line's width; dash 0:
+// a whole line.
+@capabilities(ffi)
+fn gx_style(g: i64, cap: i64, join: i64, dash: i64, gap: i64, off: i64) -> i64 {
+    let s = g + GX_S
+    let ends = if cap == 1 { 2 } else { 0 }
+    ptr_write_i64(s, 0, ends | (ends << 32))
+    ptr_write_i64(s, 1, ends | ((if join == 1 { 2 } else { 0 }) << 32))
+    ptr_write_i64(s, 2, gx_bits(4, 0) | ((if dash > 0 { 5 } else { 0 }) << 32))
+    ptr_write_i64(s, 3, gx_bits(off, 10))
+    ptr_write_i64(s, 4, gx_bits(dash, 10) | (gx_bits(gap, 10) << 32))
+    ptr_write_i64(s, 5, 0)
+    ptr_write_i64(g, 1, s)
+    ptr_write_i64(g, 2, if dash > 0 { s + 32 } else { 0 })
+    ptr_write_i64(g, 3, if dash > 0 { 2 } else { 0 })
+    ptr_write_i64(g, 4, s + 40)
+    return if gx_do(g, read_i64(g + GX_FACTORY), 11, 4) == 0 { ptr_read_i64(s, 5) } else { 0 }
+}
+
+// Draw into this window from now on, or into a picture (0).
+@capabilities(ffi)
+fn gx_into(window: i64) {
+    gx_drop(GX)
+    write_i64(GX + GX_WINDOW, window)
+    write_i64(GX + GX_LOST, 0)
+}
+
+// Does Windows show what is drawn into the window? Not while the display is off or locked: then
+// it takes a drawing, says that it went well and throws it away. Asked right after a drawing it
+// answers for that one, later for now.
+@capabilities(ffi)
+fn gx_shows(g: i64) -> bool {
+    let t = read_i64(g + GX_TARGET)
+    return read_i64(g + GX_WINDOW) == 0 or t == 0 or gx_do(g, t, 57, 0) & 1 == 0
+}
+
+// Was the last drawing thrown away?
+@capabilities(ffi)
+fn gx_lost() -> bool { return read_i64(GX + GX_LOST) == 1 }
+
+@capabilities(ffi)
+fn gx_drop(g: i64) {
+    gx_release(g, read_i64(g + GX_BRUSH))
+    gx_release(g, read_i64(g + GX_TARGET))
+    write_i64(g + GX_BRUSH, 0)
+    write_i64(g + GX_TARGET, 0)
+}
+
+@capabilities(ffi)
+fn gx_make(g: i64, w: i64, h: i64) -> bool {
+    let s = g + GX_S
+    let window = read_i64(g + GX_WINDOW)
+    let f = read_i64(g + GX_FACTORY)
+    let ninety6 = gx_bits(96, 0)
+    ptr_write_i64(s, 0, (if window == 0 or read_i64(g + GX_SOFT) == 1 { 1 } else { 0 }) | (87 << 32))
+    ptr_write_i64(s, 1, (if window == 0 { 3 } else { 1 }) | (ninety6 << 32))
+    ptr_write_i64(s, 2, ninety6)
+    ptr_write_i64(s, 3, 0)
+    ptr_write_i64(s, 8, 0)
+    if window != 0 {
+        ptr_write_i64(s, 4, window)
+        ptr_write_i64(s, 5, w | (h << 32))
+        ptr_write_i64(s, 6, 0)
+        if gx_3(g, f, 14, s, s + 32, s + 64) != 0 { return false }
+    }
+    elif gx_2(g, f, 16, s, s + 64) != 0 { return false }
+    let t = ptr_read_i64(s, 8)
+    write_i64(g + GX_TARGET, t)
+    ptr_write_i64(s, 0, 0)
+    ptr_write_i64(s, 1, 0)
+    if gx_3(g, t, 8, s, 0, s + 64) != 0 {
+        gx_drop(g)
+        return false
+    }
+    write_i64(g + GX_BRUSH, ptr_read_i64(s, 8))
+    write_i64(g + GX_COLOR, -1)
+    gx_1(g, t, 34, 2)
+    if read_i64(g + GX_LETTERS) != 0 { gx_1(g, t, 36, read_i64(g + GX_LETTERS)) }
+    return true
+}
+
+// The memory of a picture of this size.
+@capabilities(ffi)
+fn gx_picture(g: i64, w: i64, h: i64) -> bool {
+    if read_i64(g + GX_DC) == 0 { write_i64(g + GX_DC, win_calln(gx_dll("gdi32.dll", "CreateCompatibleDC"), [0])) }
+    let dc = read_i64(g + GX_DC)
+    let s = g + GX_S
+    mem_zero(s, 64)
+    write_i32(s, 40)
+    write_i32(s + 4, w)
+    write_i32(s + 8, 0 - h)
+    write_i32(s + 12, 1 | (32 << 16))
+    let b = win_calln(gx_dll("gdi32.dll", "CreateDIBSection"), [dc, s, 0, s + 48, 0, 0])
+    if b == 0 { return false }
+    win_calln(gx_dll("gdi32.dll", "SelectObject"), [dc, b])
+    if read_i64(g + GX_BITMAP) != 0 { win_calln(gx_dll("gdi32.dll", "DeleteObject"), [read_i64(g + GX_BITMAP)]) }
+    write_i64(g + GX_BITMAP, b)
+    write_i64(g + GX_BITS, ptr_read_i64(s, 6))
+    return true
+}
+
+// A drawing of w x h screen pixels begins. False: Windows cannot draw at the moment.
+@capabilities(ffi)
+fn gx_begin(w: i64, h: i64, dpi: i64) -> bool {
+    let g = GX
+    if w < 1 or h < 1 or not gx_start(g) { return false }
+    let window = read_i64(g + GX_WINDOW)
+    let s = g + GX_S
+    if read_i64(g + GX_W) != w or read_i64(g + GX_H) != h or (window == 0 and read_i64(g + GX_BITS) == 0) {
+        write_i64(g + GX_W, w)
+        write_i64(g + GX_H, h)
+        if window == 0 {
+            if not gx_picture(g, w, h) { return false }
+        }
+        elif read_i64(g + GX_TARGET) != 0 {
+            ptr_write_i64(s, 0, w | (h << 32))
+            if gx_1(g, read_i64(g + GX_TARGET), 58, s) != 0 { gx_drop(g) }
+        }
+    }
+    write_i64(g + GX_DPI, dpi)
+    if read_i64(g + GX_TARGET) == 0 and not gx_make(g, w, h) { return false }
+    let t = read_i64(g + GX_TARGET)
+    if window == 0 {
+        ptr_write_i64(s, 0, 0)
+        ptr_write_i64(s, 1, w | (h << 32))
+        if gx_2(g, t, 57, read_i64(g + GX_DC), s) != 0 { return false }
+    }
+    gx_do(g, t, 48, 0)
+    write_i64(g + GX_MOVED, 1)
+    gx_plain(g)
+    return true
+}
+
+// False: what was drawn is lost, draw again. After three times without the graphics card.
+@capabilities(ffi)
+fn gx_end() -> bool {
+    let g = GX
+    if gx_2(g, read_i64(g + GX_TARGET), 49, 0, 0) == 0 {
+        write_i64(g + GX_FAILED, 0)
+        write_i64(g + GX_LOST, if gx_shows(g) { 0 } else { 1 })
+        return true
+    }
+    gx_drop(g)
+    write_i64(g + GX_FAILED, read_i64(g + GX_FAILED) + 1)
+    if read_i64(g + GX_FAILED) >= 3 { write_i64(g + GX_SOFT, 1) }
+    return false
+}
+
+// What follows is moved and stretched: sx, sy of 2^20, then dx, dy in v.
+@capabilities(ffi)
+fn gx_move(g: i64, sx: i64, sy: i64, dx: i64, dy: i64) {
+    let s = g + GX_S
+    ptr_write_i64(s, 0, gx_bits(sx, 20))
+    ptr_write_i64(s, 1, gx_bits(sy, 20) << 32)
+    ptr_write_i64(s, 2, gx_bits(dx, 6) | (gx_bits(dy, 6) << 32))
+    gx_1(g, ptr_read_i64(g + GX_TARGET, 0), 30, s)
+    ptr_write_i64(g + GX_MOVED, 0, 1)
+}
+@capabilities(ffi)
+fn gx_plain(g: i64) {
+    if ptr_read_i64(g + GX_MOVED, 0) == 0 { return }
+    gx_move(g, 1048576, 1048576, 0, 0)
+    ptr_write_i64(g + GX_MOVED, 0, 0)
+}
+
+@capabilities()
+fn gx_part(c: i64) -> i64 { return gx_bits(((c & 255) * 1048576 + 127) / 255, 20) }
+
+// The brush, in this colour.
+@capabilities(ffi)
+fn gx_ink(g: i64, color: i64) -> i64 {
+    let b = ptr_read_i64(g + GX_BRUSH, 0)
+    if ptr_read_i64(g + GX_COLOR, 0) != color {
+        ptr_write_i64(g + GX_COLOR, 0, color)
+        ptr_write_i64(g + GX_C, 0, gx_part(color >> 24) | (gx_part(color >> 16) << 32))
+        ptr_write_i64(g + GX_C, 1, gx_part(color >> 8) | (gx_part(color) << 32))
+        gx_1(g, b, 8, g + GX_C)
+    }
+    return b
+}
+
+@capabilities(ffi)
+fn gx_edges(g: i64, l: i64, t: i64, r: i64, b: i64) -> i64 {
+    let s = g + GX_S
+    ptr_write_i64(s, 0, gx_bits(l, 6) | (gx_bits(t, 6) << 32))
+    ptr_write_i64(s, 1, gx_bits(r, 6) | (gx_bits(b, 6) << 32))
+    return s
+}
+
+@capabilities(ffi)
+fn gx_clear(color: i64) {
+    let g = GX
+    ptr_write_i64(g + GX_C, 0, gx_part(color >> 24) | (gx_part(color >> 16) << 32))
+    ptr_write_i64(g + GX_C, 1, gx_part(color >> 8) | (gx_part(color) << 32))
+    ptr_write_i64(g + GX_COLOR, 0, -1)
+    gx_1(g, ptr_read_i64(g + GX_TARGET, 0), 47, g + GX_C)
+}
+
+// A filled box from left, top to right, bottom.
+@capabilities(ffi)
+fn gx_fill(l: i64, t: i64, r: i64, b: i64, color: i64) {
+    if r <= l or b <= t or color & 255 == 0 { return }
+    let g = GX
+    gx_plain(g)
+    let ink = gx_ink(g, color)
+    gx_2(g, ptr_read_i64(g + GX_TARGET, 0), 17, gx_edges(g, l, t, r, b), ink)
+}
+
+// The same with round corners.
+@capabilities(ffi)
+fn gx_round(l: i64, t: i64, r: i64, b: i64, radius: i64, color: i64) {
+    if radius <= 0 {
+        gx_fill(l, t, r, b, color)
+        return
+    }
+    if r <= l or b <= t or color & 255 == 0 { return }
+    let g = GX
+    gx_plain(g)
+    let ink = gx_ink(g, color)
+    let s = gx_edges(g, l, t, r, b)
+    let q = gx_bits(min(radius, min(r - l, b - t) / 2), 6)
+    ptr_write_i64(s, 2, q | (q << 32))
+    gx_2(g, ptr_read_i64(g + GX_TARGET, 0), 19, s, ink)
+}
+
+// Two corners on one side only (a table row drawn in cells).
+@capabilities(ffi)
+fn gx_round_side(l: i64, t: i64, r: i64, b: i64, left: i64, right: i64, color: i64) {
+    gx_clip(l, t, r, b)
+    if left > 0 { gx_round(l, t, r + left, b, left, color) } else { gx_round(l - right, t, r, b, right, color) }
+    gx_unclip()
+}
+
+// A line of this width along the inside of the edge.
+@capabilities(ffi)
+fn gx_ring(l: i64, t: i64, r: i64, b: i64, radius: i64, wide: i64, color: i64) {
+    if r <= l or b <= t or wide <= 0 or color & 255 == 0 { return }
+    if radius <= 0 {
+        gx_fill(l, t, r, t + wide, color)
+        gx_fill(l, b - wide, r, b, color)
+        gx_fill(l, t + wide, l + wide, b - wide, color)
+        gx_fill(r - wide, t + wide, r, b - wide, color)
+        return
+    }
+    let g = GX
+    gx_plain(g)
+    let ink = gx_ink(g, color)
+    let half = wide / 2
+    let s = gx_edges(g, l + half, t + half, r - half, b - half)
+    let q = gx_bits(max(0, min(radius, min(r - l, b - t) / 2) - half), 6)
+    ptr_write_i64(s, 2, q | (q << 32))
+    ptr_write_i64(g, 4, 0)
+    ptr_write_i64(g, 1, s)
+    ptr_write_i64(g, 2, ink)
+    ptr_write_i64(g, 3, gx_bits(wide, 6))
+    gx_do(g, ptr_read_i64(g + GX_TARGET, 0), 18, 4)
+}
+
+// A dashed line lying down, `wide` thick, with the gaps Chromium would choose.
+@capabilities(ffi)
+fn gx_dashes(l: i64, t: i64, r: i64, wide: i64, color: i64) {
+    let long = r - l
+    let dash = if wide >= 192 { wide * 2 } else { wide * 3 }
+    let gap = if wide >= 192 { wide } else { wide * 2 }
+    if long <= dash {
+        gx_fill(l, t, r, t + wide, color)
+        return
+    }
+    // as many dashes as bring the gaps closest to that, one at each end
+    let few = max(2, (long + gap) / (dash + gap))
+    let a = (long - few * dash) / (few - 1)
+    let b = (long - (few + 1) * dash) / few
+    let n = if b <= 0 or abs(a - gap) < abs(b - gap) { few } else { few + 1 }
+    let step = (long - n * dash) * 1024 / (n - 1)
+    let mut i = 0
+    while i < n {
+        let x = l + i * dash + i * step / 1024
+        gx_fill(x, t, x + dash, t + wide, color)
+        i = i + 1
+    }
+}
+
+@capabilities(ffi)
+fn gx_dot(x: i64, y: i64, radius: i64, color: i64) {
+    let g = GX
+    gx_plain(g)
+    let ink = gx_ink(g, color)
+    let s = gx_edges(g, x, y, radius, radius)
+    gx_2(g, ptr_read_i64(g + GX_TARGET, 0), 21, s, ink)
+}
+
+@capabilities(ffi)
+fn gx_clip(l: i64, t: i64, r: i64, b: i64) {
+    let g = GX
+    gx_plain(g)
+    gx_2(g, ptr_read_i64(g + GX_TARGET, 0), 45, gx_edges(g, l, t, max(l, r), max(t, b)), 1)
+}
+@capabilities(ffi)
+fn gx_unclip() {
+    let g = GX
+    gx_do(g, ptr_read_i64(g + GX_TARGET, 0), 46, 0)
+}
+
+// What is drawn until gx_unfade shows through as a whole (of 1000).
+@capabilities(ffi)
+fn gx_fade(l: i64, t: i64, r: i64, b: i64, much: i64) {
+    let g = GX
+    gx_plain(g)
+    let s = gx_edges(g, l, t, r, b)
+    ptr_write_i64(s, 2, 0)
+    ptr_write_i64(s, 3, gx_bits(1, 0) << 32)     // smooth edges; no transform: 1 0 0 1 0 0
+    ptr_write_i64(s, 4, 0)
+    ptr_write_i64(s, 5, gx_bits(1, 0))
+    ptr_write_i64(s, 6, 0 | (gx_bits(much * 1048576 / 1000, 20) << 32))
+    ptr_write_i64(s, 7, 0)
+    ptr_write_i64(s, 8, 0)
+    gx_2(g, ptr_read_i64(g + GX_TARGET, 0), 40, s, 0)
+}
+@capabilities(ffi)
+fn gx_unfade() {
+    let g = GX
+    gx_plain(g)
+    gx_do(g, ptr_read_i64(g + GX_TARGET, 0), 41, 0)
+}
+
+// A measured text with its left end at x and its letters standing on y; stretch of 1000.
+@capabilities(ffi)
+fn gx_text(run: i64, x: i64, y: i64, color: i64, stretch: i64) {
+    let layout = ptr_read_i64(run, 5)
+    if layout == 0 or color & 255 == 0 { return }
+    let g = GX
+    let mut base = ptr_read_i64(run, 9)
+    if base < 0 {
+        let s = g + GX_S
+        gx_3(g, layout, 59, s, 1, s + 32)
+        base = gx_k(ptr_read_i64(s, 2) & 4294967295)
+        ptr_write_i64(run, 9, base)
+    }
+    let scale = ptr_read_i64(g + GX_DPI, 0) * 32768 / 3
+    gx_move(g, scale * stretch / 1000, scale, x, y)
+    let ink = gx_ink(g, color)
+    ptr_write_i64(g, 1, gx_bits(0 - base, 10) << 32)
+    ptr_write_i64(g, 2, layout)
+    ptr_write_i64(g, 3, ink)
+    ptr_write_i64(g, 4, 4)      // emoji in their own colours
+    gx_do(g, ptr_read_i64(g + GX_TARGET, 0), 28, 4)
+}
+
+// --- paths, as SVG writes them -----------------------------------------------------------
+// The next number at c (place, end), in 1/65536.
+@capabilities(ffi)
+fn gx_num(c: i64) -> i64 {
+    let mut p = ptr_read_i64(c, 0)
+    let end = ptr_read_i64(c, 1)
+    while p < end and (ptr_byte_at(p, 0) == 32 or ptr_byte_at(p, 0) == 44) { p = p + 1 }
+    let below = p < end and ptr_byte_at(p, 0) == 45
+    if below { p = p + 1 }
+    let mut v = 0
+    while p < end and ptr_byte_at(p, 0) >= 48 and ptr_byte_at(p, 0) <= 57 {
+        v = v * 10 + ptr_byte_at(p, 0) - 48
+        p = p + 1
+    }
+    v = v * 65536
+    if p < end and ptr_byte_at(p, 0) == 46 {
+        p = p + 1
+        let mut unit = 1
+        let mut part = 0
+        while p < end and ptr_byte_at(p, 0) >= 48 and ptr_byte_at(p, 0) <= 57 {
+            if unit < 1000000 {
+                part = part * 10 + ptr_byte_at(p, 0) - 48
+                unit = unit * 10
+            }
+            p = p + 1
+        }
+        v = v + (part * 65536 + unit / 2) / unit
+    }
+    ptr_write_i64(c, 0, p)
+    return if below { 0 - v } else { v }
+}
+
+// 0 or 1 of an arc; the next number may follow without a space.
+@capabilities(ffi)
+fn gx_mark(c: i64) -> i64 {
+    let mut p = ptr_read_i64(c, 0)
+    while p < ptr_read_i64(c, 1) and (ptr_byte_at(p, 0) == 32 or ptr_byte_at(p, 0) == 44) { p = p + 1 }
+    ptr_write_i64(c, 0, p + 1)
+    return if ptr_byte_at(p, 0) == 49 { 1 } else { 0 }
+}
+
+@capabilities()
+fn gx_point(x: i64, y: i64) -> i64 { return gx_bits(x, 16) | (gx_bits(y, 16) << 32) }
+
+// c: place, end, x, y, where the figure began (x, y), the last control point (x, y), 1: a figure is open
+@capabilities(ffi)
+fn gx_begin_figure(g: i64, sink: i64, c: i64) {
+    if ptr_read_i64(c, 8) == 1 { return }
+    gx_2(g, sink, 5, gx_point(ptr_read_i64(c, 2), ptr_read_i64(c, 3)), 0)
+    ptr_write_i64(c, 4, ptr_read_i64(c, 2))
+    ptr_write_i64(c, 5, ptr_read_i64(c, 3))
+    ptr_write_i64(c, 8, 1)
+}
+@capabilities(ffi)
+fn gx_end_figure(g: i64, sink: i64, c: i64, closed: i64) {
+    if ptr_read_i64(c, 8) == 1 { gx_1(g, sink, 8, closed) }
+    ptr_write_i64(c, 8, 0)
+}
+
+@capabilities(ffi)
+fn gx_path_steps(g: i64, sink: i64, p: i64, n: i64) {
+    let c = mem_new(72)
+    let s = g + GX_S
+    ptr_write_i64(c, 0, p)
+    ptr_write_i64(c, 1, p + n)
+    let mut cmd = 0
+    let mut before = 0
+    loop {
+        let mut at = ptr_read_i64(c, 0)
+        while at < p + n and (ptr_byte_at(at, 0) == 32 or ptr_byte_at(at, 0) == 44) { at = at + 1 }
+        if at >= p + n { break }
+        let b = ptr_byte_at(at, 0) & 255
+        if b >= 65 {
+            cmd = b
+            at = at + 1
+        }
+        elif cmd == 77 { cmd = 76 }
+        elif cmd == 109 { cmd = 108 }
+        elif cmd == 0 { break }
+        ptr_write_i64(c, 0, at)
+        let up = cmd & 223
+        if up == 90 {
+            gx_end_figure(g, sink, c, 1)
+            ptr_write_i64(c, 2, ptr_read_i64(c, 4))
+            ptr_write_i64(c, 3, ptr_read_i64(c, 5))
+            before = up
+            // a number after it would never end
+            cmd = 0
+            continue
+        }
+        let x0 = ptr_read_i64(c, 2)
+        let y0 = ptr_read_i64(c, 3)
+        let ox = if cmd >= 97 { x0 } else { 0 }
+        let oy = if cmd >= 97 { y0 } else { 0 }
+        let mut x = x0
+        let mut y = y0
+        if up == 77 {
+            gx_end_figure(g, sink, c, 0)
+            x = ox + gx_num(c)
+            y = oy + gx_num(c)
+            ptr_write_i64(c, 2, x)
+            ptr_write_i64(c, 3, y)
+            gx_begin_figure(g, sink, c)
+        }
+        elif up == 76 or up == 72 or up == 86 {
+            gx_begin_figure(g, sink, c)
+            if up != 86 { x = ox + gx_num(c) }
+            if up != 72 { y = oy + gx_num(c) }
+            gx_1(g, sink, 10, gx_point(x, y))
+        }
+        elif up == 67 or up == 83 {
+            gx_begin_figure(g, sink, c)
+            let mut x1 = x0
+            let mut y1 = y0
+            if up == 67 {
+                x1 = ox + gx_num(c)
+                y1 = oy + gx_num(c)
+            }
+            elif before == 67 or before == 83 {
+                x1 = 2 * x0 - ptr_read_i64(c, 6)
+                y1 = 2 * y0 - ptr_read_i64(c, 7)
+            }
+            let x2 = ox + gx_num(c)
+            let y2 = oy + gx_num(c)
+            x = ox + gx_num(c)
+            y = oy + gx_num(c)
+            ptr_write_i64(s, 0, gx_point(x1, y1))
+            ptr_write_i64(s, 1, gx_point(x2, y2))
+            ptr_write_i64(s, 2, gx_point(x, y))
+            gx_1(g, sink, 11, s)
+            ptr_write_i64(c, 6, x2)
+            ptr_write_i64(c, 7, y2)
+        }
+        elif up == 65 {
+            gx_begin_figure(g, sink, c)
+            let rx = gx_num(c)
+            let ry = gx_num(c)
+            let turned = gx_num(c)
+            let large = gx_mark(c)
+            let sweep = gx_mark(c)
+            x = ox + gx_num(c)
+            y = oy + gx_num(c)
+            ptr_write_i64(s, 0, gx_point(x, y))
+            ptr_write_i64(s, 1, gx_point(rx, ry))
+            ptr_write_i64(s, 2, gx_bits(turned, 16) | (sweep << 32))
+            ptr_write_i64(s, 3, large)
+            gx_1(g, sink, 14, s)
+        }
+        else { break }
+        ptr_write_i64(c, 2, x)
+        ptr_write_i64(c, 3, y)
+        before = up
+    }
+    gx_end_figure(g, sink, c, 0)
+    free_bytes(c, 72)
+}
+
+// The points of a polyline.
+@capabilities(ffi)
+fn gx_point_steps(g: i64, sink: i64, p: i64, n: i64) {
+    let c = mem_new(72)
+    ptr_write_i64(c, 0, p)
+    ptr_write_i64(c, 1, p + n)
+    while ptr_read_i64(c, 0) < p + n {
+        let at = ptr_read_i64(c, 0)
+        let x = gx_num(c)
+        let y = gx_num(c)
+        if ptr_read_i64(c, 0) == at { break }
+        if ptr_read_i64(c, 8) == 0 {
+            ptr_write_i64(c, 2, x)
+            ptr_write_i64(c, 3, y)
+            gx_begin_figure(g, sink, c)
+        }
+        else { gx_1(g, sink, 10, gx_point(x, y)) }
+    }
+    gx_end_figure(g, sink, c, 0)
+    free_bytes(c, 72)
+}
+
+// A path from its text; points: from the points of a polyline. The caller lets it go.
+@capabilities(ffi)
+fn gx_shape(g: i64, p: i64, n: i64, points: bool) -> i64 {
+    let out = mem_new(16)
+    let mut made = 0
+    if gx_1(g, read_i64(g + GX_FACTORY), 10, out) == 0 {
+        made = read_i64(out)
+        if gx_1(g, made, 17, out + 8) == 0 {
+            let sink = read_i64(out + 8)
+            if points { gx_point_steps(g, sink, p, n) } else { gx_path_steps(g, sink, p, n) }
+            gx_do(g, sink, 9, 0)
+            gx_release(g, sink)
+        }
+    }
+    free_bytes(out, 16)
+    return made
+}
+
+// The same, kept: icons are drawn again and again.
+@capabilities(ffi)
+fn gx_path(p: i64, n: i64) -> i64 {
+    let g = GX
+    let h = d_hash(p, n)
+    let slot = read_i64(g + GX_PATHS) + (h & 255) * 8
+    let mut r = read_i64(slot)
+    while r != 0 {
+        if ptr_read_i64(r, 1) == h and ptr_read_i64(r, 3) == n and mem_same(ptr_read_i64(r, 2), p, n) { return ptr_read_i64(r, 4) }
+        r = ptr_read_i64(r, 0)
+    }
+    r = mem_new(40)
+    let keep = alloc(n + 1)
+    kryos_mem_copy(keep, p, n)
+    ptr_write_i64(r, 0, read_i64(slot))
+    ptr_write_i64(r, 1, h)
+    ptr_write_i64(r, 2, keep)
+    ptr_write_i64(r, 3, n)
+    ptr_write_i64(r, 4, gx_shape(g, p, n, false))
+    write_i64(slot, r)
+    return ptr_read_i64(r, 4)
+}
+
+// Draws a path under the transform set with gx_move: filled, then its line (`wide` in
+// 1/65536 of the path's own unit).
+@capabilities(ffi)
+fn gx_draw(shape: i64, fill: i64, line: i64, wide: i64, style: i64) {
+    let g = GX
+    if shape == 0 { return }
+    let t = ptr_read_i64(g + GX_TARGET, 0)
+    if fill & 255 != 0 {
+        let ink = gx_ink(g, fill)
+        gx_3(g, t, 23, shape, ink, 0)
+    }
+    if line & 255 != 0 and wide > 0 {
+        let ink = gx_ink(g, line)
+        ptr_write_i64(g, 1, shape)
+        ptr_write_i64(g, 2, ink)
+        ptr_write_i64(g, 3, gx_bits(wide, 16))
+        ptr_write_i64(g, 4, style)
+        gx_do(g, t, 22, 4)
+    }
+}
+
+@capabilities(ffi)
+fn gx_line_style(cap: i64, join: i64) -> i64 { return ptr_read_i64(GX + GX_STYLES, cap + join * 2) }
+
+// The picture as a BMP file in memory: address and size at out.
+@capabilities(ffi)
+fn gx_bmp(out: i64) {
+    let g = GX
+    win_calln(gx_dll("gdi32.dll", "GdiFlush"), [])
+    let w = read_i64(g + GX_W)
+    let h = read_i64(g + GX_H)
+    let size = 54 + w * h * 4
+    let p = mem_new(size)
+    write_i16(p, 19778)
+    write_i32(p + 2, size)
+    write_i32(p + 10, 54)
+    write_i32(p + 14, 40)
+    write_i32(p + 18, w)
+    write_i32(p + 22, 0 - h)
+    write_i32(p + 26, 1 | (32 << 16))
+    kryos_mem_copy(p + 54, read_i64(g + GX_BITS), w * h * 4)
+    write_i64(out, p)
+    write_i64(out + 8, size)
+}

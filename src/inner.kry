@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The inner link, the asking side: connections through the tunnel's process
+// (docs/architecture.md), one connection on 127.0.0.1 for each. Portable: also part of the
+// Linux server. Nothing here ever leaves by a socket of its own, so without the
+// tunnel a connection fails.
+//
+//   secret(32) | kind(1) | zero(2) | addr(16) | port(2)     then one byte: how it went
+//
+// kind 1 TCP, 2 UDP, 3 what the tunnel has (then v4(16) | v6(16) follow). An
+// address of 15 zero bytes and a number (1, 2, ...) is the tunnel's name server
+// of that number, whichever it is at that moment. A UDP flow that has sent to such
+// an address hears only name servers, under the same addresses.
+use mem
+use addr
+use wire
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+}
+
+// 0 port   8 secret (32)   40 when inner_net asked last   48 was it up   56 v4   72 v6
+let INNER: i64 = mem_new(96)
+let INNER_LOCK: i64 = lock_new()
+
+// Where the tunnel listens and what it wants to see. port 0: there is none.
+@capabilities(ffi, net)
+fn inner_set(port: i64, secret: i64) {
+    let my = INNER
+    if port != 0 { mem_copy(my + 8, secret, 32) }
+    write_i64(my, port)
+}
+
+// A connection to the tunnel's process that has said what it is for. The handle
+// when the answer was 0, else: -1 refused or unreachable, -2 too slow, -5 no
+// address of that family in the tunnel, -6 no room, -8 no tunnel.
+@capabilities(ffi, net)
+fn inner_ask(kind: i64, a: i64, port: i64, limit_ms: i64) -> i64 {
+    let my = INNER
+    let there = read_i64(my)
+    if there == 0 { return -8 }
+    let until = mem_ms() + limit_ms
+    let b = mem_new(56)
+    // 127.0.0.1
+    put16(b + 10, 65535)
+    put32(b + 12, 2130706433)
+    let fd = kryos_tcp_connect_addr(b, there, 0, if limit_ms < 1500 { limit_ms } else { 1500 })
+    let mut result = -8
+    if fd > 0 {
+        mem_copy(b, my + 8, 32)
+        put8(b + 32, kind)
+        put16(b + 33, 0)
+        if a != 0 { mem_copy(b + 35, a, 16) } else { mem_zero(b + 35, 16) }
+        put16(b + 51, port)
+        if kryos_tcp_send(fd, b, 53) == 53 {
+            let left = until - mem_ms()
+            let n = kryos_tcp_recv_within(fd, b, 1, if left > 0 { left } else { 1 })
+            if n == 1 {
+                let status = get8(b)
+                result = if status == 0 { fd } elif status == 4 { -2 } elif status == 5 or status == 6 or status == 8 { -status } else { -1 }
+            } elif n == -2 {
+                result = -2
+            }
+        }
+        if result < 0 { tcp_close(fd) }
+    }
+    mem_zero(b, 56)
+    free_bytes(b, 56)
+    return result
+}
+
+// A TCP connection through the tunnel, for kryos_tcp_* and kryos_tls_wrap.
+@capabilities(ffi, net)
+fn inner_tcp(a: i64, port: i64, limit_ms: i64) -> i64 { return inner_ask(1, a, port, limit_ms) }
+
+// A UDP flow through the tunnel, for the two functions below and tcp_close. -8: none.
+@capabilities(ffi, net)
+fn inner_udp() -> i64 {
+    let fd = inner_ask(2, 0, 0, 3000)
+    return if fd > 0 { fd } else { -8 }
+}
+
+// n, or -1 when the flow is over.
+@capabilities(ffi, net)
+fn inner_udp_send(fd: i64, a: i64, port: i64, p: i64, n: i64) -> i64 {
+    if n < 0 or n > 65507 { return -1 }
+    let b = alloc(20 + n)
+    wire_frame_head(b, n, a, port)
+    if n > 0 { kryos_mem_copy(b + 20, p, n) }
+    let sent = kryos_tcp_send(fd, b, 20 + n)
+    free_bytes(b, 20 + n)
+    return if sent == 20 + n { n } else { -1 }
+}
+
+// The next datagram: its bytes in buf (what does not fit is lost), its sender's
+// address and port (i64) at `from`. -1 the flow is over, -2 nothing within ms
+// (0: no limit).
+@capabilities(ffi, net)
+fn inner_udp_recv(fd: i64, buf: i64, room: i64, from: i64, ms: i64) -> i64 {
+    let h = mem_new(24)
+    let first = kryos_tcp_recv_within(fd, h, 20, ms)
+    let mut result = if first == -2 { -2 } else { -1 }
+    if first > 0 and inner_read(fd, h + first, 20 - first) {
+        let n = get16(h)
+        if from != 0 {
+            addr_copy(from, h + 2)
+            write_i64(from + 16, get16(h + 18))
+        }
+        if n <= room {
+            if inner_read(fd, buf, n) { result = n }
+        } else {
+            let all = alloc(n)
+            if inner_read(fd, all, n) {
+                kryos_mem_copy(buf, all, room)
+                result = room
+            }
+            free_bytes(all, n)
+        }
+    }
+    free_bytes(h, 24)
+    return result
+}
+
+// Exactly n bytes of a frame that has begun: they come at once or never.
+@capabilities(ffi, net)
+fn inner_read(fd: i64, p: i64, n: i64) -> bool {
+    let mut have = 0
+    while have < n {
+        let k = kryos_tcp_recv_within(fd, p + have, n - have, 5000)
+        if k <= 0 { return false }
+        have = have + k
+    }
+    return true
+}
+
+// Our addresses in the tunnel, zeros for a family it does not have. False (and
+// zeros) while it is not up. An answer holds for two seconds.
+@capabilities(ffi, net)
+fn inner_net(v4: i64, v6: i64) -> bool {
+    let my = INNER
+    let l = INNER_LOCK
+    lock_take(l)
+    let asked = read_i64(my + 40)
+    let fresh = asked != 0 and mem_ms() - asked < 2000
+    lock_give(l)
+    if not fresh {
+        let b = mem_new(32)
+        let fd = inner_ask(3, 0, 0, 2000)
+        let up = fd > 0 and inner_read(fd, b, 32)
+        if fd > 0 { tcp_close(fd) }
+        lock_take(l)
+        write_i64(my + 40, mem_ms())
+        write_i64(my + 48, if up { 1 } else { 0 })
+        if up { mem_copy(my + 56, b, 32) } else { mem_zero(my + 56, 32) }
+        lock_give(l)
+        free_bytes(b, 32)
+    }
+    lock_take(l)
+    mem_copy(v4, my + 56, 16)
+    mem_copy(v6, my + 72, 16)
+    let up = read_i64(my + 48) == 1
+    lock_give(l)
+    return up
+}

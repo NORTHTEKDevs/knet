@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The window's own program with a wire in place of mouse, keyboard and screen. Every line that
+// comes in is a JSON array, the first thing in it says what to do; every line gets one line back.
+//
+//   drive.exe <folder of ui> <port of knet> <code> <width> <height> <dots per inch>
+use mem
+use win
+use json
+use doc
+use store
+use gfx
+use look
+use lay
+use draw
+use ask
+use act
+use edit
+use pane
+use frame
+use v_model
+use std::ffi::{call1, call5, read_i64, read_i32, write_i64}
+
+extern {
+    fn kryos_win_push(a: i64, b: i64, c: i64) -> i64
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_write(fd: i64, buf: i64, n: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+}
+
+// Reads what comes in and hands on each line.
+@capabilities(all)
+fn drive_reader() {
+    let from_us = call1(win_fn(200, "kernel32.dll", "GetStdHandle"), -10)
+    let read = win_fn(201, "kernel32.dll", "ReadFile")
+    let got = mem_new(8)
+    let mut room = 65536
+    let mut buf = alloc(room)
+    let mut n = 0
+    while true {
+        if n == room {
+            let more = alloc(room * 2)
+            kryos_mem_copy(more, buf, n)
+            free_bytes(buf, room)
+            buf = more
+            room = room * 2
+        }
+        let good = win_u32(call5(read, from_us, buf + n, room - n, got, 0))
+        let came = win_u32(read_i32(got))
+        if good == 0 or came == 0 { break }
+        n = n + came
+        let mut from = 0
+        for i in 0..n {
+            if ptr_byte_at(buf, i) == 10 {
+                let line = alloc(i - from + 1)
+                kryos_mem_copy(line, buf + from, i - from)
+                kryos_win_push(2, line, i - from)
+                from = i + 1
+            }
+        }
+        if from > 0 {
+            let rest = alloc(room)
+            kryos_mem_copy(rest, buf + from, n - from)
+            free_bytes(buf, room)
+            buf = rest
+            n = n - from
+        }
+    }
+    kryos_win_push(3, 0, 0)
+}
+
+@capabilities(all)
+fn drive_main(words: [str]) -> i64 {
+    if len(words) != 7 { return 1 }
+    if not pn_begin(words[1]) { return 2 }
+    ak_open(act_whole(words[2]), words[3])
+    pn_resize(act_whole(words[4]), act_whole(words[5]), act_whole(words[6]))
+    gx_into(0)
+    act_start()
+    spawn drive_reader()
+    pn_loop(drive_line)
+    return 0
+}
+
+// --- what is there, as text -------------------------------------------------------------------------
+// One number for each style: its place in the list of this answer.
+@capabilities(all)
+fn drive_style(table: i64, list: i64, s: i64) -> i64 {
+    if s == 0 { return -1 }
+    let mut at = (s >> 4) & 4095
+    while true {
+        let have = read_i64(table + at * 16)
+        if have == s { return read_i64(table + at * 16 + 8) }
+        if have == 0 { break }
+        at = (at + 1) & 4095
+    }
+    let i = read_i64(list)
+    write_i64(table + at * 16, s)
+    write_i64(table + at * 16 + 8, i)
+    write_i64(list, i + 1)
+    write_i64(list + 8 + i * 8, s)
+    return i
+}
+
+@capabilities(all)
+fn drive_nums(w: i64, from: i64, n: i64) {
+    json_arr(w)
+    for i in 0..n { json_num(w, read_i64(from + i * 8)) }
+    json_arr_end(w)
+}
+
+// [1, key, tag, flags, [name, value, ..], style, before, after, [x y w h cx cy cw ch sw sh], hidden,
+//  [scrolled x, y], [moved x, y], value or null, [[words, from, to, x, y, w, h], ..], [children]]
+// or [2, key, text]. Lengths in u, places from the corner of what is around.
+@capabilities(all)
+fn drive_node(w: i64, n: i64, table: i64, list: i64) {
+    json_arr(w)
+    let kind = read_i64(n)
+    json_num(w, kind)
+    json_str(w, to_string(pn_key(n)))
+    if kind == 2 {
+        json_str(w, buf_to_str(read_i64(n + N_TEXT), read_i64(n + N_TEXT_N)))
+        json_arr_end(w)
+        return
+    }
+    json_str(w, d_tag(n))
+    json_num(w, read_i64(n + N_FLAGS))
+    json_arr(w)
+    let class = read_i64(n + N_CLASSES)
+    if class != 0 {
+        let mut all = ""
+        for i in 0..read_i64(class) { all = all + (if i > 0 { " " } else { "" }) + d_name(read_i64(class + 8 + i * 8)) }
+        json_str(w, "class")
+        json_str(w, all)
+    }
+    let mut a = read_i64(n + N_ATTRS)
+    while a != 0 {
+        json_str(w, d_name(read_i64(a + 8)))
+        json_str(w, buf_to_str(read_i64(a + 16), read_i64(a + 24)))
+        a = read_i64(a)
+    }
+    let mut own = ""
+    a = read_i64(n + N_INLINE)
+    while a != 0 {
+        own = own + (if own == "" { "" } else { "; " }) + d_name(read_i64(a + 8)) + ": " + buf_to_str(read_i64(a + 16), read_i64(a + 24))
+        a = read_i64(a)
+    }
+    if own != "" {
+        json_str(w, "style")
+        json_str(w, own)
+    }
+    json_arr_end(w)
+    let s = read_i64(n + N_STYLE)
+    json_num(w, drive_style(table, list, s))
+    json_num(w, drive_style(table, list, read_i64(n + N_BEFORE)))
+    json_num(w, drive_style(table, list, read_i64(n + N_AFTER)))
+    drive_nums(w, n + L_X, 10)
+    json_num(w, read_i64(n + L_SKIP))
+    let r = read_i64(n + N_NOW)
+    if r != 0 { drive_nums(w, r + R_X, 2) } else { json_num(w, 0) }
+    json_arr(w)
+    json_num(w, if s == 0 { 0 } else { ln(read_i64(s + S_MOVE_X), read_i64(n + L_W)) })
+    json_num(w, if s == 0 { 0 } else { ln(read_i64(s + S_MOVE_Y), read_i64(n + L_H)) })
+    json_arr_end(w)
+    if pn_types(n) or d_is(n, "select") { json_str(w, pn_value(n)) } else { json_null(w) }
+    json_arr(w)
+    let mut p = read_i64(n + L_LINES)
+    while p != 0 {
+        let of = read_i64(p + LN_NODE)
+        if read_i64(of) == 2 {
+            json_arr(w)
+            json_str(w, to_string(pn_key(of)))
+            json_num(w, read_i64(p + LN_FROM))
+            json_num(w, read_i64(p + LN_TO))
+            json_num(w, read_i64(p + LN_X))
+            json_num(w, read_i64(p + LN_Y) - gt_up(read_i64(p + LN_FONT)))
+            json_num(w, read_i64(p + LN_W))
+            json_num(w, gt_up(read_i64(p + LN_FONT)) + gt_down(read_i64(p + LN_FONT)))
+            json_arr_end(w)
+        }
+        p = read_i64(p)
+    }
+    json_arr_end(w)
+    json_arr(w)
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        drive_node(w, c, table, list)
+        c = read_i64(c + N_NEXT)
+    }
+    json_arr_end(w)
+    json_arr_end(w)
+}
+
+@capabilities(all)
+fn drive_tree() -> str {
+    pn_show()
+    pn_fresh()
+    let table = mem_new(65536)
+    let list = mem_new(32776)
+    let w = json_new()
+    json_obj(w)
+    drive_facts(w)
+    json_kstr(w, "wrong", drive_check())
+    json_key(w, "tree")
+    drive_node(w, pn(PN_ROOT), table, list)
+    json_key(w, "styles")
+    json_arr(w)
+    for i in 0..read_i64(list) {
+        let s = read_i64(list + 8 + i * 8)
+        json_arr(w)
+        let mut at = 0
+        while at < S_SIZE_ALL {
+            // what is an address says nothing outside
+            let away = at == S_VARS or at == S_COLS or at == S_ROWS or at == S_CONTENT or at == S_SHADOW
+            json_num(w, if away { min(1, read_i64(s + at)) } else { read_i64(s + at) })
+            at = at + 8
+        }
+        json_arr_end(w)
+    }
+    json_arr_end(w)
+    json_obj_end(w)
+    free_bytes(table, 65536)
+    free_bytes(list, 32776)
+    return json_take(w)
+}
+
+// Is p in a room that memory is taken from?
+@capabilities(all)
+fn drive_in(room: i64, p: i64) -> bool {
+    let mut b = read_i64(room + 16)
+    while b != 0 {
+        if p >= b + 16 and p < b + read_i64(b + 8) { return true }
+        b = read_i64(b)
+    }
+    return false
+}
+
+// What must be true of every box that is there, whatever happened before: laid out in
+// this drawing, its words and its parts from this drawing. "" or what is wrong.
+@capabilities(all)
+fn drive_check() -> str {
+    pn_fresh()
+    let now = read_i64(LY + LY_NOW)
+    let room = read_i64(LY + LY_ROOM)
+    let doc = doc_room()
+    let mut wrong = ""
+    let mut n = pn(PN_ROOT)
+    while n != 0 and len(wrong) < 400 {
+        if read_i64(n) == 1 {
+            let s = read_i64(n + N_STYLE)
+            let mut what = ""
+            if s == 0 { what = " has no style" }
+            elif not ly_shown(n) {
+                n = d_past(n, 0)
+                continue
+            }
+            else {
+                let stamp = read_i64(n + LY_STAMP)
+                if stamp != 0 and stamp != now and read_i64(s + S_DISPLAY) != D_INLINE { what = " was laid out in drawing " + to_string(stamp) }
+                let mut p = read_i64(n + L_LINES)
+                while p != 0 and what == "" {
+                    if not drive_in(room, p) { what = " has words of another drawing" }
+                    elif not drive_in(doc, read_i64(p + LN_NODE)) and not drive_in(room, read_i64(p + LN_NODE)) { what = " has words of nothing" }
+                    p = if what == "" { read_i64(p) } else { 0 }
+                }
+                for k in 0..2 {
+                    let part = read_i64(n + (if k == 0 { L_BEFORE } else { L_AFTER }))
+                    if part != 0 and not drive_in(room, part) { what = " has a part of another drawing" }
+                }
+            }
+            if what != "" {
+                let class = read_i64(n + N_CLASSES)
+                let mut name = d_tag(n)
+                if class != 0 { for i in 0..read_i64(class) { name = name + "." + d_name(read_i64(class + 8 + i * 8)) } }
+                wrong = wrong + name + what + " (this is " + to_string(now) + "); "
+            }
+            if ly_replaced(n) {
+                n = d_past(n, 0)
+                continue
+            }
+        }
+        n = d_after(n, 0)
+    }
+    return wrong
+}
+
+@capabilities(all)
+fn drive_facts(w: i64) {
+    json_knum(w, "w", pn(PN_W))
+    json_knum(w, "h", pn(PN_H))
+    json_knum(w, "dpi", pn(PN_DPI))
+    json_knum(w, "turn", pn(PN_TURN))
+    json_knum(w, "drawn", pn(PN_DRAWN))
+    json_knum(w, "laid", read_i64(LY + LY_NOW))
+    // something is on its way: 1 breathes, 2 moves
+    json_knum(w, "busy", if pn(PN_GLIDE) != 0 { 2 } else { read_i64(DR + DR_BUSY) })
+    json_kstr(w, "who", to_string(pn(PN_WHO)))
+    json_kstr(w, "over", to_string(if pn(PN_HERE) == 1 { pn(PN_OVER) } else { 0 }))
+    json_knum(w, "shape", pn(PN_SHAPE))
+    json_knum(w, "asked", read_i64(AK + AK_BUSY))
+    json_kbool(w, "end", read_i64(AC + AC_OVER) == 1)
+    json_knum(w, "links", read_i64(AK + AK_LINKS))
+    json_knum(w, "asks", read_i64(AK + AK_ASKS))
+    json_kstr(w, "link", text_get(AK + AK_LINK))
+    json_kstr(w, "clip", us("pn.clip"))
+    json_kstr(w, "marked", ed_words())
+    json_kstr(w, "trouble", us("trouble"))
+    let who = pn_focused()
+    if pn_types(who) {
+        let r = read_i64(who + N_NOW)
+        json_key(w, "caret")
+        json_arr(w)
+        json_num(w, read_i64(r + R_FROM))
+        json_num(w, read_i64(r + R_CARET))
+        json_arr_end(w)
+    }
+}
+
+// The picture as a BMP file.
+@capabilities(all)
+fn drive_picture(path: str) -> bool {
+    pn_put(PN_DIRTY, 1)
+    pn_show()
+    let out = mem_new(16)
+    gx_bmp(out)
+    let fd = kryos_file_open(win_ptr(path), len(path), 1)
+    if fd < 0 { return false }
+    let n = kryos_file_write(fd, read_i64(out), read_i64(out + 8))
+    kryos_file_close(fd)
+    let good = n == read_i64(out + 8)
+    free_bytes(read_i64(out), read_i64(out + 8))
+    free_bytes(out, 16)
+    return good
+}
+
+@capabilities(all)
+fn drive_line(e: i64) -> i64 {
+    if read_i64(e + 8) == 3 {
+        pn_put(PN_END, 1)
+        return 0
+    }
+    let line = read_i64(e + 16)
+    let size = read_i64(e + 24)
+    let good = dj_set("drive", line, size)
+    free_bytes(line, size + 1)
+    let c = dj("drive")
+    let what = js(jat(c, 0), "")
+    let a = ji(jat(c, 1), "")
+    let b = ji(jat(c, 2), "")
+    let m = ji(jat(c, 3), "")
+    let d = ji(jat(c, 4), "")
+    let text = js(jat(c, 1), "")
+    let mut says = "1"
+    if not good { says = "0" }
+    elif what == "tree" { says = drive_tree() }
+    elif what == "check" { says = "\"" + drive_check() + "\"" }
+    // every style is made anew at the next drawing, as after some hours
+    elif what == "flush" { write_i64(LK + LK_USED, 4194305) }
+    elif what == "facts" {
+        pn_show()
+        let w = json_new()
+        json_obj(w)
+        drive_facts(w)
+        json_obj_end(w)
+        says = json_take(w)
+    }
+    elif what == "at" {
+        pn_show()
+        let hit = dr_hit(a * 64 + 32, b * 64 + 32)
+        says = "[\"" + to_string(pn_key(hit - (hit & 1))) + "\"," + to_string(hit & 1) + "]"
+    }
+    elif what == "move" { pn_move(a, b) }
+    elif what == "down" { pn_down(a, b, m, d, mem_ms() - ji(jat(c, 5), "")) }  // made so many ms ago
+    elif what == "up" { pn_up(a, b, m, d) }
+    elif what == "wheel" { pn_wheel(a, b, m, d) }
+    elif what == "leave" { pn_leave_window() }
+    elif what == "key" { pn_key_down(a, b, m == 1) }
+    elif what == "keyup" { pn_key_up(a) }
+    elif what == "letter" { pn_letter(a, b == 1) }
+    elif what == "size" {
+        pn_put(PN_DPI, m)
+        pn_put(PN_W, 0)
+        pn_resize(a, b, m)
+    }
+    elif what == "small" { pn_sized(pn(PN_W), pn(PN_H), a == 1) }
+    elif what == "active" { pn_active(a) }
+    elif what == "calm" {
+        pn_put(PN_CALM, a)
+        pn_put(PN_LAID, 0)
+    }
+    elif what == "clip" { uset("pn.clip", text) }
+    elif what == "files" { text_put(AK + AK_FILES, 8192, text) }
+    elif what == "drop" { pn_dropped(text) }
+    elif what == "picture" { says = if drive_picture(text) { "1" } else { "0" } }
+    elif what == "show" { pn_into_view(pn_node(drive_key(text)), false) }
+    elif what == "nearest" { pn_into_view(pn_node(drive_key(text)), true) }
+    elif what == "focus" { pn_focus(pn_node(drive_key(text)), 0, true) }
+    elif what == "blur" { pn_blur() }
+    elif what == "scroll" { pn_scroll(pn_node(drive_key(text)), max(0, min(b, pn_most(pn_node(drive_key(text)))))) }
+    elif what == "all" { ed_all(pn_node(drive_key(text))) }
+    elif what == "type" { ed_type(pn_focused(), text) }
+    elif what == "none" { ed_none() }
+    elif what == "apart" { pn_put(PN_TIMES, 0) }  // the next click does not belong to the last one
+    elif what == "mark" { ed_everything(pn_node(drive_key(text))) }
+    elif what == "the" { says = drive_quoted(m_the(text)) }
+    elif what == "give" {
+        // what the page keeps under a name
+        uset(text, js(jat(c, 2), ""))
+        pn_render()
+    }
+    elif what == "kept" { says = drive_quoted(us(text)) }
+    elif what == "end" { pn_put(PN_END, 1) }
+    else { says = "0" }
+    println(says)
+    return 0
+}
+
+@capabilities(all)
+fn drive_quoted(s: str) -> str {
+    let w = json_new()
+    json_str(w, s)
+    return json_take(w)
+}
+
+// A key from its digits; it can be below 0.
+@capabilities(all)
+fn drive_key(s: str) -> i64 {
+    let less = starts_with(s, "-")
+    let mut v = 0
+    for i in (if less { 1 } else { 0 })..len(s) { v = v * 10 + (ptr_byte_at(win_ptr(s), i) & 255) - 48 }
+    return if less { 0 - v } else { v }
+}

@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The free servers (design/web/free.js): the list of countries, in the tile on Home and on the
+// servers page, and the cards that say who runs them.
+use doc
+use store
+use v_model
+use v_parts
+
+// Other words people look for a country with.
+@capabilities(all)
+fn f_also(code: str) -> str {
+    return if code == "GB" { "uk england britain" } elif code == "US" { "usa america" } elif code == "NL" { "holland" } elif code == "KR" { "korea" }
+        elif code == "CZ" { "czech republic" } elif code == "AE" { "uae" } else { "" }
+}
+
+// What is typed in the field starts a word of this name.
+@capabilities(all)
+fn f_fits(name: str) -> bool { return m_has(m_plain(" " + name), " " + m_trim(m_plain(us("find")))) }
+
+// The countries of the list that fit.
+@capabilities(all)
+fn f_found() -> [i64] {
+    let mut out: [i64] = []
+    let mut c = jfirst(jg(dj("free"), "countries"))
+    while c != 0 {
+        let code = js(c, "code")
+        if f_fits(m_land_name(code) + " " + f_also(code)) { push(out, c) }
+        c = jnext(c)
+    }
+    return out
+}
+
+// Typing is worth its place only when the list is long.
+@capabilities(all)
+fn f_finder() -> i64 {
+    if jn(jg(dj("free"), "countries")) <= 8 { return 0 }
+    return el("input", ["type", "search", "data-k", "find", "data-in", "find", "value", us("find"), "placeholder", "Find a country", "aria-label", "Find a country", "autocomplete", "off", "spellcheck", "false"], [])
+}
+
+// One country to press. `aside` stands at its right, `under` below its name.
+@capabilities(all)
+fn f_tile(code: str, name: str, aside: str, title: str, under: str) -> i64 {
+    let on = m_free() and m_chosen() == code
+    let below = if under != "" { p_t("small", under) } else { 0 }
+    return el(if under != "" { "button.land.tall" } else { "button.land" }, ["type", "button", "data-act", "land", "data-arg", code, "data-k", "land:" + code, "aria-pressed", to_string(on), "title", opt(title != "", title)], [
+        p_icon("check"), p_e("span.cut", [say(name), below]), if aside != "" { p_t("small", aside) } else { 0 }])
+}
+
+@capabilities(all)
+fn f_at(c: i64) -> i64 {
+    let code = js(c, "code")
+    let known = jkind(jg(c, "ms")) == 4
+    let aside = if known { m_fixed(jf(c, "ms") / 1000.0, 2) + " s" } else { "" }
+    return f_tile(code, m_land_name(code), aside, if known { "How long a question and its answer take" } else { "" }, "")
+}
+
+@capabilities(all)
+fn f_lands(list: [i64]) -> i64 {
+    let mut tiles: [i64] = []
+    for c in list { push(tiles, f_at(c)) }
+    return p_k("div.lands", "lands", tiles)
+}
+
+// Who runs them, above their countries.
+@capabilities(all)
+fn f_who(who: str, small: bool) -> i64 {
+    if who == "riseup" {
+        let link = if small { 0 } else { f_donate() }
+        let words = if small { " is a non-profit that lives on donations. It says it keeps no record of your address." } else { " is a non-profit in Seattle. It says it keeps no record of your address, and it lives on donations: " }
+        return p_e("p", [p_t("b", "Riseup"), say(words), link])
+    }
+    let words = if small { " are strangers. They can see which sites you visit." } else { " lend these computers. They are strangers who can see which sites you visit, and not all of them answer. " }
+    let more = if small { 0 } else { p_btn("More", "strangers", "", ".flat.inline") }
+    return p_e("p", [p_t("b", "Volunteers"), say(words), more])
+}
+
+// How old the list is, when that matters or there is room for it.
+@capabilities(all)
+fn f_list_age(small: bool) -> i64 {
+    let list = dj("free")
+    if not jok(list, "at") { return 0 }
+    let now = ji(m_st(), "now")
+    let busy = jok(list, "loading") or us("busy") == "free"
+    let old = jok(m_st(), "now") and now - ji(list, "at") > 3 * 86400
+    let says = js(list, "says")
+    if small and not old and says == "" { return 0 }
+    let mut words = "Getting a newer list."
+    if not busy {
+        let first = if says != "" { says + " " } else { "" }
+        let when = m_day(ji(list, "at"), now)
+        let gone = if old { " Some of these servers may be gone." } else { "" }
+        words = "{first}This list is from {when}.{gone}"
+    }
+    let again = if busy or (small and says == "") { 0 } else { p_btn(if says != "" { "Try again" } else { "Get a new one" }, "freeLoad", "", ".flat.inline") }
+    return p_k("p.age", "age", [p_t("span", words), again])
+}
+
+// The list of countries, or what stands there while there is none.
+@capabilities(all)
+fn f_countries(small: bool) -> i64 {
+    let list = dj("free")
+    let busy = jok(list, "loading") or us("busy") == "free"
+    if list == 0 and us("err.free") != "" { return p_loading("free") }
+    if jn(jg(list, "countries")) == 0 {
+        let says = js(list, "says")
+        if says != "" and not busy { return el("div.note.bad", ["data-k", "nolist", "role", "alert"], [p_t("p", says), p_btn("Try again", "freeLoad", "", "")]) }
+        let mut ghosts: [i64] = []
+        for i in 0..6 { push(ghosts, el("i", [], [])) }
+        return el("div.from", ["data-k", "ghost", "role", "status"], [
+            p_t("p", "Getting the list of free servers."), el("div.lands.ghost", ["aria-hidden", "true"], ghosts)])
+    }
+    let found = f_found()
+    let mut riseup: [i64] = []
+    let mut volunteer: [i64] = []
+    for c in found {
+        if js(c, "by") == "volunteer" { push(volunteer, c) } else { push(riseup, c) }
+    }
+    let typed = m_trim(us("find"))
+    let lacking = if typed == "" { m_lacking() } else { "" }
+    let now = if m_free() and m_chosen() == "" and m_phase() == "on" { m_here() + " now" } else { "" }
+    let mut out: [i64] = []
+    if lacking != "" { push(out, el("p.nofind", ["data-k", "lacking"], [say("There is no free server in " + m_the(lacking) + " right now.")])) }
+    if typed == "" { push(out, p_k("div.lands.first", "first", [f_tile("", "Fastest", now, "", m_fastest())])) }
+    if len(riseup) > 0 { push(out, p_k("section.from", "from:riseup", [f_who("riseup", small), f_lands(riseup)])) }
+    if len(volunteer) > 0 { push(out, p_k("section.from", "from:volunteer", [f_who("volunteer", small), f_lands(volunteer)])) }
+    if len(found) == 0 { push(out, el("p.nofind", ["data-k", "nofind"], [say("No free server in \"{typed}\".")])) }
+    push(out, f_list_age(small))
+    return bundle(out)
+}
+
+// Home while it is off: the few countries most people choose from, one press each. In a
+// large window there is room for all of them.
+@capabilities(all)
+fn f_quick() -> i64 {
+    if uon("wide") {
+        return el("section.card.panel.quick.tall", ["data-k", "quick", "aria-label", "Countries"], [
+            p_e("div.phead", [p_t("h2", "Countries")]), f_finder(), p_k("div.scroll", "scroll", [f_countries(true)])])
+    }
+    let chosen = m_chosen()
+    let mut some: [i64] = []
+    let mut total = 0
+    let mut c = jfirst(jg(dj("free"), "countries"))
+    while c != 0 {
+        total = total + 1
+        if js(c, "by") != "volunteer" or js(c, "code") == chosen { push(some, c) }
+        c = jnext(c)
+    }
+    let all = if total > len(some) { p_btn("All {total} countries", "go", "servers", ".flat.small") } else { 0 }
+    let mut body = 0
+    if len(some) > 0 {
+        let mut tiles: [i64] = [f_tile("", "Fastest", "", m_fastest(), "")]
+        for land in some { push(tiles, f_at(land)) }
+        body = p_k("div.lands", "lands", tiles)
+    } else { body = f_countries(true) }
+    return el("section.card.panel.quick", ["data-k", "quick", "aria-label", "Countries"], [p_e("div.phead", [p_t("h2", "Countries"), all]), body])
+}
+
+// --- the cards about who runs them, before the first use -------------------------------
+@capabilities(all)
+fn f_fact(icon: str, title: str, text: [i64]) -> i64 { return p_e("li", [p_icon(icon), p_e("div", [p_t("b", title), p_e("p", text)])]) }
+
+// data-act "ask2" with "yes" or "no" is the window's; the page listened on the button itself.
+@capabilities(all)
+fn f_answer(label: str, cls: str, yes: str) -> i64 { return el("button.btn" + cls, ["type", "button", "data-act", "ask2", "data-arg", yes], [say(label)]) }
+
+// What volunteers' servers are, before the first one is used. `name`: the country or "".
+// `ask`: it wants a yes.
+@capabilities(all)
+fn f_strangers(name: str, ask: bool) -> i64 {
+    let title = if name != "" { "The servers in " + m_the(name) + " belong to volunteers" } else { "Servers of volunteers" }
+    return f_card(title, [
+        f_fact("eye", "Strangers run them", [say("They, and the project that lists them (VPN Gate, at a university in Japan), can see your home address and which sites you visit. The project keeps your address for three months or more, and each volunteer's computer keeps where you went for two weeks or more.")]),
+        f_fact("lock", "What you type stays private", [say("On https sites, which is nearly all of them, only you and the site can read it.")]),
+        f_fact("clock", "Slower, and not always there", [say("Only some of them work at any moment. knet tries one after the other.")])],
+        if ask { [f_answer("Not now", "", "no"), f_answer("Use them", ".pri", "yes")] } else { [f_answer("Done", ".pri", "no")] })
+}
+
+// The same for Riseup, which is asked for the first time knet is switched on.
+@capabilities(all)
+fn f_riseup() -> i64 {
+    return f_card("These free servers belong to Riseup", [
+        f_fact("heart", "A small non-profit that lives on donations", [
+            say("Riseup, in Seattle, lets everybody use its servers without an account. It says one person costs it about 60 dollars a year. If you use them, please give something: "), f_donate(), say(".")]),
+        f_fact("eye", "It can see where you go", [say("Riseup can see your home address and which sites you visit. It says it keeps no record of your address. What you type on https sites stays private.")]),
+        f_fact("clock", "It promises nothing", [say("Riseup did not make knet and does not answer for it. Its servers can be slow, or gone, at any time.")])],
+        [f_answer("Not now", "", "no"), f_answer("Use Riseup", ".pri", "yes")])
+}
+
+@capabilities(all)
+fn f_donate() -> i64 { return el("a", ["href", "https://riseup.net/donate", "target", "_blank", "rel", "noopener noreferrer"], [say("riseup.net/donate")]) }
+
+@capabilities(all)
+fn f_card(title: str, facts: [i64], acts: [i64]) -> i64 {
+    return p_e("div.scrim.mid", [el("div.ask2", ["role", "dialog", "aria-modal", "true", "aria-labelledby", "askt", "tabindex", "-1"], [
+        el("h2", ["id", "askt"], [say(title)]), p_e("ul", facts), p_e("div.acts", acts)])])
+}

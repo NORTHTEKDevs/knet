@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// knet's window without a window: what the user would do comes in as lines, what they would see
+// goes out as lines. See drive.kry.
+use drive
+
+@capabilities(all)
+fn main() { exit(drive_main(args())) }

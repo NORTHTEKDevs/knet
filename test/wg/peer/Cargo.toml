@@ -1,0 +1,13 @@
+# The other end for test/wg: Cloudflare's BoringTun, an independent WireGuard.
+[package]
+name = "wgpeer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+boringtun = "=0.7.1"
+
+[profile.release]
+opt-level = 2
+
+[workspace]

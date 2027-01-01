@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The server as core starts it in mode everything: practice, told ten times a
+// second the source addresses and name servers in the file "direct" of its
+// folder: src4 src6 nameserver..., "-" for none.
+use mem
+use addr
+use server
+use std::string::{split, trim}
+
+@capabilities(ffi, fs)
+fn direct_apply(path: str) {
+    if file_exists(path) != 1 { return }
+    let words = split(trim(file_read(path)), " ")
+    let block = mem_new(16 * 10)
+    let mut i = 0
+    while i < len(words) and i < 10 {
+        if words[i] != "-" { addr_read(words[i], block + i * 16) }
+        i = i + 1
+    }
+    server_direct_set(1, block, block + 16, block + 32, len(words) - 2)
+    free_bytes(block, 16 * 10)
+}
+
+@capabilities(ffi, fs)
+fn direct_watch(path: str) {
+    loop {
+        sleep(100)
+        direct_apply(path)
+    }
+}
+
+@capabilities(ffi, net, crypto, io, fs, process)
+fn main() {
+    let all = args()
+    if len(all) > 3 and all[1] == "server" {
+        let path = all[3] + "/direct"
+        direct_apply(path)
+        spawn direct_watch(path)
+        exit(server_main(all[3], true, 0, 0))
+    }
+    let code = server_setup(all[3], all[5], server_number(all[7]), "")
+    println(code)
+}

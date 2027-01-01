@@ -1,0 +1,1699 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Our side of the elevated helper and of the packet process, and DNS through
+// the tunnel.
+//
+// One listener on 127.0.0.1 serves both: the helper starts "knet-helper ", a
+// connection from the packet process starts with the 32 secret bytes. Both
+// prove they know the secret before anything is done for them.
+use mem
+use addr
+use win
+use netcfg
+use helper
+use service
+use wintun
+use rules
+use dns
+use pool
+use flow
+use around
+use nslook
+use std::ffi::{open, sym, call1, call2, call4, call6, read_i32, read_i64, write_i32, write_i64}
+use std::utf8::{is_valid}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_add64(p: i64, v: i64) -> i64
+    fn kryos_tcp_listen_addr(addr: i64, port: i64, backlog: i64) -> i64
+    fn kryos_tcp_names(fd: i64, local: i64, peer: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tcp_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    fn kryos_tls_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tls_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tls_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    fn kryos_tls_close(fd: i64) -> i32
+}
+
+// --- the block every thread shares --------------------------------------------
+
+let LINK_PORT: i64 = 8
+let LINK_FD: i64 = 16
+let LINK_GEN: i64 = 24
+let LINK_HELPER: i64 = 32
+let LINK_WORD: i64 = 40
+let LINK_STATE_SEQ: i64 = 48
+let LINK_ADDR_SEQ: i64 = 56
+let LINK_LOCK: i64 = 64
+let LINK_WORD_LOCK: i64 = 72
+let LINK_GENERATED: i64 = 80
+let LINK_SERVER_COUNT: i64 = 88
+let LINK_Q_USED: i64 = 96
+let LINK_Q_LOCK: i64 = 104
+let LINK_FAILED_AT: i64 = 120
+let LINK_CONNS: i64 = 128
+let LINK_Q: i64 = 136
+let LINK_V6: i64 = 152
+let LINK_V6_NEXT: i64 = 160
+let LINK_STRANGERS: i64 = 168
+let LINK_ASK_GEN: i64 = 176
+let LINK_BYE: i64 = 184
+// 16 locks for writing answers, shared out by handle: a lock cannot be freed
+let LINK_REPLY_LOCKS: i64 = 192
+let LINK_SERVERS: i64 = 256
+let LINK_RAW: i64 = 384
+let LINK_HEX: i64 = 512
+let LINK_SENTENCE: i64 = 600
+let LINK_DRY: i64 = 1640
+let LINK_DNS_SERVER: i64 = 2680
+let LINK_ADDRESSES: i64 = 2768
+// the answer to the last word, and why the last ask failed
+let LINK_DONE: i64 = 5504
+let LINK_ASK_SAYS: i64 = 6544
+// words sent and answered on the present connection
+let LINK_WORDS: i64 = 7584
+let LINK_ANSWERS: i64 = 7592
+// when the trial ends (link_ms), 0 none, -1 it ran out
+let LINK_TRIAL: i64 = 7600
+// 1 while a list of addresses is asked for; lists that came without being asked
+let LINK_ADDR_ASKED: i64 = 7608
+let LINK_ADDR_NEWS: i64 = 7616
+let LINK_LAN_DIRECT: i64 = 7624
+// which side of the tunnel the cached answers came from
+let LINK_KINDS: i64 = 7632
+let LINK_KIND_LOCK: i64 = 7640
+// how often the name server was set
+let LINK_KIND_GEN: i64 = 7648
+// which helper was asked for: 0 through Windows' question (or a test's script),
+// 1 the service, 2 the service's loop as an ordinary program (tests), and then
+// its process; the user's SID when the dry one is wanted
+let LINK_VIA: i64 = 7680
+let LINK_DRY_SERVICE: i64 = 7696
+// 1: the way out has no IPv6
+let LINK_NO_SIX: i64 = 7896
+// tests: how many times slower than a real computer this one is
+let LINK_PATIENCE: i64 = 7904
+let LINK_SIZE: i64 = 7912
+
+let LINK_OFF: i64 = 0
+let LINK_ASKING: i64 = 1
+let LINK_ON: i64 = 2
+let LINK_REFUSED: i64 = 3
+
+let LINK_STRANGER_MAX: i64 = 1024
+let LINK_TUNNEL: i64 = 1
+let LINK_HOME: i64 = 2
+let LINK_HELLO: i64 = 53
+
+// A kind-4 connection: state (0 none, 1 opening, 2 open), handle, generation,
+// write lock, open questions, last time something came.
+let LINK_CONN_MAX: i64 = 4
+let LINK_CONN_SIZE: i64 = 48
+
+// An open question.
+let LINK_Q_MAX: i64 = 1024
+let LINK_Q_SIZE: i64 = 1664
+let LINKQ_STATE: i64 = 0
+let LINKQ_REFS: i64 = 8
+let LINKQ_ID: i64 = 16
+let LINKQ_CONN: i64 = 24
+let LINKQ_GEN: i64 = 32
+let LINKQ_SENT: i64 = 40
+let LINKQ_STARTED: i64 = 48
+let LINKQ_LEN: i64 = 56
+let LINKQ_ALEN: i64 = 64
+let LINKQ_ANSWER: i64 = 72
+let LINKQ_EVENT: i64 = 80
+let LINKQ_KLEN: i64 = 88
+let LINKQ_WIRE: i64 = 96
+let LINKQ_NAME: i64 = 104
+let LINKQ_KEY: i64 = 368
+let LINKQ_QUERY: i64 = 640
+let LINK_QUERY_MAX: i64 = 1024
+
+let LINK: i64 = link_new()
+
+@capabilities(ffi, net)
+fn link_new() -> i64 {
+    let b = mem_new(LINK_SIZE)
+    write_i64(b + LINK_FD, -1)
+    write_i64(b + LINK_LOCK, lock_new())
+    write_i64(b + LINK_WORD_LOCK, lock_new())
+    write_i64(b + LINK_Q_LOCK, lock_new())
+    let locks = mem_new(128)
+    let mut k = 0
+    while k < 16 {
+        write_i64(locks + k * 8, lock_new())
+        k = k + 1
+    }
+    write_i64(b + LINK_REPLY_LOCKS, locks)
+    let conns = mem_new(LINK_CONN_MAX * LINK_CONN_SIZE)
+    let mut i = 0
+    while i < LINK_CONN_MAX {
+        write_i64(conns + i * LINK_CONN_SIZE + 24, lock_new())
+        i = i + 1
+    }
+    write_i64(b + LINK_CONNS, conns)
+    write_i64(b + LINK_Q, mem_new(LINK_Q_MAX * LINK_Q_SIZE))
+    write_i64(b + LINK_V6, mem_new(256 * 280))
+    write_i64(b + LINK_STRANGERS, mem_new(LINK_STRANGER_MAX * 16))
+    // 4096 places: hash of a cache key, side
+    write_i64(b + LINK_KINDS, mem_new(4096 * 16))
+    write_i64(b + LINK_KIND_LOCK, lock_new())
+    return b
+}
+
+@capabilities(ffi, net)
+fn link_get(off: i64) -> i64 { return read_i64(LINK + off) }
+@capabilities(ffi, net)
+fn link_set(off: i64, v: i64) { write_i64(LINK + off, v) }
+@capabilities(ffi, net)
+fn link_ms() -> i64 { return call1(win_fn(71, "kernel32.dll", "GetTickCount64"), 0) }
+// str_to_ptr on a computed string keeps it alive for ever; on a parameter not.
+@capabilities(ffi, net)
+fn link_ptr(s: str) -> i64 { return str_to_ptr(s) }
+
+@capabilities(ffi, net)
+fn link_text(off: i64) -> str {
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    let s = text_get(LINK + off)
+    lock_give(lock)
+    return s
+}
+
+@capabilities(ffi, net)
+fn link_put(off: i64, room: i64, s: str) {
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    text_put(LINK + off, room, s)
+    lock_give(lock)
+}
+
+// --- the listener -------------------------------------------------------------
+
+// Listens for the helper and the packet process. The port, or -1.
+@capabilities(all)
+fn link_start() -> i64 {
+    if link_get(LINK_PORT) != 0 { return link_get(LINK_PORT) }
+    if not net_random(LINK + LINK_RAW, 32) { return -1 }
+    link_put(LINK_HEX, 80, hex_of(LINK + LINK_RAW, 32))
+    let lo = mem_new(16)
+    net_parse("127.0.0.1", lo)
+    let fd = kryos_tcp_listen_addr(lo, 0, 1024)
+    free_bytes(lo, 16)
+    if fd < 0 { return -1 }
+    let names = kryos_tcp_names(fd, 0, 0)
+    if names < 0 {
+        tcp_close(fd)
+        return -1
+    }
+    link_set(LINK_PORT, names / 65536)
+    spawn link_sweep()
+    spawn link_accept(fd)
+    return names / 65536
+}
+
+// A connection that has not proven itself has 5 seconds, however it sends.
+@capabilities(ffi, net)
+fn link_sweep() {
+    let t = link_get(LINK_STRANGERS)
+    let lock = link_get(LINK_LOCK)
+    while true {
+        sleep(250)
+        let now = link_ms()
+        let mut i = 0
+        while i < LINK_STRANGER_MAX {
+            lock_take(lock)
+            let fd = read_i64(t + i * 16)
+            if fd != 0 and now - read_i64(t + i * 16 + 8) >= 5000 {
+                write_i64(t + i * 16, 0)
+                tcp_close(fd)
+            }
+            lock_give(lock)
+            i = i + 1
+        }
+    }
+}
+
+// A free place among the unproven connections. When all are taken the oldest
+// one goes, so that silent strangers cannot keep the real ones out.
+@capabilities(ffi, net)
+fn link_stranger(fd: i64) -> i64 {
+    let t = link_get(LINK_STRANGERS)
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    let mut at = 0
+    let mut i = 0
+    while i < LINK_STRANGER_MAX {
+        if read_i64(t + i * 16) == 0 {
+            at = i
+            break
+        }
+        if read_i64(t + i * 16 + 8) < read_i64(t + at * 16 + 8) { at = i }
+        i = i + 1
+    }
+    let old = read_i64(t + at * 16)
+    if old != 0 { tcp_close(old) }
+    write_i64(t + at * 16, fd)
+    write_i64(t + at * 16 + 8, link_ms())
+    lock_give(lock)
+    return at
+}
+
+// Takes the connection out of the unproven ones. False: it was closed meanwhile.
+@capabilities(ffi, net)
+fn link_proven(at: i64, fd: i64) -> bool {
+    let t = link_get(LINK_STRANGERS)
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    let ours = read_i64(t + at * 16) == fd
+    if ours { write_i64(t + at * 16, 0) }
+    lock_give(lock)
+    return ours
+}
+
+@capabilities(all)
+fn link_accept(listener: i64) {
+    while true {
+        let fd = tcp_accept(listener)
+        if fd <= 0 {
+            sleep(100)
+            continue
+        }
+        spawn link_conn(fd, link_stranger(fd))
+    }
+}
+
+@capabilities(ffi, net)
+fn link_drop(at: i64, fd: i64) {
+    if link_proven(at, fd) { tcp_close(fd) }
+}
+
+@capabilities(all)
+fn link_conn(fd: i64, at: i64) {
+    let buf = mem_new(64)
+    let tag = "knet-helper "
+    let mut have = 0
+    let mut helper = false
+    while have < LINK_HELLO and not helper {
+        let n = kryos_tcp_recv_within(fd, buf + have, LINK_HELLO - have, 5000)
+        if n <= 0 {
+            link_drop(at, fd)
+            free_bytes(buf, 64)
+            return
+        }
+        have = have + n
+        helper = have >= 12 and mem_same(buf, link_ptr(tag), 12)
+    }
+    if helper {
+        let head = buf_to_str(buf, have)
+        free_bytes(buf, 64)
+        // what is read from the helper, from the hello on
+        let lines = mem_new(4096)
+        let len_at = mem_new(8)
+        if is_valid(head) and helper_welcome(fd, link_text(LINK_HEX), head, lines, len_at) and link_ours(fd) and link_proven(at, fd) {
+            link_helper_read(fd, lines, len_at)
+        } else {
+            link_drop(at, fd)
+        }
+        free_bytes(lines, 4096)
+        free_bytes(len_at, 8)
+        return
+    }
+    let kind = get8(buf + 32)
+    if not mem_same(buf, LINK + LINK_RAW, 32) or (kind != 1 and kind != 2 and kind != 4) or not link_proven(at, fd) {
+        link_drop(at, fd)
+        free_bytes(buf, 64)
+        return
+    }
+    let program_port = get16(buf + 33)
+    let dest = mem_new(16)
+    mem_copy(dest, buf + 35, 16)
+    let port = get16(buf + 51)
+    free_bytes(buf, 64)
+    kryos_tcp_tune(fd, 60000, 0)
+    link_flow(fd, kind, program_port, dest, port)
+    free_bytes(dest, 16)
+}
+
+// The secret is on the helper's command line, which other programs may read, so
+// the helper must also be our copy of knet: the program at the other end of the
+// loopback connection from peer_port to my_port.
+@capabilities(ffi)
+fn link_peer_is(peer_port: i64, my_port: i64, path: str) -> bool {
+    if len(path) == 0 { return false }
+    let got = win_pid_path(win_port_pid(peer_port, my_port))
+    return len(got) > 0 and got.to_lower() == path.to_lower()
+}
+
+@capabilities(all)
+fn link_ours(fd: i64) -> bool {
+    let via = link_get(LINK_VIA)
+    // the tests' stand-in is a script
+    if via == 0 and len(link_text(LINK_DRY)) > 0 { return true }
+    let names = kryos_tcp_names(fd, 0, 0)
+    if names < 0 { return false }
+    // the service: the process Windows names as it
+    if via == 1 {
+        let pid = win_port_pid(names & 65535, names / 65536)
+        return if len(link_text(LINK_DRY_SERVICE)) > 0 { pid != 0 and pid == link_service_pid() } else { service_is_peer(pid) }
+    }
+    return link_peer_is(names & 65535, names / 65536, helper_copy())
+}
+
+// --- the packet process's connections ----------------------------------------
+
+@capabilities(ffi, net)
+fn link_reply(fd: i64, status: i64) -> bool {
+    let b = mem_new(8)
+    put8(b, status)
+    let ok = kryos_tcp_send(fd, b, 1) == 1
+    free_bytes(b, 8)
+    return ok
+}
+
+// Destinations that must not be reached from the adapter: the server itself (it
+// would loop), the adapter's own network, this PC, nowhere.
+@capabilities(ffi, net)
+fn link_refused(a: i64) -> bool {
+    if addr_loopback(a) or addr_none(a) { return true }
+    if addr_is4(a) {
+        if get8(a + 12) == 0 or (get8(a + 12) == 10 and get8(a + 13) == 99 and get8(a + 14) == 0) { return true }
+    } elif get32(a) == 4251676261 and get32(a + 4) == 1946157056 {
+        return true
+    }
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    let mut found = false
+    let mut i = 0
+    while i < link_get(LINK_SERVER_COUNT) {
+        if addr_same(a, LINK + LINK_SERVERS + i * 16) { found = true }
+        i = i + 1
+    }
+    lock_give(lock)
+    return found
+}
+
+// The process with a UDP socket on this port, 0 if unknown.
+@capabilities(ffi, net)
+fn link_udp_pid(port: i64) -> i64 {
+    let size = mem_new(8)
+    let mut pid = 0
+    let mut family = 2
+    while pid == 0 and family != 0 {
+        let mut room = 65536
+        let mut tries = 0
+        while tries < 3 {
+            tries = tries + 1
+            let table = alloc(room)
+            write_i32(size, room)
+            // 1 is UDP_TABLE_OWNER_PID
+            let r = call6(win_fn(70, "iphlpapi.dll", "GetExtendedUdpTable"), table, size, 0, family, 1, 0) & 4294967295
+            if r == 0 {
+                let count = read_i32(table) & 4294967295
+                let row = if family == 2 { 12 } else { 28 }
+                let at_port = if family == 2 { 4 } else { 20 }
+                let mut i = 0
+                while i < count and 4 + (i + 1) * row <= room and pid == 0 {
+                    let p = table + 4 + i * row
+                    if get16(p + at_port) == port { pid = read_i32(p + at_port + 4) & 4294967295 }
+                    i = i + 1
+                }
+                free_bytes(table, room)
+                break
+            }
+            free_bytes(table, room)
+            if r != 122 { break }
+            room = (read_i32(size) & 4294967295) + 4096
+            if room > 4194304 { break }
+        }
+        family = if family == 2 { 23 } else { 0 }
+    }
+    free_bytes(size, 8)
+    return pid
+}
+
+@capabilities(all)
+fn link_flow(fd: i64, kind: i64, program_port: i64, dest: i64, port: i64) {
+    if kind == 4 {
+        link_dns_conn(fd, program_port)
+        return
+    }
+    if link_refused(dest) or port == 0 {
+        link_reply(fd, 3)
+        tcp_close(fd)
+        return
+    }
+    if kind == 2 {
+        flow_udp(win_pid_name(link_udp_pid(program_port)), fd, dest, port)
+        return
+    }
+    let program = win_pid_name(win_port_pid(program_port, port))
+    let name = dns_name_of(dest)
+    let f = flow_open(program, addr_text(dest), port, name)
+    // This name's IPv6 address did not work: give out its IPv4 ones again.
+    let status = f.status
+    if (status == 1 or status == 4 or status == 5) and not addr_is4(dest) and len(name) > 0 { link_v6_failed(name) }
+    link_reply(fd, status)
+    flow_run(f, 1, fd)
+}
+
+// --- DNS on a connection of the packet process -------------------------------
+
+// Reads exactly n bytes. False when the other end is gone or too slow.
+@capabilities(ffi, net)
+fn link_read(fd: i64, buf: i64, n: i64, ms: i64) -> bool {
+    let mut have = 0
+    while have < n {
+        let k = kryos_tcp_recv_within(fd, buf + have, n - have, ms)
+        if k <= 0 { return false }
+        have = have + k
+    }
+    return true
+}
+
+// Many questions come on one connection; each is answered as soon as it can be.
+@capabilities(ffi, net)
+fn link_dns_conn(fd: i64, program_port: i64) {
+    if not link_reply(fd, 0) {
+        tcp_close(fd)
+        return
+    }
+    // 0 write lock, 8 questions being answered
+    let c = mem_new(16)
+    write_i64(c, read_i64(link_get(LINK_REPLY_LOCKS) + (fd & 15) * 8))
+    let head = mem_new(8)
+    while link_read(fd, head, 2, 600000) {
+        let n = get16(head)
+        if n == 0 { continue }
+        let msg = alloc(n)
+        if not link_read(fd, msg, n, 10000) {
+            free_bytes(msg, n)
+            break
+        }
+        // at most 64 at once; the rest waits on the connection
+        while kryos_mem_add64(c + 8, 0) >= 64 { sleep(5) }
+        kryos_mem_add64(c + 8, 1)
+        spawn link_dns_one(fd, program_port, msg, n, c)
+    }
+    while kryos_mem_add64(c + 8, 0) > 0 { sleep(10) }
+    tcp_close(fd)
+    free_bytes(head, 8)
+    free_bytes(c, 16)
+}
+
+@capabilities(ffi, net)
+fn link_dns_one(fd: i64, program_port: i64, msg: i64, n: i64, c: i64) {
+    let out = alloc(65538)
+    let mut r = link_dns(msg, n, out + 2, 65535)
+    // A UDP client gets a long answer cut, so it asks again over TCP. The same
+    // connection carries both kinds; only Windows' table tells them apart.
+    if r > 1232 and win_port_pid(program_port, 53) == 0 { r = link_cut(msg, n, out + 2, r) }
+    if r > 0 {
+        put16(out, r)
+        lock_take(read_i64(c))
+        kryos_tcp_send(fd, out, r + 2)
+        lock_give(read_i64(c))
+    }
+    free_bytes(out, 65538)
+    free_bytes(msg, n)
+    kryos_mem_add64(c + 8, -1)
+}
+
+// The answer with only its header and question, and the "cut short" bit.
+@capabilities(ffi, net)
+fn link_cut(msg: i64, n: i64, out: i64, r: i64) -> i64 {
+    let name = alloc(272)
+    let qend = dns_query_end(msg, n, name)
+    free_bytes(name, 272)
+    if qend < 0 or qend > r { return r }
+    put16(out + 2, get16(out + 2) | 512)
+    put16(out + 6, 0)
+    put32(out + 8, 0)
+    return qend
+}
+
+// --- names whose IPv6 did not work ---------------------------------------------
+
+// 256 places of 280 bytes: until (ms), then the name.
+@capabilities(ffi, net)
+fn link_v6_failed(name: str) {
+    let t = link_get(LINK_V6)
+    let lock = link_get(LINK_LOCK)
+    let until = link_ms() + 600000
+    lock_take(lock)
+    let mut at = -1
+    let mut i = 0
+    while i < 256 and at < 0 {
+        if read_i64(t + i * 280) != 0 and text_get(t + i * 280 + 8) == name { at = i }
+        i = i + 1
+    }
+    if at < 0 {
+        at = link_get(LINK_V6_NEXT) & 255
+        link_set(LINK_V6_NEXT, link_get(LINK_V6_NEXT) + 1)
+    }
+    write_i64(t + at * 280, until)
+    text_put(t + at * 280 + 8, 272, name)
+    lock_give(lock)
+}
+
+@capabilities(ffi, net)
+fn link_v6_bad(name: str) -> bool {
+    let t = link_get(LINK_V6)
+    let lock = link_get(LINK_LOCK)
+    let now = link_ms()
+    let mut bad = false
+    lock_take(lock)
+    let mut i = 0
+    while i < 256 and not bad {
+        if read_i64(t + i * 280) > now and text_get(t + i * 280 + 8) == name { bad = true }
+        i = i + 1
+    }
+    lock_give(lock)
+    return bad
+}
+
+// --- questions through the tunnel ---------------------------------------------
+
+@capabilities(ffi, net)
+fn link_conn_at(i: i64) -> i64 { return link_get(LINK_CONNS) + i * LINK_CONN_SIZE }
+@capabilities(ffi, net)
+fn link_q_at(i: i64) -> i64 { return link_get(LINK_Q) + i * LINK_Q_SIZE }
+
+// Ends a kind-4 connection. Question lock held. What was asked on it is asked
+// again at once by whoever waits.
+@capabilities(ffi, net)
+fn link_conn_end(i: i64, gen: i64) {
+    let c = link_conn_at(i)
+    if read_i64(c) != 2 or read_i64(c + 16) != gen { return }
+    write_i64(c, 0)
+    write_i64(c + 32, 0)
+    kryos_tls_close(read_i64(c + 8))
+    let mut k = 0
+    while k < link_get(LINK_Q_USED) {
+        let q = link_q_at(k)
+        if read_i64(q + LINKQ_STATE) == 1 and read_i64(q + LINKQ_CONN) == i and read_i64(q + LINKQ_GEN) == gen {
+            write_i64(q + LINKQ_SENT, 0)
+            write_i64(q + LINKQ_CONN, -1)
+            call1(win_fn(73, "kernel32.dll", "SetEvent"), read_i64(q + LINKQ_EVENT))
+        }
+        k = k + 1
+    }
+}
+
+// The kind-4 connection to use: its number, or -1 when the tunnel gives none
+// before `until`. Another is opened only when the open ones are busy.
+@capabilities(ffi, net)
+fn link_conn_pick(until: i64) -> i64 {
+    let lock = link_get(LINK_Q_LOCK)
+    while true {
+        lock_take(lock)
+        let mut best = -1
+        let mut empty = -1
+        let mut opening = false
+        let mut i = 0
+        while i < LINK_CONN_MAX {
+            let c = link_conn_at(i)
+            if read_i64(c) == 2 {
+                if best < 0 or read_i64(c + 32) < read_i64(link_conn_at(best) + 32) { best = i }
+            } elif read_i64(c) == 1 {
+                opening = true
+            } elif empty < 0 {
+                empty = i
+            }
+            i = i + 1
+        }
+        let busy = best >= 0 and read_i64(link_conn_at(best) + 32) >= 64
+        // one at a time, and not again right after it failed
+        let may = empty >= 0 and not opening and link_ms() - link_get(LINK_FAILED_AT) > 500
+        if may and (best < 0 or busy) {
+            write_i64(link_conn_at(empty), 1)
+            lock_give(lock)
+            let got = link_conn_open(empty)
+            if got or best < 0 { return if got { empty } else { -1 } }
+            return best
+        }
+        lock_give(lock)
+        if best >= 0 { return best }
+        if not opening or link_ms() >= until { return -1 }
+        sleep(5)
+    }
+    return -1
+}
+
+@capabilities(ffi, net)
+fn link_conn_open(i: i64) -> bool {
+    let c = link_conn_at(i)
+    let zero = mem_new(32)
+    let server = link_text(LINK_DNS_SERVER)
+    let (status, h) = pool_request(4, zero, 0, server, 0, zero + 16)
+    free_bytes(zero, 32)
+    let lock = link_get(LINK_Q_LOCK)
+    lock_take(lock)
+    let mut ok = false
+    if status == 0 {
+        kryos_tls_tune(h, 5000, 30)
+        let gen = read_i64(c + 16) + 1
+        write_i64(c + 8, h)
+        write_i64(c + 16, gen)
+        write_i64(c + 32, 0)
+        write_i64(c + 40, link_ms())
+        write_i64(c, 2)
+        spawn link_conn_read(i, gen, h)
+        ok = true
+    } else {
+        write_i64(c, 0)
+        link_set(LINK_FAILED_AT, link_ms())
+    }
+    lock_give(lock)
+    return ok
+}
+
+@capabilities(ffi, net)
+fn link_tls_read(h: i64, buf: i64, n: i64) -> bool {
+    let mut have = 0
+    while have < n {
+        let k = kryos_tls_recv_within(h, buf + have, n - have, 0)
+        if k <= 0 { return false }
+        have = have + k
+    }
+    return true
+}
+
+// Answers of one connection. Only an answer with the id and the question of
+// something we asked is taken; everything else is dropped.
+@capabilities(ffi, net)
+fn link_conn_read(i: i64, gen: i64, h: i64) {
+    let msg = alloc(65536)
+    let head = mem_new(8)
+    let name = alloc(272)
+    let lock = link_get(LINK_Q_LOCK)
+    while link_tls_read(h, head, 2) {
+        let n = get16(head)
+        if not link_tls_read(h, msg, n) { break }
+        let qend = dns_answer_end(msg, n, name)
+        lock_take(lock)
+        write_i64(link_conn_at(i) + 40, link_ms())
+        let mut k = 0
+        while qend >= 0 and k < link_get(LINK_Q_USED) {
+            let q = link_q_at(k)
+            if read_i64(q + LINKQ_STATE) == 1 and read_i64(q + LINKQ_ID) == get16(msg) and link_same_question(q, msg, qend) {
+                let a = alloc(n)
+                kryos_mem_copy(a, msg, n)
+                write_i64(q + LINKQ_ANSWER, a)
+                write_i64(q + LINKQ_ALEN, n)
+                link_q_end(q, 2)
+                break
+            }
+            k = k + 1
+        }
+        lock_give(lock)
+    }
+    lock_take(lock)
+    link_conn_end(i, gen)
+    lock_give(lock)
+    free_bytes(msg, 65536)
+    free_bytes(head, 8)
+    free_bytes(name, 272)
+}
+
+@capabilities(ffi, net)
+fn link_same_question(q: i64, msg: i64, qend: i64) -> bool {
+    let wire = read_i64(q + LINKQ_WIRE)
+    if qend != 16 + wire { return false }
+    let mut i = 0
+    while i < wire + 4 {
+        let mut b = get8(msg + 12 + i)
+        if i < wire and b >= 65 and b <= 90 { b = b + 32 }
+        if b != get8(q + LINKQ_NAME + i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The question is over: answered (2) or given up (3). Question lock held.
+@capabilities(ffi, net)
+fn link_q_end(q: i64, state: i64) {
+    write_i64(q + LINKQ_STATE, state)
+    let at = read_i64(q + LINKQ_CONN)
+    if at >= 0 {
+        let c = link_conn_at(at)
+        if read_i64(c + 16) == read_i64(q + LINKQ_GEN) and read_i64(c + 32) > 0 { write_i64(c + 32, read_i64(c + 32) - 1) }
+    }
+    call1(win_fn(73, "kernel32.dll", "SetEvent"), read_i64(q + LINKQ_EVENT))
+}
+
+// Sends or repeats a question. False when there is no connection to send on.
+@capabilities(ffi, net)
+fn link_q_send(k: i64) -> bool {
+    let q = link_q_at(k)
+    let lock = link_get(LINK_Q_LOCK)
+    let buf = alloc(LINK_QUERY_MAX + 2)
+    let mut sent = false
+    let mut tries = 0
+    while tries < 2 and not sent {
+        tries = tries + 1
+        let i = link_conn_pick(read_i64(q + LINKQ_STARTED) + 6000)
+        if i < 0 { break }
+        let c = link_conn_at(i)
+        lock_take(lock)
+        if read_i64(q + LINKQ_STATE) != 1 or read_i64(c) != 2 {
+            sent = read_i64(q + LINKQ_STATE) != 1
+            lock_give(lock)
+            continue
+        }
+        let old = read_i64(q + LINKQ_CONN)
+        if old >= 0 {
+            let o = link_conn_at(old)
+            if read_i64(o + 16) == read_i64(q + LINKQ_GEN) and read_i64(o + 32) > 0 { write_i64(o + 32, read_i64(o + 32) - 1) }
+        }
+        let gen = read_i64(c + 16)
+        let h = read_i64(c + 8)
+        write_i64(c + 32, read_i64(c + 32) + 1)
+        write_i64(q + LINKQ_CONN, i)
+        write_i64(q + LINKQ_GEN, gen)
+        write_i64(q + LINKQ_SENT, link_ms())
+        let n = read_i64(q + LINKQ_LEN)
+        put16(buf, n)
+        kryos_mem_copy(buf + 2, q + LINKQ_QUERY, n)
+        lock_give(lock)
+        lock_take(read_i64(c + 24))
+        sent = kryos_tls_send(h, buf, n + 2) == n + 2
+        lock_give(read_i64(c + 24))
+        if not sent {
+            lock_take(lock)
+            link_conn_end(i, gen)
+            lock_give(lock)
+        }
+    }
+    free_bytes(buf, LINK_QUERY_MAX + 2)
+    return sent
+}
+
+// Starts a question (or joins one that is already open). Its number, or -1.
+@capabilities(ffi, net)
+fn link_q_start(msg: i64, n: i64) -> i64 {
+    if n > LINK_QUERY_MAX { return -1 }
+    let name = alloc(272)
+    let qend = dns_query_end(msg, n, name)
+    free_bytes(name, 272)
+    let wire = qend - 16
+    if qend < 0 or wire < 1 or wire > 255 { return -1 }
+    let key = alloc(264)
+    let klen = dns_key(msg, n, key)
+    let rnd = mem_new(8)
+    let lock = link_get(LINK_Q_LOCK)
+    lock_take(lock)
+    let used = link_get(LINK_Q_USED)
+    let mut free = -1
+    let mut same = -1
+    let mut i = 0
+    while i < used {
+        let q = link_q_at(i)
+        let state = read_i64(q + LINKQ_STATE)
+        if state == 0 {
+            if free < 0 { free = i }
+        } elif state != 3 and klen > 0 and read_i64(q + LINKQ_KLEN) == klen and mem_same(q + LINKQ_KEY, key, klen) {
+            same = i
+            break
+        }
+        i = i + 1
+    }
+    if same >= 0 {
+        let q = link_q_at(same)
+        write_i64(q + LINKQ_REFS, read_i64(q + LINKQ_REFS) + 1)
+        lock_give(lock)
+        free_bytes(key, 264)
+        free_bytes(rnd, 8)
+        return same
+    }
+    if free < 0 and used < LINK_Q_MAX {
+        free = used
+        link_set(LINK_Q_USED, used + 1)
+    }
+    // an id of our own, random and not in use
+    let mut id = -1
+    let mut tries = 0
+    while free >= 0 and id < 0 and tries < 20 and net_random(rnd, 2) {
+        tries = tries + 1
+        id = get16(rnd)
+        let mut k = 0
+        while k < used and id >= 0 {
+            let q = link_q_at(k)
+            if read_i64(q + LINKQ_STATE) != 0 and read_i64(q + LINKQ_ID) == id { id = -1 }
+            k = k + 1
+        }
+    }
+    if id >= 0 {
+        let q = link_q_at(free)
+        let event = read_i64(q + LINKQ_EVENT)
+        if event == 0 {
+            // stays for the next question in this place
+            write_i64(q + LINKQ_EVENT, call4(win_fn(72, "kernel32.dll", "CreateEventW"), 0, 1, 0, 0))
+        } else {
+            call1(win_fn(74, "kernel32.dll", "ResetEvent"), event)
+        }
+        write_i64(q + LINKQ_STATE, 1)
+        write_i64(q + LINKQ_REFS, 1)
+        write_i64(q + LINKQ_ID, id)
+        write_i64(q + LINKQ_CONN, -1)
+        // not 0: someone joining must not send it a second time
+        write_i64(q + LINKQ_SENT, link_ms())
+        write_i64(q + LINKQ_STARTED, link_ms())
+        write_i64(q + LINKQ_LEN, n)
+        write_i64(q + LINKQ_ANSWER, 0)
+        write_i64(q + LINKQ_KLEN, if klen > 0 { klen } else { 0 })
+        write_i64(q + LINKQ_WIRE, wire)
+        if klen > 0 { kryos_mem_copy(q + LINKQ_KEY, key, klen) }
+        let mut b = 0
+        while b < wire + 4 {
+            let mut c = get8(msg + 12 + b)
+            if b < wire and c >= 65 and c <= 90 { c = c + 32 }
+            put8(q + LINKQ_NAME + b, c)
+            b = b + 1
+        }
+        kryos_mem_copy(q + LINKQ_QUERY, msg, n)
+        put16(q + LINKQ_QUERY, id)
+    }
+    lock_give(lock)
+    free_bytes(key, 264)
+    free_bytes(rnd, 8)
+    if id < 0 { return -1 }
+    if not link_q_send(free) {
+        lock_take(lock)
+        if read_i64(link_q_at(free) + LINKQ_STATE) == 1 { link_q_end(link_q_at(free), 3) }
+        lock_give(lock)
+    }
+    return free
+}
+
+// Waits for the answer of question k and writes it for the asker's query msg
+// (its id, its spelling of the name). Repeats after 2 seconds, gives up after 6.
+// The length, or -1. Ends the asker's hold on the question.
+@capabilities(ffi, net)
+fn link_q_wait(k: i64, msg: i64, n: i64, out: i64, room: i64) -> i64 {
+    if k < 0 { return -1 }
+    let q = link_q_at(k)
+    let lock = link_get(LINK_Q_LOCK)
+    let wait = win_fn(75, "kernel32.dll", "WaitForSingleObject")
+    let mut r = -1
+    while true {
+        lock_take(lock)
+        let state = read_i64(q + LINKQ_STATE)
+        if state != 1 { break }
+        let now = link_ms()
+        let end = read_i64(q + LINKQ_STARTED) + 6000
+        if now >= end {
+            link_q_end(q, 3)
+            // nothing at all came on it since we asked: it is dead
+            let at = read_i64(q + LINKQ_CONN)
+            if at >= 0 and read_i64(link_conn_at(at) + 40) <= read_i64(q + LINKQ_STARTED) { link_conn_end(at, read_i64(q + LINKQ_GEN)) }
+            break
+        }
+        let again = read_i64(q + LINKQ_SENT) + 2000
+        if now >= again {
+            write_i64(q + LINKQ_SENT, now)
+            call1(win_fn(74, "kernel32.dll", "ResetEvent"), read_i64(q + LINKQ_EVENT))
+            lock_give(lock)
+            link_q_send(k)
+            continue
+        }
+        let ms = if again < end { again - now } else { end - now }
+        let event = read_i64(q + LINKQ_EVENT)
+        lock_give(lock)
+        call2(wait, event, ms)
+    }
+    // lock held
+    if read_i64(q + LINKQ_STATE) == 2 {
+        let m = read_i64(q + LINKQ_ALEN)
+        let qend = 16 + read_i64(q + LINKQ_WIRE)
+        if m <= room and qend <= m {
+            kryos_mem_copy(out, read_i64(q + LINKQ_ANSWER), m)
+            put16(out, get16(msg))
+            kryos_mem_copy(out + 12, msg + 12, qend - 12)
+            r = m
+        } elif qend <= room {
+            kryos_mem_copy(out, msg, qend)
+            put16(out + 2, get16(read_i64(q + LINKQ_ANSWER) + 2) | 512)
+            put16(out + 6, 0)
+            put32(out + 8, 0)
+            r = qend
+        }
+    }
+    let refs = read_i64(q + LINKQ_REFS) - 1
+    write_i64(q + LINKQ_REFS, refs)
+    if refs == 0 {
+        if read_i64(q + LINKQ_STATE) == 1 { link_q_end(q, 3) }
+        if read_i64(q + LINKQ_ANSWER) != 0 { free_bytes(read_i64(q + LINKQ_ANSWER), read_i64(q + LINKQ_ALEN)) }
+        write_i64(q + LINKQ_ANSWER, 0)
+        write_i64(q + LINKQ_STATE, 0)
+    }
+    lock_give(lock)
+    return r
+}
+
+// Lets go of a question without waiting for it.
+@capabilities(ffi, net)
+fn link_q_leave(k: i64) {
+    if k < 0 { return }
+    let q = link_q_at(k)
+    let lock = link_get(LINK_Q_LOCK)
+    lock_take(lock)
+    let refs = read_i64(q + LINKQ_REFS) - 1
+    write_i64(q + LINKQ_REFS, refs)
+    if refs == 0 {
+        if read_i64(q + LINKQ_STATE) == 1 { link_q_end(q, 3) }
+        if read_i64(q + LINKQ_ANSWER) != 0 { free_bytes(read_i64(q + LINKQ_ANSWER), read_i64(q + LINKQ_ALEN)) }
+        write_i64(q + LINKQ_ANSWER, 0)
+        write_i64(q + LINKQ_STATE, 0)
+    }
+    lock_give(lock)
+}
+
+// --- the cache, with the side of the tunnel each answer came from -------------
+
+// The hash of what makes two questions the same, or 0: never cached.
+@capabilities(ffi)
+fn link_key_hash(msg: i64, n: i64) -> i64 {
+    let key = alloc(264)
+    let size = dns_key(msg, n, key)
+    let mut h = 0
+    if size > 0 {
+        h = -3750763034362895579
+        let mut i = 0
+        while i < size {
+            h = wrapping_mul(h ^ get8(key + i), 1099511628211)
+            i = i + 1
+        }
+        if h == 0 { h = 1 }
+    }
+    free_bytes(key, 264)
+    return h
+}
+
+// The side as it is noted: what was kept before the name server was set again
+// counts for no side.
+@capabilities(ffi, net)
+fn link_side(side: i64) -> i64 { return side + link_get(LINK_KIND_GEN) * 4 }
+
+// Only an answer that came from this side. When a rule changed, what the other
+// side said is asked for again.
+@capabilities(ffi, net)
+fn link_cache_get(msg: i64, n: i64, out: i64, room: i64, side: i64) -> i64 {
+    let h = link_key_hash(msg, n)
+    if h == 0 { return 0 }
+    let at = link_get(LINK_KINDS) + (h & 4095) * 16
+    let lock = link_get(LINK_KIND_LOCK)
+    lock_take(lock)
+    let mut m = 0
+    if read_i64(at) == h and read_i64(at + 8) == link_side(side) { m = dns_cache_get(msg, n, out, room, link_ms() / 1000) }
+    lock_give(lock)
+    return m
+}
+
+// Would dns_cache_put keep this answer? The side is only noted when it does, or
+// an older answer of the other side would pass for this one.
+@capabilities(ffi)
+fn link_keeps(msg: i64, n: i64, answer: i64, m: i64) -> bool {
+    if m < 12 or m > 2048 or get16(answer) != get16(msg) { return false }
+    let flags = get16(answer + 2)
+    if (flags & 512) != 0 or ((flags & 15) != 0 and (flags & 15) != 3) { return false }
+    let name = alloc(272)
+    let asked = dns_query_end(msg, n, name)
+    let qend = dns_answer_end(answer, m, name)
+    free_bytes(name, 272)
+    return qend >= 0 and qend == asked and dns_life(answer, m, qend) > 0
+}
+
+// Keeps an answer and remembers its addresses under the name.
+@capabilities(ffi, net)
+fn link_remember(msg: i64, n: i64, out: i64, r: i64, side: i64) {
+    if r <= 0 { return }
+    let h = link_key_hash(msg, n)
+    if h != 0 and link_keeps(msg, n, out, r) {
+        let at = link_get(LINK_KINDS) + (h & 4095) * 16
+        let lock = link_get(LINK_KIND_LOCK)
+        lock_take(lock)
+        dns_cache_put(msg, n, out, r, link_ms() / 1000)
+        write_i64(at, h)
+        write_i64(at + 8, link_side(side))
+        lock_give(lock)
+    }
+    let code = get16(out + 2) & 15
+    if code == 0 { dns_learn(out, r, side == LINK_HOME) }
+}
+
+// --- names that are asked at home ---------------------------------------------
+
+// A name only the home network knows. name: lower case, no dot at the end.
+fn link_home(name: str) -> bool {
+    if not name.contains(".") { return true }
+    for end in [".lan", ".local", ".home", ".internal", ".home.arpa"] {
+        if name.ends_with(end) { return true }
+    }
+    let parts = name.split(".")
+    let n = len(parts)
+    if name.ends_with(".in-addr.arpa") {
+        // the address backwards: the label before "in-addr" is the first number
+        let first = parts[n - 3]
+        if first == "10" { return true }
+        if n < 4 { return false }
+        let second = parts[n - 4]
+        if first == "192" { return second == "168" }
+        if first == "169" { return second == "254" }
+        if first != "172" { return false }
+        for s in ["16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31"] {
+            if second == s { return true }
+        }
+        return false
+    }
+    // fc00::/7 and fe80::/10
+    for end in [".c.f.ip6.arpa", ".d.f.ip6.arpa", ".8.e.f.ip6.arpa", ".9.e.f.ip6.arpa", ".a.e.f.ip6.arpa", ".b.e.f.ip6.arpa"] {
+        if name.ends_with(end) { return true }
+    }
+    return false
+}
+
+// action: what the rules say about the name (2 is "direct").
+@capabilities(ffi, net)
+fn link_at_home(name: str, action: i64) -> bool {
+    if len(name) == 0 { return false }
+    if action == 2 { return true }
+    return link_get(LINK_LAN_DIRECT) == 1 and link_home(name)
+}
+
+// Never through the tunnel: it works while the tunnel is down and answers as
+// the home network does.
+@capabilities(ffi, net)
+fn link_ask_home(msg: i64, n: i64, out: i64, room: i64) -> i64 {
+    let hit = link_cache_get(msg, n, out, room, LINK_HOME)
+    if hit > 0 {
+        dns_learn(out, hit, true)
+        return hit
+    }
+    let r = around_ask(msg, n, out, room, 5000)
+    link_remember(msg, n, out, r, LINK_HOME)
+    return r
+}
+
+// From the cache (k = -2 and the answer in out) or started through the tunnel.
+@capabilities(ffi, net)
+fn link_begin(msg: i64, n: i64, out: i64, room: i64, hit_at: i64) -> i64 {
+    let c = link_cache_get(msg, n, out, room, LINK_TUNNEL)
+    write_i64(hit_at, c)
+    if c > 0 {
+        dns_learn(out, c, false)
+        return -1
+    }
+    return link_q_start(msg, n)
+}
+
+@capabilities(ffi, net)
+fn link_finish(k: i64, msg: i64, n: i64, out: i64, room: i64, hit: i64) -> i64 {
+    if hit > 0 { return hit }
+    let r = link_q_wait(k, msg, n, out, room)
+    link_remember(msg, n, out, r, LINK_TUNNEL)
+    return r
+}
+
+@capabilities(ffi, net)
+fn link_answer(msg: i64, n: i64, out: i64, room: i64) -> i64 {
+    let hit = mem_new(8)
+    let k = link_begin(msg, n, out, room, hit)
+    let r = link_finish(k, msg, n, out, room, read_i64(hit))
+    free_bytes(hit, 8)
+    return r
+}
+
+// An A question while addresses are generated: a name that has IPv6 gets an
+// empty answer, so the program uses IPv6. Both are asked at once.
+@capabilities(ffi, net)
+fn link_answer6(msg: i64, n: i64, qend: i64, out: i64, room: i64) -> i64 {
+    let six = alloc(n)
+    kryos_mem_copy(six, msg, n)
+    put16(six + qend - 4, 28)
+    let out6 = alloc(65536)
+    let hits = mem_new(16)
+    let k6 = link_begin(six, n, out6, 65536, hits)
+    let k = link_begin(msg, n, out, room, hits + 8)
+    let r6 = link_finish(k6, six, n, out6, 65536, read_i64(hits))
+    let mut r = 0
+    if r6 > 0 and dns_has6(out6, r6) {
+        link_q_leave(k)
+        r = dns_only6(msg, n, out)
+    } else {
+        r = link_finish(k, msg, n, out, room, read_i64(hits + 8))
+    }
+    free_bytes(hits, 16)
+    free_bytes(out6, 65536)
+    free_bytes(six, n)
+    return r
+}
+
+// Answers one DNS message. room: at least 512. The length of the answer; 0 only
+// when msg is not a question that can be answered at all.
+@capabilities(ffi, net)
+fn link_dns(msg: i64, n: i64, out: i64, room: i64) -> i64 {
+    if room < 512 { return 0 }
+    let (name, kind) = dns_question(msg, n)
+    if kind == 0 { return dns_failed(msg, n, out) }
+    let mut action = 1
+    if len(name) > 0 and is_valid(name) {
+        // a program asks for A, AAAA and more: what is stopped here counts once
+        let (a, why) = rule_decide_name(name, kind == 1)
+        action = a
+        if action == 3 { return dns_blocked(msg, n, out) }
+    }
+    // tells browsers to keep using the system's DNS
+    if name == "use-application-dns.net" {
+        let r = dns_failed(msg, n, out)
+        if r > 0 { put8(out + 3, (get8(out + 3) & 240) | 3) }
+        return r
+    }
+    let buf = alloc(272)
+    let qend = dns_query_end(msg, n, buf)
+    free_bytes(buf, 272)
+    // direct names keep their answers: their connections do not use the tunnel
+    let six = link_get(LINK_NO_SIX) == 0
+    let r = if is_valid(name) and link_at_home(name, action) {
+        link_ask_home(msg, n, out, room)
+    } elif kind == 28 and not six {
+        // an empty good answer at once: programs then use IPv4
+        dns_reply_head(msg, qend, out, 0)
+        qend
+    } elif kind == 1 and six and link_get(LINK_GENERATED) == 1 and not link_v6_bad(name) {
+        link_answer6(msg, n, qend, out, room)
+    } else {
+        link_answer(msg, n, out, room)
+    }
+    if r <= 0 { return dns_failed(msg, n, out) }
+    return r
+}
+
+// Off while the way out has no IPv6: a question for an IPv6 address of a name
+// that goes through the tunnel is answered "none" without asking. On at start.
+@capabilities(ffi, net)
+fn link_dns_six(on: bool) { link_set(LINK_NO_SIX, if on { 0 } else { 1 }) }
+
+// server: "server" (the server's own name server) or an address. Ends the open
+// DNS connections, so call it again after every change of server. lan_direct:
+// names of the home network are asked there.
+@capabilities(ffi, net)
+fn link_dns_set(server: str, generated: bool, lan_direct: bool) {
+    link_set(LINK_GENERATED, if generated { 1 } else { 0 })
+    link_set(LINK_LAN_DIRECT, if lan_direct { 1 } else { 0 })
+    link_put(LINK_DNS_SERVER, 80, if server == "server" { "" } else { server })
+    link_dns_close()
+    link_set(LINK_KIND_GEN, link_get(LINK_KIND_GEN) + 1)
+}
+
+@capabilities(ffi, net)
+fn link_dns_close() {
+    let lock = link_get(LINK_Q_LOCK)
+    lock_take(lock)
+    let mut i = 0
+    while i < LINK_CONN_MAX {
+        link_conn_end(i, read_i64(link_conn_at(i) + 16))
+        i = i + 1
+    }
+    link_set(LINK_FAILED_AT, 0)
+    lock_give(lock)
+}
+
+// The addresses of a name: IPv4 ones first. A direct name is asked at home,
+// every other through the tunnel. out: room for max addresses of 16 bytes. How
+// many there are.
+@capabilities(ffi, net)
+fn link_lookup(name: str, out: i64, max: i64) -> i64 {
+    if is_valid(name) {
+        let mut plain = name.to_lower()
+        if plain.ends_with(".") { plain = substr(plain, 0, len(plain) - 1) }
+        if len(plain) > 0 {
+            let (action, why) = rule_decide_name(plain, false)
+            if link_at_home(plain, action) { return around_resolve(plain, out, max) }
+        }
+    }
+    let q4 = mem_new(512)
+    let q6 = q4 + 256
+    let n4 = dns_query(q4, name, 1)
+    let n6 = dns_query(q6, name, 28)
+    let mut count = 0
+    if n4 > 0 and n6 > 0 {
+        let a4 = alloc(65536)
+        let a6 = alloc(65536)
+        let hits = mem_new(16)
+        let k4 = link_begin(q4, n4, a4, 65536, hits)
+        let k6 = link_begin(q6, n6, a6, 65536, hits + 8)
+        let r4 = link_finish(k4, q4, n4, a4, 65536, read_i64(hits))
+        let r6 = link_finish(k6, q6, n6, a6, 65536, read_i64(hits + 8))
+        count = nslook_records(a4, r4, 1, out, max, count)
+        count = nslook_records(a6, r6, 28, out, max, count)
+        free_bytes(hits, 16)
+        free_bytes(a4, 65536)
+        free_bytes(a6, 65536)
+    }
+    free_bytes(q4, 512)
+    return count
+}
+
+// --- the helper ---------------------------------------------------------------
+
+// Tests: start this program instead, without asking Windows.
+@capabilities(ffi, net)
+fn link_dry(path: str) { link_put(LINK_DRY, 1032, path) }
+
+@capabilities(ffi, net)
+fn link_helper() -> str {
+    let s = link_get(LINK_HELPER)
+    if s == LINK_ASKING { return "asking" }
+    if s == LINK_ON { return "on" }
+    if s == LINK_REFUSED { return "refused" }
+    return "off"
+}
+
+@capabilities(ffi, net)
+fn link_state() -> (str, str) {
+    let words = ["off", "up", "blocked", "failed"]
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    let word = link_get(LINK_WORD)
+    let says = text_get(LINK + LINK_SENTENCE)
+    lock_give(lock)
+    return (words[word], says)
+}
+
+@capabilities(ffi, net)
+fn link_note(word: i64, says: str) {
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    link_set(LINK_WORD, word)
+    text_put(LINK + LINK_SENTENCE, 1032, says)
+    link_set(LINK_STATE_SEQ, link_get(LINK_STATE_SEQ) + 1)
+    lock_give(lock)
+}
+
+// Starts the helper (Windows asks the user once). Comes back at once.
+@capabilities(ffi, process, net)
+fn link_ask(question: bool) {
+    if link_get(LINK_PORT) == 0 { return }
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    let state = link_get(LINK_HELPER)
+    let gen = link_get(LINK_ASK_GEN) + 1
+    let go = state != LINK_ASKING and state != LINK_ON
+    if go {
+        link_set(LINK_HELPER, LINK_ASKING)
+        link_set(LINK_ASK_GEN, gen)
+    }
+    // asking again takes back an earlier "bye" to a question still open
+    link_set(LINK_BYE, 0)
+    if link_get(LINK_TRIAL) == -1 { link_set(LINK_TRIAL, 0) }
+    // the sentence of an earlier ask says nothing about this one
+    if go { text_put(LINK + LINK_ASK_SAYS, 1032, "") }
+    lock_give(lock)
+    if go { spawn link_asker(gen, question) }
+}
+
+// The ask failed, unless a helper has connected meanwhile or another ask runs.
+@capabilities(ffi, net)
+fn link_refuse(gen: i64, says: str, owner: bool) {
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    let ours = link_get(LINK_HELPER) == LINK_ASKING and link_get(LINK_ASK_GEN) == gen
+    if ours {
+        text_put(LINK + LINK_ASK_SAYS, 1032, if owner { "" } else { says })
+        link_set(LINK_HELPER, LINK_REFUSED)
+    }
+    // one that connected and never spoke must not keep the next one out
+    let fd = link_get(LINK_FD)
+    if ours and fd >= 0 { tcp_close(fd) }
+    lock_give(lock)
+    if ours { link_note(0, says) }
+}
+
+// After "refused": "" when the user said no, else why the helper did not start.
+@capabilities(ffi, net)
+fn link_ask_says() -> str { return link_text(LINK_ASK_SAYS) }
+
+// helper_launch blocks while Windows asks, so it has its own thread.
+@capabilities(ffi, process, net)
+fn link_asker(gen: i64, question: bool) {
+    let port = link_get(LINK_PORT)
+    let dry = link_text(LINK_DRY)
+    let secret = link_text(LINK_HEX)
+    link_set(LINK_VIA, 0)
+    // the service first, without a question; when there is none, or Windows will
+    // not start it, the old way
+    if len(link_text(LINK_DRY_SERVICE)) > 0 or (len(dry) == 0 and service_state() == "ready") {
+        link_set(LINK_VIA, 1)
+        if link_service(gen, port, secret) {
+            link_wait_helper(gen, 0)
+            return
+        }
+        link_set(LINK_VIA, 0)
+    }
+    // knet's own idea, not the user's click: Windows must not ask
+    if not question and len(dry) == 0 {
+        link_refuse(gen, "knet's Windows service did not start. Turn knet on yourself, and choose Yes when Windows asks.", false)
+        return
+    }
+    let handle = if len(dry) > 0 {
+        win_start(dry, ["helper", to_string(port), secret]).handle
+    } else {
+        helper_launch(port, secret)
+    }
+    // only 0 from Windows means the user said no; a fault is not blamed on them
+    if handle <= 0 {
+        link_refuse(gen, "Windows could not start knet's helper. Restart the PC and try again.", len(dry) == 0 and handle == 0)
+        return
+    }
+    link_wait_helper(gen, handle)
+}
+
+// Tests in a machine that is much slower than a real one: every limit for the
+// helper is that many times longer.
+@capabilities(ffi, net)
+fn link_patience(times: i64) { link_set(LINK_PATIENCE, times) }
+
+@capabilities(ffi, net)
+fn link_long(ms: i64) -> i64 {
+    let times = link_get(LINK_PATIENCE)
+    return if times > 1 { ms * times } else { ms }
+}
+
+// Starts the service. One that still blocks for a knet that was ended runs
+// already: it is told where we are and connects by itself, so the block never
+// goes. True: it was started, or is connected.
+@capabilities(ffi, process, net)
+fn link_service(gen: i64, port: i64, secret: str) -> bool {
+    let key = link_service_key()
+    let until = link_ms() + link_long(8000)
+    let mut called = false
+    let mut r = link_service_start(port, secret)
+    while r == 2 and link_ms() < until and link_get(LINK_HELPER) == LINK_ASKING and link_get(LINK_ASK_GEN) == gen {
+        if not called { called = service_call(key, port, secret) }
+        sleep(200)
+        // or it was only the one of a moment ago, on its way out
+        if link_get(LINK_HELPER) == LINK_ASKING { r = link_service_start(port, secret) }
+    }
+    if called {
+        service_uncall(key)
+        // nothing else is kept there
+        if key == service_call_key() { win_reg_delete_tree(key) }
+    }
+    return r == 1 or link_get(LINK_HELPER) != LINK_ASKING or link_get(LINK_ASK_GEN) != gen
+}
+
+@capabilities(ffi, net)
+fn link_service_key() -> str {
+    let owner = link_text(LINK_DRY_SERVICE)
+    return if len(owner) > 0 { owner.split("|")[1] } else { service_call_key() }
+}
+
+// service_start; in tests an ordinary process of ours stands for the service, its
+// number noted where the service manager would know it.
+@capabilities(ffi, process, net)
+fn link_service_start(port: i64, secret: str) -> i64 {
+    let owner = link_text(LINK_DRY_SERVICE)
+    if len(owner) == 0 { return service_start(port, secret) }
+    if link_service_pid() != 0 { return 2 }
+    let child = win_start(wintun_own_exe(), ["service-dry", owner.split("|")[0], to_string(port), secret])
+    if child.handle == 0 { return 0 }
+    win_reg_set_num(link_service_key(), "pid", child.pid)
+    win_close(child.handle)
+    return 1
+}
+
+@capabilities(ffi, net)
+fn link_service_pid() -> i64 {
+    if len(link_text(LINK_DRY_SERVICE)) == 0 { return service_pid() }
+    let pid = win_reg_get_num(link_service_key(), "pid", 0)
+    return if pid != 0 and win_running(pid) and win_pid_path(pid) == wintun_own_exe() { pid } else { 0 }
+}
+
+// Waits for the helper that was started to connect. handle: its process, or 0
+// for the service, which only the service manager can be asked about. Closes it.
+@capabilities(ffi, process, net)
+fn link_wait_helper(gen: i64, handle: i64) {
+    // a virus scanner may hold a program that is new to it for many seconds
+    let until = link_ms() + link_long(60000)
+    while link_get(LINK_HELPER) == LINK_ASKING and link_get(LINK_ASK_GEN) == gen {
+        let ended = if handle == 0 {
+            sleep(100)
+            link_service_pid() == 0
+        } else {
+            win_wait(handle, 100)
+        }
+        if ended {
+            // it may have connected just before it ended
+            sleep(200)
+            link_refuse(gen, "The helper ended before it connected. Restart the PC and try again.", false)
+            break
+        }
+        if link_ms() >= until { link_refuse(gen, "The helper did not start within a minute. Restart the PC and try again.", false) }
+    }
+    if handle != 0 { win_close(handle) }
+}
+
+// Tests: the service's loop as an ordinary program of this owner. key: where in
+// the registry its number and our calls are left.
+@capabilities(ffi, net)
+fn link_dry_service(owner: str, key: str) { link_put(LINK_DRY_SERVICE, 200, owner + "|" + key) }
+
+// Reads what the helper says until its link ends.
+@capabilities(ffi, net)
+fn link_helper_read(fd: i64, buf: i64, len_at: i64) {
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    // one helper at a time: while one is connected every other one is closed
+    if link_get(LINK_FD) >= 0 {
+        lock_give(lock)
+        tcp_close(fd)
+        return
+    }
+    let gen = link_get(LINK_GEN) + 1
+    link_set(LINK_FD, fd)
+    link_set(LINK_GEN, gen)
+    link_set(LINK_WORDS, 0)
+    link_set(LINK_ANSWERS, 0)
+    lock_give(lock)
+    kryos_tcp_tune(fd, 5000, 30)
+    // no longer wanted by the time it came
+    if link_get(LINK_BYE) == 1 { helper_send(fd, "bye") }
+    while link_get(LINK_GEN) == gen {
+        let line = helper_line(fd, buf, len_at, 500)
+        if line == "X" { break }
+        if len(line) > 0 and is_valid(line) { link_heard(substr(line, 1, len(line)), gen) }
+    }
+    lock_take(lock)
+    let word = link_get(LINK_WORD)
+    // "refused" and its sentence stay
+    let refused = link_get(LINK_HELPER) == LINK_REFUSED
+    let asked = link_get(LINK_BYE) == 1
+    link_set(LINK_FD, -1)
+    if not refused { link_set(LINK_HELPER, LINK_OFF) }
+    if not asked and link_get(LINK_TRIAL) > 0 { link_set(LINK_TRIAL, -1) }
+    lock_give(lock)
+    if not refused {
+        if asked or word == 0 {
+            link_note(0, "The helper has ended.")
+        } else {
+            link_note(3, "The helper stopped. Turn knet on again; if the internet stays blocked, restart the PC.")
+        }
+    }
+    tcp_close(fd)
+}
+
+// Cuts to at most 1000 bytes without cutting a character in half.
+fn link_short(s: str) -> str {
+    if len(s) <= 1000 { return s }
+    let mut n = 1000
+    while n > 990 and not is_valid(substr(s, 0, n)) { n = n - 1 }
+    return substr(s, 0, n)
+}
+
+@capabilities(ffi, net)
+fn link_heard(line: str, gen: i64) {
+    if link_get(LINK_GEN) != gen { return }
+    if line.starts_with("addresses ") or line == "addresses" {
+        let lock = link_get(LINK_LOCK)
+        lock_take(lock)
+        text_put(LINK + LINK_ADDRESSES, 2736, if len(line) > 10 { substr(line, 10, len(line)) } else { "" })
+        link_set(LINK_ADDR_SEQ, link_get(LINK_ADDR_SEQ) + 1)
+        if link_get(LINK_ADDR_ASKED) == 0 { link_set(LINK_ADDR_NEWS, link_get(LINK_ADDR_NEWS) + 1) }
+        lock_give(lock)
+        return
+    }
+    if line == "done" or line.starts_with("done ") {
+        let lock = link_get(LINK_LOCK)
+        lock_take(lock)
+        // a "done" nobody waits for would be taken for the next word's
+        if link_get(LINK_ANSWERS) < link_get(LINK_WORDS) {
+            text_put(LINK + LINK_DONE, 1032, link_short(if len(line) > 5 { substr(line, 5, len(line)) } else { "" }))
+            link_set(LINK_ANSWERS, link_get(LINK_ANSWERS) + 1)
+        }
+        lock_give(lock)
+        return
+    }
+    // after "bye" the user has turned off; -1 stays until the next ask or up
+    if line.starts_with("trial ") and (link_get(LINK_BYE) == 1 or link_get(LINK_TRIAL) == -1) { return }
+    if line == "trial over" {
+        link_set(LINK_TRIAL, -1)
+        return
+    }
+    if line.starts_with("trial ") {
+        let seconds = helper_number(substr(line, 6, len(line)), 3600)
+        if seconds > 0 { link_set(LINK_TRIAL, link_ms() + seconds * 1000) }
+        if seconds == 0 and link_get(LINK_TRIAL) > 0 { link_set(LINK_TRIAL, 0) }
+        return
+    }
+    let words = ["off", "up", "blocked", "failed"]
+    let mut i = 0
+    while i < 4 {
+        let head = "state " + words[i]
+        if line == head or line.starts_with(head + " ") {
+            link_note(i, link_short(if len(line) > len(head) + 1 { substr(line, len(head) + 1, len(line)) } else { "" }))
+            // the first line says the helper is ready
+            if link_get(LINK_HELPER) != LINK_ON and link_get(LINK_BYE) == 0 { link_set(LINK_HELPER, LINK_ON) }
+            return
+        }
+        i = i + 1
+    }
+}
+
+// Sends one word. False when there is no helper.
+@capabilities(ffi, net)
+fn link_say(line: str) -> bool {
+    let fd = link_get(LINK_FD)
+    if fd < 0 or link_get(LINK_HELPER) != LINK_ON { return false }
+    return helper_send(fd, line)
+}
+
+// Sends a word and waits for its "done". The helper answers every word with one,
+// in order, so the answer to the n-th word is the n-th "done": one that comes
+// after its limit is never taken for the next one's. "" or the sentence.
+@capabilities(ffi, net)
+fn link_word(line: str, ms: i64) -> str {
+    let lock = link_get(LINK_WORD_LOCK)
+    let until = link_ms() + link_long(ms)
+    lock_take(lock)
+    while link_get(LINK_HELPER) == LINK_ASKING and link_ms() < until { sleep(20) }
+    let gen = link_get(LINK_GEN)
+    let mut r = ""
+    let number = link_get(LINK_WORDS) + 1
+    // counted before it is sent: the answer can be here before the send returns
+    link_set(LINK_WORDS, number)
+    if not link_say(line) {
+        link_set(LINK_WORDS, number - 1)
+        r = "knet's helper is not running. Turn knet on again."
+    } else {
+        while link_get(LINK_ANSWERS) < number {
+            if link_get(LINK_GEN) != gen or link_get(LINK_HELPER) != LINK_ON {
+                r = "The helper stopped before it answered. Turn knet on again; if the internet stays blocked, restart the PC."
+                break
+            }
+            if link_ms() >= until {
+                r = "The helper did not answer in time. Restart the PC if the internet does not work."
+                break
+            }
+            sleep(10)
+        }
+        if link_get(LINK_GEN) == gen and link_get(LINK_ANSWERS) >= number { r = link_text(LINK_DONE) }
+    }
+    lock_give(lock)
+    return r
+}
+
+// Everything through the tunnel, or, when it already is, the changes in place.
+// addrs: the server's addresses, 16 bytes each; count 0: this PC itself is
+// the way out. trial: goes back by itself after a minute without link_keep.
+// "" or a sentence. At most 60 seconds.
+@capabilities(ffi, net)
+fn link_up(addrs: i64, count: i64, port: i64, kill: bool, lan: bool, quic: bool, trial: bool) -> str {
+    if count < 0 or count > 8 or port < 1 or port > 65535 { return "The server's address is not usable. Pair with the server again." }
+    if link_get(LINK_TRIAL) == -1 { link_set(LINK_TRIAL, 0) }
+    let mut list = if count == 0 { "local" } else { "" }
+    let mut i = 0
+    while i < count {
+        if i > 0 { list = list + "," }
+        list = list + net_text(addrs + i * 16)
+        i = i + 1
+    }
+    let lock = link_get(LINK_LOCK)
+    lock_take(lock)
+    if count > 0 { mem_copy(LINK + LINK_SERVERS, addrs, count * 16) }
+    link_set(LINK_SERVER_COUNT, count)
+    lock_give(lock)
+    return link_word("up " + list + " " + to_string(port) + " " + link_bit(kill) + " " + link_bit(lan) + " " + link_bit(quic) + " " + link_bit(trial), 60000)
+}
+
+// The user wants it to stay. "" or a sentence.
+@capabilities(ffi, net)
+fn link_keep() -> str { return link_word("keep", 10000) }
+
+// Seconds left of the trial, at least 1 while it runs; 0 none; -1 it ran out (or
+// the helper went away during it), until the next link_ask or link_up.
+@capabilities(ffi, net)
+fn link_trial() -> i64 {
+    let end = link_get(LINK_TRIAL)
+    if end <= 0 { return end }
+    let left = (end - link_ms() + 999) / 1000
+    return if left < 1 { 1 } else { left }
+}
+
+// Grows when the helper reported another list of addresses without being asked.
+@capabilities(ffi, net)
+fn link_address_seq() -> i64 { return link_get(LINK_ADDR_NEWS) }
+
+fn link_bit(b: bool) -> str { return if b { "1" } else { "0" } }
+
+// Back to the normal connection; the helper stays. "" or a sentence.
+@capabilities(ffi, net)
+fn link_down() -> str {
+    link_dns_close()
+    if link_get(LINK_HELPER) == LINK_OFF or link_get(LINK_HELPER) == LINK_REFUSED {
+        let (word, says) = link_state()
+        return if word == "off" { "" } else { "The helper is not running. Restart the PC if the internet does not work." }
+    }
+    return link_word("down", 30000)
+}
+
+// The helper ends. While Windows still asks, it is told so when it arrives: the
+// state stays "asking", so no second question can be put on top of the first.
+@capabilities(ffi, net)
+fn link_bye() {
+    link_dns_close()
+    let lock = link_get(LINK_WORD_LOCK)
+    lock_take(lock)
+    link_set(LINK_BYE, 1)
+    if link_get(LINK_TRIAL) > 0 { link_set(LINK_TRIAL, 0) }
+    if link_say("bye") {
+        let until = link_ms() + link_long(10000)
+        while link_get(LINK_HELPER) == LINK_ON and link_ms() < until { sleep(10) }
+        // it did not go by itself
+        let fd = link_get(LINK_FD)
+        if fd >= 0 { tcp_close(fd) }
+        // or an ask right after this would think one is still there
+        while link_get(LINK_HELPER) == LINK_ON and link_ms() < until + 2000 { sleep(10) }
+    }
+    lock_give(lock)
+}
+
+// Asks for count (0 to 64) generated addresses on this PC's own network.
+// How many there are now; out: room for 64 addresses of 16 bytes.
+@capabilities(ffi, net)
+fn link_addresses(count: i64, out: i64) -> i64 {
+    let want = if count < 0 { 0 } elif count > 64 { 64 } else { count }
+    link_set(LINK_ADDR_ASKED, 1)
+    let seq = link_get(LINK_ADDR_SEQ)
+    let says = link_word("addresses " + to_string(want), 20000)
+    link_set(LINK_ADDR_ASKED, 0)
+    if says != "" or link_get(LINK_ADDR_SEQ) == seq { return 0 }
+    let mut n = 0
+    for a in link_text(LINK_ADDRESSES).split(",") {
+        if n < 64 and len(a) > 0 and net_parse(a, out + n * 16) { n = n + 1 }
+    }
+    return n
+}

@@ -1,0 +1,3995 @@
+diff --git a/compiler/Cargo.lock b/compiler/Cargo.lock
+index 24bea7e1d9641fdb69f6b985cd2302be6d7c4bd4..9c462686a3a49cb329941af178fffb9c7794fdae 100644
+--- a/compiler/Cargo.lock
++++ b/compiler/Cargo.lock
+@@ -3,15 +3,38 @@
+ version = 4
+ 
+ [[package]]
+-name = "ahash"
+-version = "0.8.12"
++name = "aead"
++version = "0.6.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
++checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
+ dependencies = [
+- "cfg-if",
+- "once_cell",
+- "version_check",
+- "zerocopy",
++ "crypto-common",
++ "inout",
++]
++
++[[package]]
++name = "aes"
++version = "0.9.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
++dependencies = [
++ "cipher",
++ "cpubits",
++ "cpufeatures",
++]
++
++[[package]]
++name = "aes-gcm"
++version = "0.11.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
++dependencies = [
++ "aead",
++ "aes",
++ "cipher",
++ "ctr",
++ "ctutils",
++ "ghash",
+ ]
+ 
+ [[package]]
+@@ -71,7 +94,7 @@ version = "1.1.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
+ dependencies = [
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -82,14 +105,14 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
+ dependencies = [
+  "anstyle",
+  "once_cell_polyfill",
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+ name = "anyhow"
+-version = "1.0.102"
++version = "1.0.103"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
++checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
+ 
+ [[package]]
+ name = "arbitrary"
+@@ -97,6 +120,45 @@ version = "1.4.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
+ 
++[[package]]
++name = "asn1-rs"
++version = "0.7.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8"
++dependencies = [
++ "asn1-rs-derive",
++ "asn1-rs-impl",
++ "displaydoc",
++ "nom",
++ "num-traits",
++ "rusticata-macros",
++ "thiserror",
++ "time",
++]
++
++[[package]]
++name = "asn1-rs-derive"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.117",
++ "synstructure",
++]
++
++[[package]]
++name = "asn1-rs-impl"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.117",
++]
++
+ [[package]]
+ name = "async-trait"
+ version = "0.1.89"
+@@ -105,7 +167,7 @@ checksum = "9035ad2d096bed7955a320ee7e2230574d28fd3c3a0f186cbea1ff3c7eed5dbb"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+@@ -149,6 +211,21 @@ version = "0.22.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+ 
++[[package]]
++name = "base64"
++version = "0.23.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
++
++[[package]]
++name = "bit-vec"
++version = "0.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
++dependencies = [
++ "serde",
++]
++
+ [[package]]
+ name = "bitflags"
+ version = "1.3.2"
+@@ -163,9 +240,9 @@ checksum = "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3"
+ 
+ [[package]]
+ name = "block-buffer"
+-version = "0.12.0"
++version = "0.12.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cdd35008169921d80bc60d3d0ab416eecb028c4cd653352907921d95084790be"
++checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
+ dependencies = [
+  "hybrid-array",
+ ]
+@@ -197,6 +274,15 @@ version = "0.3.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
+ 
++[[package]]
++name = "cbc"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
++dependencies = [
++ "cipher",
++]
++
+ [[package]]
+ name = "cc"
+ version = "1.2.62"
+@@ -265,6 +351,17 @@ dependencies = [
+  "half",
+ ]
+ 
++[[package]]
++name = "cipher"
++version = "0.5.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
++dependencies = [
++ "block-buffer",
++ "crypto-common",
++ "inout",
++]
++
+ [[package]]
+ name = "clap"
+ version = "4.6.1"
+@@ -296,7 +393,7 @@ dependencies = [
+  "heck",
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+@@ -357,6 +454,12 @@ version = "0.8.7"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+ 
++[[package]]
++name = "cpubits"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
++
+ [[package]]
+ name = "cpufeatures"
+ version = "0.3.0"
+@@ -570,9 +673,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "crossbeam-epoch"
+-version = "0.9.18"
++version = "0.9.20"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5b82ac4a3c2ca9c3460964f020e1402edd5753411d7737aa39c3714ad1b5420e"
++checksum = "2d6914041f254d6e9176c01941b21115dcfb7089e55135a35411081bd106ef3f"
+ dependencies = [
+  "crossbeam-utils",
+ ]
+@@ -616,22 +719,57 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+ 
+ [[package]]
+ name = "crypto-common"
+-version = "0.2.1"
++version = "0.2.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "77727bb15fa921304124b128af125e7e3b968275d1b108b379190264f4423710"
++checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+ dependencies = [
+  "hybrid-array",
+ ]
+ 
++[[package]]
++name = "ctr"
++version = "0.10.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
++dependencies = [
++ "cipher",
++]
++
+ [[package]]
+ name = "ctutils"
+-version = "0.4.2"
++version = "0.4.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
++checksum = "12218662ccac37d9714f2191252553d67585b97df8c839cbe49e0bde278dc865"
+ dependencies = [
+  "cmov",
+ ]
+ 
++[[package]]
++name = "data-encoding"
++version = "2.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "759826d540d3707afbe81a6bf65c19d99a57c83859d0b79679db04f0513c2a92"
++
++[[package]]
++name = "der-parser"
++version = "10.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
++dependencies = [
++ "asn1-rs",
++ "displaydoc",
++ "nom",
++ "num-bigint",
++ "num-traits",
++ "rusticata-macros",
++]
++
++[[package]]
++name = "deranged"
++version = "0.5.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
++
+ [[package]]
+ name = "digest"
+ version = "0.11.3"
+@@ -652,7 +790,18 @@ checksum = "97369cbbc041bc366949bc74d34658d6cda5621039731c6310521892a3a20ae0"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
++]
++
++[[package]]
++name = "dlmalloc"
++version = "0.2.14"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "windows-sys 0.59.0",
+ ]
+ 
+ [[package]]
+@@ -726,7 +875,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0ce92ff622d6dadf7349484f42c93271a0d49b7cc4d466a936405bacbe10aa78"
+ dependencies = [
+  "cfg-if",
+- "rustix 1.1.4",
++ "rustix 1.1.6",
+  "windows-sys 0.59.0",
+ ]
+ 
+@@ -748,6 +897,12 @@ version = "0.1.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
+ 
++[[package]]
++name = "foldhash"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
++
+ [[package]]
+ name = "foreign-types"
+ version = "0.3.2"
+@@ -765,9 +920,9 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
+ 
+ [[package]]
+ name = "form_urlencoded"
+-version = "1.2.2"
++version = "1.2.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
++checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
+ dependencies = [
+  "percent-encoding",
+ ]
+@@ -868,6 +1023,15 @@ dependencies = [
+  "wasm-bindgen",
+ ]
+ 
++[[package]]
++name = "ghash"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
++dependencies = [
++ "polyval",
++]
++
+ [[package]]
+ name = "gimli"
+ version = "0.31.1"
+@@ -881,9 +1045,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "h2"
+-version = "0.4.14"
++version = "0.4.16"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "171fefbc92fe4a4de27e0698d6a5b392d6a0e333506bc49133760b3bcf948733"
++checksum = "a9f37a958b41b3b19ee2707c06439c0e9e547e847223eb791ecb0cb821c65e27"
+ dependencies = [
+  "atomic-waker",
+  "bytes",
+@@ -914,9 +1078,6 @@ name = "hashbrown"
+ version = "0.14.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
+-dependencies = [
+- "ahash",
+-]
+ 
+ [[package]]
+ name = "hashbrown"
+@@ -924,7 +1085,7 @@ version = "0.15.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
+ dependencies = [
+- "foldhash",
++ "foldhash 0.1.5",
+  "serde",
+ ]
+ 
+@@ -933,14 +1094,17 @@ name = "hashbrown"
+ version = "0.17.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
++dependencies = [
++ "foldhash 0.2.0",
++]
+ 
+ [[package]]
+ name = "hashlink"
+-version = "0.9.1"
++version = "0.12.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6ba4ff7128dee98c7dc9794b6a411377e1404dba1c97deb8d1a55297bd25d8af"
++checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+ dependencies = [
+- "hashbrown 0.14.5",
++ "hashbrown 0.17.1",
+ ]
+ 
+ [[package]]
+@@ -1055,7 +1219,7 @@ dependencies = [
+  "tokio",
+  "tokio-rustls",
+  "tower-service",
+- "webpki-roots 1.0.7",
++ "webpki-roots 1.0.10",
+ ]
+ 
+ [[package]]
+@@ -1064,7 +1228,7 @@ version = "0.1.20"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "96547c2556ec9d12fb1578c4eaf448b04993e7fb79cbaad930a656880a6bdfa0"
+ dependencies = [
+- "base64",
++ "base64 0.22.1",
+  "bytes",
+  "futures-channel",
+  "futures-util",
+@@ -1202,6 +1366,15 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "inout"
++version = "0.2.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
++dependencies = [
++ "hybrid-array",
++]
++
+ [[package]]
+ name = "ipnet"
+ version = "2.12.0"
+@@ -1465,6 +1638,7 @@ dependencies = [
+ name = "kryos-rt"
+ version = "1.4.1"
+ dependencies = [
++ "dlmalloc",
+  "mimalloc",
+ ]
+ 
+@@ -1472,12 +1646,17 @@ dependencies = [
+ name = "kryos-stdlib-native"
+ version = "1.4.1"
+ dependencies = [
+- "base64",
++ "aes",
++ "aes-gcm",
++ "base64 0.22.1",
++ "cbc",
+  "crossterm",
++ "ctr",
+  "kryos-rt",
+  "native-tls",
+  "postgres",
+  "postgres-native-tls",
++ "rcgen",
+  "regex",
+  "reqwest",
+  "ring",
+@@ -1485,6 +1664,9 @@ dependencies = [
+  "rustls",
+  "rustls-pemfile",
+  "rustls-pki-types",
++ "rustls-webpki",
++ "socket2",
++ "time",
+  "webpki-roots 0.26.11",
+ ]
+ 
+@@ -1508,6 +1690,12 @@ dependencies = [
+  "kryos-errors",
+ ]
+ 
++[[package]]
++name = "lazy_static"
++version = "1.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
++
+ [[package]]
+ name = "leb128"
+ version = "0.2.6"
+@@ -1546,12 +1734,13 @@ dependencies = [
+ 
+ [[package]]
+ name = "libsqlite3-sys"
+-version = "0.28.0"
++version = "0.41.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0c10584274047cb335c23d3e61bcef8e323adae7c5c8c760540f73610177fc3f"
++checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
+ dependencies = [
+  "cc",
+  "pkg-config",
++ "sqlite-wasm-rs",
+  "vcpkg",
+ ]
+ 
+@@ -1628,6 +1817,12 @@ dependencies = [
+  "libmimalloc-sys",
+ ]
+ 
++[[package]]
++name = "minimal-lexical"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
++
+ [[package]]
+ name = "mio"
+ version = "1.2.0"
+@@ -1678,6 +1873,41 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "nom"
++version = "7.1.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
++dependencies = [
++ "memchr",
++ "minimal-lexical",
++]
++
++[[package]]
++name = "num-bigint"
++version = "0.4.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
++dependencies = [
++ "num-integer",
++ "num-traits",
++]
++
++[[package]]
++name = "num-conv"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
++
++[[package]]
++name = "num-integer"
++version = "0.1.47"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
++dependencies = [
++ "num-traits",
++]
++
+ [[package]]
+ name = "num-traits"
+ version = "0.2.19"
+@@ -1717,6 +1947,15 @@ dependencies = [
+  "memchr",
+ ]
+ 
++[[package]]
++name = "oid-registry"
++version = "0.8.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
++dependencies = [
++ "asn1-rs",
++]
++
+ [[package]]
+ name = "once_cell"
+ version = "1.21.4"
+@@ -1757,7 +1996,7 @@ checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+@@ -1801,6 +2040,16 @@ dependencies = [
+  "windows-link",
+ ]
+ 
++[[package]]
++name = "pem"
++version = "4.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
++dependencies = [
++ "base64 0.23.1",
++ "serde_core",
++]
++
+ [[package]]
+ name = "percent-encoding"
+ version = "2.3.2"
+@@ -1866,6 +2115,17 @@ dependencies = [
+  "plotters-backend",
+ ]
+ 
++[[package]]
++name = "polyval"
++version = "0.7.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
++dependencies = [
++ "cpubits",
++ "cpufeatures",
++ "universal-hash",
++]
++
+ [[package]]
+ name = "postgres"
+ version = "0.19.13"
+@@ -1898,7 +2158,7 @@ version = "0.6.12"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "08808e3c483c46e999108051c78334f473d5adb59d78bb80a1268c7e6aa6c514"
+ dependencies = [
+- "base64",
++ "base64 0.22.1",
+  "byteorder",
+  "bytes",
+  "fallible-iterator 0.2.0",
+@@ -1930,6 +2190,12 @@ dependencies = [
+  "zerovec",
+ ]
+ 
++[[package]]
++name = "powerfmt"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
++
+ [[package]]
+ name = "prettyplease"
+ version = "0.2.37"
+@@ -1937,7 +2203,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+ dependencies = [
+  "proc-macro2",
+- "syn",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+@@ -1971,9 +2237,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "quinn-proto"
+-version = "0.11.16"
++version = "0.11.19"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2f4bfc015262b9df63c8845072ce59068853ff5872180c2ce2f13038b970e560"
++checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
+ dependencies = [
+  "bytes",
+  "getrandom 0.4.2",
+@@ -1993,16 +2259,16 @@ dependencies = [
+ 
+ [[package]]
+ name = "quinn-udp"
+-version = "0.5.14"
++version = "0.5.16"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "addec6a0dcad8a8d96a771f815f0eaf55f9d1805756410b39f5fa81332574cbd"
++checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
+ dependencies = [
+  "cfg_aliases 0.2.1",
+  "libc",
+  "once_cell",
+  "socket2",
+  "tracing",
+- "windows-sys 0.60.2",
++ "windows-sys 0.59.0",
+ ]
+ 
+ [[package]]
+@@ -2082,6 +2348,20 @@ dependencies = [
+  "crossbeam-utils",
+ ]
+ 
++[[package]]
++name = "rcgen"
++version = "0.14.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
++dependencies = [
++ "pem",
++ "ring",
++ "rustls-pki-types",
++ "time",
++ "x509-parser",
++ "yasna",
++]
++
+ [[package]]
+ name = "redox_syscall"
+ version = "0.5.18"
+@@ -2152,7 +2432,7 @@ version = "0.12.28"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
+ dependencies = [
+- "base64",
++ "base64 0.22.1",
+  "bytes",
+  "futures-channel",
+  "futures-core",
+@@ -2184,7 +2464,7 @@ dependencies = [
+  "wasm-bindgen",
+  "wasm-bindgen-futures",
+  "web-sys",
+- "webpki-roots 1.0.7",
++ "webpki-roots 1.0.10",
+ ]
+ 
+ [[package]]
+@@ -2201,11 +2481,20 @@ dependencies = [
+  "windows-sys 0.52.0",
+ ]
+ 
++[[package]]
++name = "rsqlite-vfs"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
++dependencies = [
++ "thiserror",
++]
++
+ [[package]]
+ name = "rusqlite"
+-version = "0.31.0"
++version = "0.44.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b838eba278d213a8beaf485bd313fd580ca4505a00d5871caeb1457c55322cae"
++checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
+ dependencies = [
+  "bitflags 2.11.1",
+  "fallible-iterator 0.3.0",
+@@ -2221,6 +2510,15 @@ version = "2.1.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "94300abf3f1ae2e2b8ffb7b58043de3d399c73fa6f4b73826402a5c457614dbe"
+ 
++[[package]]
++name = "rusticata-macros"
++version = "4.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
++dependencies = [
++ "nom",
++]
++
+ [[package]]
+ name = "rustix"
+ version = "0.38.44"
+@@ -2236,9 +2534,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "rustix"
+-version = "1.1.4"
++version = "1.1.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
++checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+ dependencies = [
+  "bitflags 2.11.1",
+  "errno",
+@@ -2284,9 +2582,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "rustls-webpki"
+-version = "0.103.15"
++version = "0.103.16"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
++checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
+ dependencies = [
+  "aws-lc-rs",
+  "ring",
+@@ -2408,14 +2706,14 @@ checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+ name = "serde_json"
+-version = "1.0.149"
++version = "1.0.157"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+ dependencies = [
+  "itoa",
+  "memchr",
+@@ -2518,7 +2816,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
+ dependencies = [
+  "libc",
+- "windows-sys 0.60.2",
++ "windows-sys 0.61.2",
++]
++
++[[package]]
++name = "sqlite-wasm-rs"
++version = "0.7.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
++dependencies = [
++ "cc",
++ "rsqlite-vfs",
+ ]
+ 
+ [[package]]
+@@ -2561,6 +2869,17 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
++[[package]]
++name = "syn"
++version = "3.0.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6748d478e5cb88a3b8c8c10c8fc0923473780cb4dd5daab8a4218d868aa75347"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "unicode-ident",
++]
++
+ [[package]]
+ name = "sync_wrapper"
+ version = "1.0.2"
+@@ -2578,7 +2897,7 @@ checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+@@ -2596,28 +2915,59 @@ dependencies = [
+  "fastrand",
+  "getrandom 0.4.2",
+  "once_cell",
+- "rustix 1.1.4",
++ "rustix 1.1.6",
+  "windows-sys 0.59.0",
+ ]
+ 
+ [[package]]
+ name = "thiserror"
+-version = "2.0.18"
++version = "2.0.30"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4288b5bcbc7920c07a1149a35cf9590a2aa808e0bc1eafaade0b80947865fbc4"
++checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
+ dependencies = [
+  "thiserror-impl",
+ ]
+ 
+ [[package]]
+ name = "thiserror-impl"
+-version = "2.0.18"
++version = "2.0.30"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ebc4ee7f67670e9b64d05fa4253e753e016c6c95ff35b89b7941d6b856dec1d5"
++checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 3.0.15",
++ "unicode-ident",
++]
++
++[[package]]
++name = "time"
++version = "0.3.55"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
++dependencies = [
++ "deranged",
++ "num-conv",
++ "powerfmt",
++ "serde_core",
++ "time-core",
++ "time-macros",
++]
++
++[[package]]
++name = "time-core"
++version = "0.1.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
++
++[[package]]
++name = "time-macros"
++version = "0.2.32"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
++dependencies = [
++ "num-conv",
++ "time-core",
+ ]
+ 
+ [[package]]
+@@ -2657,9 +3007,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
+ 
+ [[package]]
+ name = "tokio"
+-version = "1.52.3"
++version = "1.53.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
++checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
+ dependencies = [
+  "bytes",
+  "libc",
+@@ -2890,6 +3240,16 @@ version = "0.2.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+ 
++[[package]]
++name = "universal-hash"
++version = "0.6.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
++dependencies = [
++ "crypto-common",
++ "ctutils",
++]
++
+ [[package]]
+ name = "untrusted"
+ version = "0.9.0"
+@@ -2898,9 +3258,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+ 
+ [[package]]
+ name = "url"
+-version = "2.5.8"
++version = "2.5.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
++checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
+ dependencies = [
+  "form_urlencoded",
+  "idna",
+@@ -2926,12 +3286,6 @@ version = "0.2.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+ 
+-[[package]]
+-name = "version_check"
+-version = "0.9.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+-
+ [[package]]
+ name = "walkdir"
+ version = "2.5.0"
+@@ -3035,7 +3389,7 @@ dependencies = [
+  "bumpalo",
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+  "wasm-bindgen-shared",
+ ]
+ 
+@@ -3143,14 +3497,14 @@ version = "0.26.11"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+ dependencies = [
+- "webpki-roots 1.0.7",
++ "webpki-roots 1.0.10",
+ ]
+ 
+ [[package]]
+ name = "webpki-roots"
+-version = "1.0.7"
++version = "1.0.10"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "52f5ee44c96cf55f1b349600768e3ece3a8f26010c05265ab73f945bb1a2eb9d"
++checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
+ dependencies = [
+  "rustls-pki-types",
+ ]
+@@ -3211,7 +3565,7 @@ version = "0.52.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+ dependencies = [
+- "windows-targets 0.52.6",
++ "windows-targets",
+ ]
+ 
+ [[package]]
+@@ -3220,16 +3574,7 @@ version = "0.59.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
+ dependencies = [
+- "windows-targets 0.52.6",
+-]
+-
+-[[package]]
+-name = "windows-sys"
+-version = "0.60.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f2f500e4d28234f72040990ec9d39e3a6b950f9f22d3dba18416c35882612bcb"
+-dependencies = [
+- "windows-targets 0.53.5",
++ "windows-targets",
+ ]
+ 
+ [[package]]
+@@ -3247,31 +3592,14 @@ version = "0.52.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
+ dependencies = [
+- "windows_aarch64_gnullvm 0.52.6",
+- "windows_aarch64_msvc 0.52.6",
+- "windows_i686_gnu 0.52.6",
+- "windows_i686_gnullvm 0.52.6",
+- "windows_i686_msvc 0.52.6",
+- "windows_x86_64_gnu 0.52.6",
+- "windows_x86_64_gnullvm 0.52.6",
+- "windows_x86_64_msvc 0.52.6",
+-]
+-
+-[[package]]
+-name = "windows-targets"
+-version = "0.53.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4945f9f551b88e0d65f3db0bc25c33b8acea4d9e41163edf90dcd0b19f9069f3"
+-dependencies = [
+- "windows-link",
+- "windows_aarch64_gnullvm 0.53.1",
+- "windows_aarch64_msvc 0.53.1",
+- "windows_i686_gnu 0.53.1",
+- "windows_i686_gnullvm 0.53.1",
+- "windows_i686_msvc 0.53.1",
+- "windows_x86_64_gnu 0.53.1",
+- "windows_x86_64_gnullvm 0.53.1",
+- "windows_x86_64_msvc 0.53.1",
++ "windows_aarch64_gnullvm",
++ "windows_aarch64_msvc",
++ "windows_i686_gnu",
++ "windows_i686_gnullvm",
++ "windows_i686_msvc",
++ "windows_x86_64_gnu",
++ "windows_x86_64_gnullvm",
++ "windows_x86_64_msvc",
+ ]
+ 
+ [[package]]
+@@ -3280,96 +3608,48 @@ version = "0.52.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
+ 
+-[[package]]
+-name = "windows_aarch64_gnullvm"
+-version = "0.53.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a9d8416fa8b42f5c947f8482c43e7d89e73a173cead56d044f6a56104a6d1b53"
+-
+ [[package]]
+ name = "windows_aarch64_msvc"
+ version = "0.52.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
+ 
+-[[package]]
+-name = "windows_aarch64_msvc"
+-version = "0.53.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b9d782e804c2f632e395708e99a94275910eb9100b2114651e04744e9b125006"
+-
+ [[package]]
+ name = "windows_i686_gnu"
+ version = "0.52.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b"
+ 
+-[[package]]
+-name = "windows_i686_gnu"
+-version = "0.53.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "960e6da069d81e09becb0ca57a65220ddff016ff2d6af6a223cf372a506593a3"
+-
+ [[package]]
+ name = "windows_i686_gnullvm"
+ version = "0.52.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
+ 
+-[[package]]
+-name = "windows_i686_gnullvm"
+-version = "0.53.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "fa7359d10048f68ab8b09fa71c3daccfb0e9b559aed648a8f95469c27057180c"
+-
+ [[package]]
+ name = "windows_i686_msvc"
+ version = "0.52.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
+ 
+-[[package]]
+-name = "windows_i686_msvc"
+-version = "0.53.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1e7ac75179f18232fe9c285163565a57ef8d3c89254a30685b57d83a38d326c2"
+-
+ [[package]]
+ name = "windows_x86_64_gnu"
+ version = "0.52.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
+ 
+-[[package]]
+-name = "windows_x86_64_gnu"
+-version = "0.53.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "9c3842cdd74a865a8066ab39c8a7a473c0778a3f29370b5fd6b4b9aa7df4a499"
+-
+ [[package]]
+ name = "windows_x86_64_gnullvm"
+ version = "0.52.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
+ 
+-[[package]]
+-name = "windows_x86_64_gnullvm"
+-version = "0.53.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0ffa179e2d07eee8ad8f57493436566c7cc30ac536a3379fdf008f47f6bb7ae1"
+-
+ [[package]]
+ name = "windows_x86_64_msvc"
+ version = "0.52.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+ 
+-[[package]]
+-name = "windows_x86_64_msvc"
+-version = "0.53.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
+-
+ [[package]]
+ name = "winnow"
+ version = "0.7.15"
+@@ -3415,7 +3695,7 @@ dependencies = [
+  "heck",
+  "indexmap",
+  "prettyplease",
+- "syn",
++ "syn 2.0.117",
+  "wasm-metadata",
+  "wit-bindgen-core",
+  "wit-component",
+@@ -3431,7 +3711,7 @@ dependencies = [
+  "prettyplease",
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+  "wit-bindgen-core",
+  "wit-bindgen-rust",
+ ]
+@@ -3479,6 +3759,34 @@ version = "0.6.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
+ 
++[[package]]
++name = "x509-parser"
++version = "0.18.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
++dependencies = [
++ "asn1-rs",
++ "data-encoding",
++ "der-parser",
++ "lazy_static",
++ "nom",
++ "oid-registry",
++ "ring",
++ "rusticata-macros",
++ "thiserror",
++ "time",
++]
++
++[[package]]
++name = "yasna"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
++dependencies = [
++ "bit-vec",
++ "time",
++]
++
+ [[package]]
+ name = "yoke"
+ version = "0.8.2"
+@@ -3498,7 +3806,7 @@ checksum = "de844c262c8848816172cef550288e7dc6c7b7814b4ee56b3e1553f275f1858e"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+  "synstructure",
+ ]
+ 
+@@ -3519,7 +3827,7 @@ checksum = "70e3cd084b1788766f53af483dd21f93881ff30d7320490ec3ef7526d203bad4"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+@@ -3539,7 +3847,7 @@ checksum = "11532158c46691caf0f2593ea8358fed6bbf68a0315e80aae9bd41fbade684a1"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+  "synstructure",
+ ]
+ 
+@@ -3579,7 +3887,7 @@ checksum = "625dc425cab0dca6dc3c3319506e6593dcb08a9f387ea3b284dbd52a92c40555"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn",
++ "syn 2.0.117",
+ ]
+ 
+ [[package]]
+diff --git a/compiler/Cargo.toml b/compiler/Cargo.toml
+index ac2a43a2fcdf00ec93116e3d509b4b15b7934c9f..b567d65e4b14f90ade94f3388a4a02b0b10d2fd9 100644
+--- a/compiler/Cargo.toml
++++ b/compiler/Cargo.toml
+@@ -73,7 +73,7 @@ ring = "0.17"
+ regex = "1"
+ crossterm = "0.28"
+ toml = "0.8"
+-rusqlite = { version = "0.31", features = ["bundled"] }
++rusqlite = { version = "0.44", features = ["bundled"] }
+ rustls = { version = "0.23", features = ["ring"] }
+ rustls-pemfile = "2"
+ rustls-pki-types = "1"
+diff --git a/compiler/crates/kryos-capabilities/src/native_symbols.rs b/compiler/crates/kryos-capabilities/src/native_symbols.rs
+index 9e6f3d4338e30c12560a9c6418547158165154fe..734bb1f67c5ff0320d48eb7ac1c1949ec14311b4 100644
+--- a/compiler/crates/kryos-capabilities/src/native_symbols.rs
++++ b/compiler/crates/kryos-capabilities/src/native_symbols.rs
+@@ -60,6 +60,42 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
+     ("free_bytes", Capability::Ffi),
+     ("realloc", Capability::Ffi),
+     ("str_to_ptr", Capability::Ffi),
++    // Raw pointers, a file read and a connection: only `ffi` covers all three.
++    ("tls_connect_ca", Capability::Ffi),
++    // knet: bulk memory, atomics, calls with many arguments, and natives that
++    // read and write caller-supplied addresses
++    ("mem_copy", Capability::Ffi),
++    ("mem_zero", Capability::Ffi),
++    ("mem_add64", Capability::Ffi),
++    ("mem_cas64", Capability::Ffi),
++    ("inet_sum", Capability::Ffi),
++    ("ffi_calln", Capability::Ffi),
++    ("ffi_last_error", Capability::Ffi),
++    ("net_parse_ip", Capability::Ffi),
++    ("net_ip_text", Capability::Ffi),
++    ("hmac_sha256_raw", Capability::Ffi),
++    ("tls_identity", Capability::Ffi),
++    ("tls_fingerprint", Capability::Ffi),
++    ("tls_server_config13", Capability::Ffi),
++    ("msgwin_open", Capability::Ffi),
++    ("msgwin_next", Capability::Ffi),
++    ("net_resolve", Capability::NetTcp),
++    ("tcp_connect_addr", Capability::NetTcp),
++    ("tcp_listen_addr", Capability::NetTcp),
++    ("tcp_names", Capability::NetTcp),
++    ("tcp_recv_within", Capability::NetTcp),
++    ("tcp_finish", Capability::NetTcp),
++    ("tcp_tune", Capability::NetTcp),
++    ("tls_connect_pin", Capability::NetTcp),
++    ("tls_wrap", Capability::NetTcp),
++    ("tls_accept_within", Capability::NetTcp),
++    ("tls_recv_within", Capability::NetTcp),
++    ("tls_finish", Capability::NetTcp),
++    ("tls_tune", Capability::NetTcp),
++    ("udp_open", Capability::NetTcp),
++    ("udp_send", Capability::NetTcp),
++    ("udp_recv", Capability::NetTcp),
++    ("udp_close", Capability::NetTcp),
+     // ffi: ARC / struct refcount and drop-hook natives that act on a caller-supplied address
+     // (the ARC ALLOCATORS arc_alloc / arc_alloc_i64 are ambient, see AMBIENT_NATIVES)
+     ("arc_ref_count", Capability::Ffi),
+@@ -301,7 +337,7 @@ pub const USER_EXTERN_AMBIENT_NATIVES: &[&str] = &[
+     "budget_push", "budget_push_usd", "budget_pop_to", "budget_active", "budget_try_call",
+     "budget_charge_tokens", "budget_remaining_tokens", "budget_remaining_calls",
+     "budget_charge_usd_micros", "budget_remaining_usd_micros",
+-    "time_now_millis", "process_argc",
++    "time_now_millis", "time_steady_millis", "process_argc",
+ ];
+ 
+ pub const AMBIENT_NATIVES: &[&str] = &[
+@@ -416,6 +452,7 @@ pub const AMBIENT_NATIVES: &[&str] = &[
+     "builtin_time_now", "sleep", "sleep_ms", "time_day_utc", "time_format_rfc3339_utc",
+     "time_from_ymdhms_utc", "time_hour_utc", "time_minute_utc", "time_month_utc",
+     "time_now_millis", "time_now_nanos", "time_now_secs", "time_second_utc", "time_sleep_millis",
++    "time_steady_millis",
+     "time_weekday_utc", "time_year_utc",
+ ];
+ 
+diff --git a/compiler/crates/kryos-cli/src/commands/build.rs b/compiler/crates/kryos-cli/src/commands/build.rs
+index 3044f51e58c18e1bcb80a27e387cc3763388c6bf..9d677bf294927b0675d30eb38aa23fec79a5de71 100644
+--- a/compiler/crates/kryos-cli/src/commands/build.rs
++++ b/compiler/crates/kryos-cli/src/commands/build.rs
+@@ -81,14 +81,15 @@ pub fn execute(
+         None
+     };
+ 
+-    // Warn if cross-compile was requested in debug mode — Cranelift only
+-    // targets the host. Tell the user to add --release for LLVM cross.
+-    if target.is_some() && matches!(mode, BuildMode::Debug) && resolved_target != host_target_triple() {
+-        eprintln!(
+-            "warning: --target={resolved_target} requires --release (LLVM backend). \
+-             Cranelift only produces code for the host. Add --release to cross-compile."
+-        );
+-    }
++    // Cranelift cross-compiles between systems of one architecture (the host's).
++    let cross = target.is_some() && resolved_target != host_target_triple();
++    let cranelift = || -> Box<dyn Backend> {
++        if cross {
++            Box::new(kryos_codegen_cranelift::CraneliftBackend::for_target(&resolved_target))
++        } else {
++            Box::new(kryos_codegen_cranelift::CraneliftBackend::new())
++        }
++    };
+ 
+     // Instantiate the appropriate codegen backend.
+     //
+@@ -108,14 +109,14 @@ pub fn execute(
+                 source_file_path: source_file_path.clone(),
+             },
+         )),
+-        Some("cranelift") => Box::new(kryos_codegen_cranelift::CraneliftBackend::new()),
++        Some("cranelift") => cranelift(),
+         Some(other) => {
+             return Err(format!(
+                 "unknown --backend `{other}`. Valid values: cranelift, llvm, wasm"
+             ));
+         }
+         None => match mode {
+-            BuildMode::Debug => Box::new(kryos_codegen_cranelift::CraneliftBackend::new()),
++            BuildMode::Debug => cranelift(),
+             BuildMode::Release => Box::new(kryos_codegen_llvm::LlvmBackend::new(
+                 kryos_codegen_llvm::EmitOptions {
+                     opt_level: kryos_codegen_llvm::OptLevel::O2,
+@@ -171,7 +172,8 @@ pub fn execute(
+         if output.is_none() {
+             if let Ok(m) = kryos_package::Manifest::from_file(&manifest_path) {
+                 if !m.package.name.is_empty() {
+-                    let name = if cfg!(windows) {
++                    let windows = target.map_or(cfg!(windows), |t| t.contains("windows"));
++                    let name = if windows {
+                         format!("{}.exe", m.package.name)
+                     } else {
+                         m.package.name.clone()
+diff --git a/compiler/crates/kryos-codegen-cranelift/src/codegen.rs b/compiler/crates/kryos-codegen-cranelift/src/codegen.rs
+index 5c4f41c255b537289e23cfd7ddee49bd559dc13d..e8c1ae128e2e6425e0ca91670d20f4c35478a786 100644
+--- a/compiler/crates/kryos-codegen-cranelift/src/codegen.rs
++++ b/compiler/crates/kryos-codegen-cranelift/src/codegen.rs
+@@ -30,6 +30,8 @@ use crate::CodegenError;
+ pub struct CodegenOptions {
+     /// Emit overflow checks for integer add/sub/mul.
+     pub checked_arithmetic: bool,
++    /// Target triple to emit for. `None` means this machine.
++    pub target: Option<String>,
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -350,7 +352,8 @@ pub fn compile_module_with_options(
+     module: &MirModule,
+     options: &CodegenOptions,
+ ) -> Result<Vec<u8>, CodegenError> {
+-    // Build ISA for the host.
++    // Build the ISA. A target uses the baseline CPU of its architecture, the
++    // host build uses the features of this CPU.
+     let mut flag_builder = settings::builder();
+     flag_builder
+         .set("opt_level", "speed")
+@@ -365,8 +368,16 @@ pub fn compile_module_with_options(
+     // stage-1 segfaults.
+     let _ = flag_builder.set("enable_verifier", "true");
+ 
+-    let isa_builder =
+-        cranelift_native::builder().map_err(|e| CodegenError::Target(e.to_string()))?;
++    let isa_builder = match &options.target {
++        Some(triple) => cranelift_codegen::isa::lookup_by_name(triple)
++            .map_err(|e| CodegenError::Target(format!("{triple}: {e}")))?,
++        None => cranelift_native::builder().map_err(|e| CodegenError::Target(e.to_string()))?,
++    };
++    // Which C library the object will meet: the target's, not the host's.
++    let (for_windows, for_apple) = match &options.target {
++        Some(t) => (t.contains("windows"), t.contains("apple") || t.contains("darwin")),
++        None => (cfg!(target_os = "windows"), cfg!(target_os = "macos")),
++    };
+     let isa = isa_builder
+         .finish(settings::Flags::new(flag_builder))
+         .map_err(|e| CodegenError::Target(e.to_string()))?;
+@@ -1044,7 +1055,7 @@ pub fn compile_module_with_options(
+             let msg = builder.block_params(block)[0];
+ 
+             // Get stderr FILE* - platform-specific.
+-            let stderr_ptr = if cfg!(target_os = "windows") {
++            let stderr_ptr = if for_windows {
+                 // Windows UCRT: __acrt_iob_func(2) returns FILE* for stderr.
+                 let iob_sig = {
+                     let mut sig = Signature::new(call_conv);
+@@ -1063,7 +1074,7 @@ pub fn compile_module_with_options(
+                 // as `__stderrp` (`stderr` is a macro there); glibc exports
+                 // `stderr` directly. Referencing "stderr" on macOS fails to
+                 // link: "_stderr undefined, referenced from _kryos_eprintln".
+-                let stderr_sym = if cfg!(target_os = "macos") {
++                let stderr_sym = if for_apple {
+                     "__stderrp"
+                 } else {
+                     "stderr"
+diff --git a/compiler/crates/kryos-codegen-cranelift/src/lib.rs b/compiler/crates/kryos-codegen-cranelift/src/lib.rs
+index 845e9a3b83531ce001d824d3199e69db986cf9a4..e732c5bb2ba510bf94abdeed71c8dbcd5c0291c1 100644
+--- a/compiler/crates/kryos-codegen-cranelift/src/lib.rs
++++ b/compiler/crates/kryos-codegen-cranelift/src/lib.rs
+@@ -55,12 +55,19 @@ impl From<cranelift_module::ModuleError> for CodegenError {
+ 
+ /// The Cranelift codegen backend.
+ pub struct CraneliftBackend {
+-    _private: (),
++    target: Option<String>,
+ }
+ 
+ impl CraneliftBackend {
+     pub fn new() -> Self {
+-        Self { _private: () }
++        Self { target: None }
++    }
++
++    /// AOT output for another target, e.g. `x86_64-unknown-linux-musl`.
++    pub fn for_target(target: &str) -> Self {
++        Self {
++            target: Some(target.to_string()),
++        }
+     }
+ 
+     /// AOT compile a MIR module to object file bytes.
+@@ -68,7 +75,11 @@ impl CraneliftBackend {
+         &self,
+         module: &kryos_mir::ir::MirModule,
+     ) -> Result<Vec<u8>, CodegenError> {
+-        codegen::compile_module(module)
++        let options = codegen::CodegenOptions {
++            target: self.target.clone(),
++            ..Default::default()
++        };
++        codegen::compile_module_with_options(module, &options)
+     }
+ 
+     /// AOT compile with explicit options (e.g. checked arithmetic).
+diff --git a/compiler/crates/kryos-codegen-llvm/src/lib.rs b/compiler/crates/kryos-codegen-llvm/src/lib.rs
+index af46b7edfbdc88854e291a377f05afc8a5b4a063..251f4706ec560c4052cfae499b8a7e5fa16c0160 100644
+--- a/compiler/crates/kryos-codegen-llvm/src/lib.rs
++++ b/compiler/crates/kryos-codegen-llvm/src/lib.rs
+@@ -316,8 +316,11 @@ impl kryos_driver::Backend for LlvmBackend {
+         &self,
+         module: &kryos_mir::ir::MirModule,
+     ) -> Result<String, kryos_driver::BackendError> {
+-        emit_module(module, &self.options)
+-            .map_err(|e| kryos_driver::BackendError::new(e.to_string()))
++        let mut ir = emit_module(module, &self.options)
++            .map_err(|e| kryos_driver::BackendError::new(e.to_string()))?;
++        let missing = missing_declares(&ir);
++        ir.push_str(&missing);
++        Ok(ir)
+     }
+ 
+     fn name(&self) -> &str {
+@@ -434,6 +437,22 @@ impl kryos_driver::Backend for LlvmBackend {
+         })?;
+         drop(writer); // close the file before clang reads it
+ 
++        // MIR does not carry the program's `extern` blocks, so calls to them
++        // would name functions the IR never declares.
++        let ir = std::fs::read_to_string(&ll_path).map_err(|e| {
++            kryos_driver::BackendError::new(format!("failed to read .ll file back: {e}"))
++        })?;
++        let missing = missing_declares(&ir);
++        if !missing.is_empty() {
++            std::fs::OpenOptions::new()
++                .append(true)
++                .open(&ll_path)
++                .and_then(|mut f| f.write_all(missing.as_bytes()))
++                .map_err(|e| {
++                    kryos_driver::BackendError::new(format!("failed to add declarations: {e}"))
++                })?;
++        }
++
+         // Run clang to compile .ll -> .o
+         let clang = find_llvm_compiler()
+             .ok_or_else(|| kryos_driver::BackendError::new("could not find clang"))?;
+@@ -488,6 +507,65 @@ impl kryos_driver::Backend for LlvmBackend {
+     }
+ }
+ 
++/// `declare` lines for every called function the IR neither defines nor
++/// declares, typed from the first call site.
++fn missing_declares(ir: &str) -> String {
++    fn name_in(s: &str) -> Option<(&str, usize)> {
++        let at = s.find('@')?;
++        let end = s[at..].find('(')? + at;
++        Some((&s[at + 1..end], end))
++    }
++    let mut known = std::collections::HashSet::new();
++    for line in ir.lines() {
++        if line.starts_with("declare ") || line.starts_with("define ") {
++            if let Some((name, _)) = name_in(line) {
++                known.insert(name);
++            }
++        }
++    }
++    let mut out = String::new();
++    for line in ir.lines() {
++        let t = line.trim_start();
++        let Some(call) = t
++            .strip_prefix("call ")
++            .or_else(|| t.split_once(" = call ").map(|x| x.1))
++        else {
++            continue;
++        };
++        let Some((ret, _)) = call.split_once(" @") else {
++            continue;
++        };
++        let Some((name, open)) = name_in(call) else {
++            continue;
++        };
++        if ret.contains(' ') || name.starts_with("llvm.") || !known.insert(name) {
++            continue;
++        }
++        let mut depth = 0;
++        let mut params = Vec::new();
++        let mut start = open + 1;
++        for (i, c) in call.char_indices().skip(open + 1) {
++            match c {
++                '(' | '{' | '[' => depth += 1,
++                '}' | ']' => depth -= 1,
++                ')' if depth > 0 => depth -= 1,
++                ',' | ')' if depth == 0 => {
++                    if let Some(ty) = call[start..i].split_whitespace().next() {
++                        params.push(ty);
++                    }
++                    start = i + 1;
++                    if c == ')' {
++                        break;
++                    }
++                }
++                _ => {}
++            }
++        }
++        out.push_str(&format!("declare {ret} @{name}({})\n", params.join(", ")));
++    }
++    out
++}
++
+ // ---------------------------------------------------------------------------
+ // LLVM tool discovery
+ // ---------------------------------------------------------------------------
+diff --git a/compiler/crates/kryos-driver/src/pipeline.rs b/compiler/crates/kryos-driver/src/pipeline.rs
+index 46123374e7d446f64159e8d0122eb8b34ab878e7..3206870ac3c249f26913b41a612d395b93b6ea6e 100644
+--- a/compiler/crates/kryos-driver/src/pipeline.rs
++++ b/compiler/crates/kryos-driver/src/pipeline.rs
+@@ -1210,6 +1210,25 @@ fn codegen_and_link(
+ 
+                             let rt_lib = crate::runtime::find_runtime_lib();
+                             let stdlib_native_lib = crate::runtime::find_stdlib_native_lib();
++                            // The libraries next to the compiler are for this machine.
++                            if target.os != kryos_linker::Target::host().os
++                                && std::env::var_os("KRYOS_STDLIB_NATIVE_LIB")
++                                    .map_or(true, |p| !Path::new(&p).is_file())
++                            {
++                                let _ = fs::remove_file(&obj_path);
++                                diagnostics.push(Diagnostic::error(
++                                    "set KRYOS_STDLIB_NATIVE_LIB to a libkryos_stdlib_native.a built for the target".to_string(),
++                                ));
++                                return CompileResult {
++                                    diagnostics,
++                                    source_map,
++                                    success: false,
++                                    output_path: None,
++                                    mir: None,
++                                    object_bytes: None,
++                                    llvm_ir: None,
++                                };
++                            }
+                             if config.verbose {
+                                 match &rt_lib {
+                                     Some(p) => eprintln!("[kryos] runtime lib: {}", p.display()),
+diff --git a/compiler/crates/kryos-driver/src/runtime.rs b/compiler/crates/kryos-driver/src/runtime.rs
+index d6cdbed36dd8990494d5189fcf91f2b8fcd8e31f..9383d32bba438938f69e2d5d4369f799a9802102 100644
+--- a/compiler/crates/kryos-driver/src/runtime.rs
++++ b/compiler/crates/kryos-driver/src/runtime.rs
+@@ -118,6 +118,11 @@ pub fn system_libs(target: &kryos_linker::Target) -> (Vec<String>, Vec<String>)
+     use kryos_linker::{Env, Os};
+ 
+     match (target.os, target.env) {
++        // A static musl program linked by zig: its own unwinder, no OpenSSL.
++        (Os::Linux, Env::Musl) if std::env::var_os("KRYOS_ZIG").is_some() => (
++            vec!["pthread".into(), "dl".into(), "m".into(), "unwind".into()],
++            vec![],
++        ),
+         (Os::Windows, Env::Msvc) => (
+             vec![
+                 "ntdll".into(),
+diff --git a/compiler/crates/kryos-linker/src/linker.rs b/compiler/crates/kryos-linker/src/linker.rs
+index be0634a3fa2d9f1b8460ec6354bef5b28cf666db..5400726a338e9601555b034489a75684b493c55c 100644
+--- a/compiler/crates/kryos-linker/src/linker.rs
++++ b/compiler/crates/kryos-linker/src/linker.rs
+@@ -188,7 +188,21 @@ pub fn build_command(linker_path: &Path, config: &LinkerConfig) -> Command {
+     match (config.target.os, config.target.env) {
+         (Os::Windows, Env::Msvc) => build_msvc_command(&mut cmd, config),
+         _ if config.target.is_wasm() => build_wasm_command(&mut cmd, config),
+-        _ => build_unix_command(&mut cmd, config),
++        _ => {
++            if zig_for(&config.target).as_deref() == Some(linker_path) {
++                let arch = match config.target.arch {
++                    Arch::Aarch64 => "aarch64",
++                    _ => "x86_64",
++                };
++                let env = if config.target.env == Env::Musl { "musl" } else { "gnu" };
++                cmd.args(["cc", "-target"]).arg(format!("{arch}-linux-{env}"));
++                if config.target.env == Env::Musl {
++                    cmd.arg("-static");
++                }
++                cmd.arg("-s");
++            }
++            build_unix_command(&mut cmd, config)
++        }
+     }
+ 
+     cmd
+@@ -580,7 +594,20 @@ pub fn find_clang_linker(_target: &Target) -> Result<PathBuf, String> {
+     Err("could not find clang (required for LTO builds)".to_string())
+ }
+ 
++/// `KRYOS_ZIG` names a zig executable to link Linux programs with, from any host.
++fn zig_for(target: &Target) -> Option<PathBuf> {
++    if target.os != Os::Linux {
++        return None;
++    }
++    let path = PathBuf::from(std::env::var_os("KRYOS_ZIG")?);
++    path.is_file().then_some(path)
++}
++
+ pub fn find_system_linker(target: &Target) -> Result<PathBuf, String> {
++    if let Some(zig) = zig_for(target) {
++        return Ok(zig);
++    }
++
+     // On Windows/MSVC, try to find the real MSVC link.exe first
+     if target.os == Os::Windows && target.env == Env::Msvc {
+         if let Some(path) = find_msvc_link_exe(target.arch) {
+diff --git a/compiler/crates/kryos-rt/Cargo.toml b/compiler/crates/kryos-rt/Cargo.toml
+index 28d48021e7ce21e11fac246ebf1721c240a51d64..732bf455b1b31875c92edd3938eb3fd5fa567029 100644
+--- a/compiler/crates/kryos-rt/Cargo.toml
++++ b/compiler/crates/kryos-rt/Cargo.toml
+@@ -13,3 +13,7 @@ hang-trap = []
+ 
+ [dependencies]
+ mimalloc = { version = "0.1", default-features = false }
++
++# for the static Linux program only, see src/lib.rs
++[target.'cfg(target_env = "musl")'.dependencies]
++dlmalloc = { version = "=0.2.14", features = ["global"] }
+diff --git a/compiler/crates/kryos-rt/src/alloc.rs b/compiler/crates/kryos-rt/src/alloc.rs
+index 7237b532f3c42470f6cb0d107f2a4c2174915998..81fe1cdaed8e8925d619c598c99874403369d1e7 100644
+--- a/compiler/crates/kryos-rt/src/alloc.rs
++++ b/compiler/crates/kryos-rt/src/alloc.rs
+@@ -87,8 +87,8 @@ pub extern "C" fn kryos_realloc(
+ //     whichever freelist holds it.
+ //   * Each block carries a 16-byte header recording its size class, because
+ //     `kryos_free` receives no size. Only this pair touches the header.
+-//   * Slabs and freelists are never returned to the OS - consistent with the
+-//     documented leak-on-free policy for CLI-lifetime processes.
++//   * Slabs are never returned to the OS, but a thread that ends (or holds
++//     too many free blocks) hands them to the others through `SPARE`.
+ //
+ // Oversized requests (> 1 KB payload) fall through to plain system calloc,
+ // tagged CLASS_SYSTEM in the header so `kryos_free` routes them back.
+@@ -148,27 +148,42 @@ pub(crate) fn kryos_plain_alloc_mode() -> bool {
+     plain_alloc()
+ }
+ 
++/// Slabs ever taken from the OS heap (they are never given back).
++static SLABS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++/// How many free blocks of one class a thread keeps before it hands half back.
++const KEEP: usize = 256;
++
++/// What finished (or overfull) threads left for the others. Without this every
++/// short-lived thread that allocated anything abandoned a whole 64 KB slab,
++/// and memory freed by another thread than the allocating one piled up there.
++struct Spare {
++    free: [Vec<usize>; CLASSES.len()],
++    /// Slabs with room left: (address, bytes used).
++    slabs: Vec<(usize, usize)>,
++}
++
++static SPARE: std::sync::Mutex<Spare> = std::sync::Mutex::new(Spare {
++    free: [const { Vec::new() }; CLASSES.len()],
++    slabs: Vec::new(),
++});
++
++fn spare() -> std::sync::MutexGuard<'static, Spare> {
++    SPARE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
+ struct Pool {
+-    freelists: [Vec<*mut u8>; CLASSES.len()],
+-    slab: *mut u8,
++    freelists: [Vec<usize>; CLASSES.len()],
++    slab: usize,
+     slab_used: usize,
+ }
+ 
+ impl Pool {
+     const fn new() -> Self {
+         Pool {
+-            freelists: [
+-                Vec::new(),
+-                Vec::new(),
+-                Vec::new(),
+-                Vec::new(),
+-                Vec::new(),
+-                Vec::new(),
+-                Vec::new(),
+-                Vec::new(),
+-            ],
+-            slab: std::ptr::null_mut(),
+-            slab_used: SLAB, // forces a fresh slab on first carve
++            freelists: [const { Vec::new() }; CLASSES.len()],
++            slab: 0,
++            slab_used: SLAB, // forces a refill on first carve
+         }
+     }
+ 
+@@ -180,21 +195,74 @@ impl Pool {
+     /// 16-aligned, popped from the freelist or carved from the slab.
+     fn alloc(&mut self, class: usize) -> *mut u8 {
+         if let Some(b) = self.freelists[class].pop() {
+-            return b;
++            return b as *mut u8;
+         }
+         let block_size = CLASSES[class];
+         if self.slab_used + block_size > SLAB {
+-            let layout = std::alloc::Layout::from_size_align(SLAB, 16).unwrap();
+-            // SAFETY: SLAB is non-zero; the slab is intentionally never freed.
+-            self.slab = unsafe { std::alloc::alloc(layout) };
+-            if self.slab.is_null() {
+-                return std::ptr::null_mut();
++            let mut spare = spare();
++            let ready = &mut spare.free[class];
++            if !ready.is_empty() {
++                let from = ready.len().saturating_sub(KEEP / 2);
++                self.freelists[class].extend(ready.drain(from..));
++                return self.freelists[class].pop().map_or(std::ptr::null_mut(), |b| b as *mut u8);
++            }
++            if let Some(i) = spare.slabs.iter().position(|&(_, used)| used + block_size <= SLAB) {
++                let (slab, used) = spare.slabs.swap_remove(i);
++                if self.slab != 0 && self.slab_used + CLASSES[0] <= SLAB {
++                    spare.slabs.push((self.slab, self.slab_used));
++                }
++                self.slab = slab;
++                self.slab_used = used;
++            } else {
++                if self.slab != 0 && self.slab_used + CLASSES[0] <= SLAB {
++                    spare.slabs.push((self.slab, self.slab_used));
++                }
++                let layout = std::alloc::Layout::from_size_align(SLAB, 16).unwrap();
++                // SAFETY: SLAB is non-zero; the slab is intentionally never freed.
++                SLABS.fetch_add(1, Ordering::Relaxed);
++                self.slab = unsafe { std::alloc::alloc(layout) } as usize;
++                if self.slab == 0 {
++                    self.slab_used = SLAB;
++                    return std::ptr::null_mut();
++                }
++                self.slab_used = 0;
+             }
+-            self.slab_used = 0;
+         }
+-        let b = unsafe { self.slab.add(self.slab_used) };
++        let b = self.slab + self.slab_used;
+         self.slab_used += block_size;
+-        b
++        b as *mut u8
++    }
++
++    fn free(&mut self, class: usize, ptr: *mut u8) {
++        let list = &mut self.freelists[class];
++        list.push(ptr as usize);
++        if list.len() > KEEP {
++            spare().free[class].extend(list.drain(KEEP / 2..));
++        }
++    }
++}
++
++impl Drop for Pool {
++    fn drop(&mut self) {
++        let mut spare = spare();
++        for (to, from) in spare.free.iter_mut().zip(self.freelists.iter_mut()) {
++            to.append(from);
++        }
++        if self.slab != 0 && self.slab_used + CLASSES[0] <= SLAB {
++            spare.slabs.push((self.slab, self.slab_used));
++        }
++    }
++}
++
++fn take_block(class: usize) -> *mut u8 {
++    POOL.try_with(|p| p.borrow_mut().alloc(class))
++        // The thread is being torn down: use a pool that lasts for this call.
++        .unwrap_or_else(|_| Pool::new().alloc(class))
++}
++
++fn give_block(class: usize, ptr: *mut u8) {
++    if POOL.try_with(|p| p.borrow_mut().free(class, ptr)).is_err() {
++        spare().free[class].push(ptr as usize);
+     }
+ }
+ 
+@@ -216,7 +284,7 @@ pub(crate) fn pool_alloc(size: usize) -> *mut u8 {
+         return unsafe { std::alloc::alloc(layout) };
+     }
+     match Pool::class_for(size) {
+-        Some(class) => POOL.with(|p| p.borrow_mut().alloc(class)),
++        Some(class) => take_block(class),
+         None => {
+             let layout = match std::alloc::Layout::from_size_align(size, 8) {
+                 Ok(l) => l,
+@@ -239,7 +307,7 @@ pub(crate) fn pool_free(ptr: *mut u8, size: usize) {
+         return;
+     }
+     match Pool::class_for(size) {
+-        Some(class) => POOL.with(|p| p.borrow_mut().freelists[class].push(ptr)),
++        Some(class) => give_block(class, ptr),
+         None => {
+             if let Ok(layout) = std::alloc::Layout::from_size_align(size, 8) {
+                 unsafe { std::alloc::dealloc(ptr, layout) };
+@@ -284,7 +352,7 @@ pub extern "C" fn kryos_calloc(count: i64, size: i64) -> *mut u8 {
+     // block must cover header + payload.
+     match Pool::class_for(HEADER + payload) {
+         Some(class) => {
+-            let block = POOL.with(|p| p.borrow_mut().alloc(class));
++            let block = take_block(class);
+             if block.is_null() {
+                 return std::ptr::null_mut();
+             }
+@@ -396,13 +464,50 @@ pub extern "C" fn kryos_free(ptr: *mut u8) {
+     // be handed out again, so a stale pointer to it must be detectable.
+     crate::allocstats::note_box_free();
+     unsafe { *(block as *mut u64) = CLASS_POISON };
+-    POOL.with(|p| p.borrow_mut().freelists[class as usize].push(block));
++    give_block(class as usize, block);
+ }
+ 
+ #[cfg(test)]
+ mod pool_tests {
+     use super::*;
+ 
++    #[test]
++    fn a_finished_thread_leaves_its_slab_behind_for_the_next() {
++        MODE.store(2, Ordering::Relaxed);
++        let before = SLABS.load(Ordering::Relaxed);
++        for _ in 0..500 {
++            std::thread::spawn(|| {
++                let p = pool_alloc(32);
++                let b = kryos_calloc(1, 16);
++                pool_free(p, 32);
++                kryos_free(b);
++            })
++            .join()
++            .unwrap();
++        }
++        let new = SLABS.load(Ordering::Relaxed) - before;
++        assert!(new < 50, "{new} new slabs for 500 short threads");
++    }
++
++    #[test]
++    fn blocks_freed_by_another_thread_come_back() {
++        MODE.store(2, Ordering::Relaxed);
++        let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(64);
++        let freer = std::thread::spawn(move || {
++            for p in rx {
++                pool_free(p as *mut u8, 1024);
++            }
++        });
++        let before = SLABS.load(Ordering::Relaxed);
++        for _ in 0..100_000 {
++            tx.send(pool_alloc(1024) as usize).unwrap();
++        }
++        drop(tx);
++        freer.join().unwrap();
++        let new = SLABS.load(Ordering::Relaxed) - before;
++        assert!(new < 100, "{new} new slabs: memory freed elsewhere is never reused");
++    }
++
+     #[test]
+     fn concurrent_release_shared_has_exactly_one_last_owner() {
+         for _round in 0..300 {
+diff --git a/compiler/crates/kryos-rt/src/builtins.rs b/compiler/crates/kryos-rt/src/builtins.rs
+index bd4193fc3e3ceeb26ce4747e9b3ccae6852b23bd..4724c64c8ba92c4d941c9ed5edbf91556f2b4395 100644
+--- a/compiler/crates/kryos-rt/src/builtins.rs
++++ b/compiler/crates/kryos-rt/src/builtins.rs
+@@ -1677,9 +1677,32 @@ pub unsafe extern "C" fn kryos_builtin_abort() {
+ 
+ // ── Command-line arguments ────────────────────────────────────────
+ 
++/// The program's arguments. Rust's `std::env::args` is empty on musl when a C
++/// `main` started the program, so Linux reads them from the kernel.
++pub fn command_line() -> Vec<String> {
++    // Every program asks for its arguments first, before it has threads. Huge pages
++    // make each thread's stack cost 250 KB more than it uses, so say no to them
++    // (PR_SET_THP_DISABLE).
++    #[cfg(target_os = "linux")]
++    unsafe {
++        extern "C" {
++            fn prctl(option: i32, ...) -> i32;
++        }
++        prctl(41, 1usize, 0usize, 0usize, 0usize);
++    }
++    #[cfg(target_os = "linux")]
++    if let Ok(raw) = std::fs::read("/proc/self/cmdline") {
++        return raw
++            .split_inclusive(|b| *b == 0)
++            .map(|a| String::from_utf8_lossy(a.strip_suffix(&[0]).unwrap_or(a)).into_owned())
++            .collect();
++    }
++    std::env::args().collect()
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_builtin_args() -> i64 {
+-    let args: Vec<String> = std::env::args().collect();
++    let args: Vec<String> = command_line();
+     let arr = crate::array::kryos_array_new(8, args.len() as i64);
+     for arg in &args {
+         let s = crate::string::kryos_string_new(arg.as_ptr(), arg.len() as i64);
+diff --git a/compiler/crates/kryos-rt/src/lib.rs b/compiler/crates/kryos-rt/src/lib.rs
+index 04e347ee8eec9b222b1f098ecdcb3640d80d7c70..b4f8c439de3d9d7d6de8a55f7196b2cd73c7fea0 100644
+--- a/compiler/crates/kryos-rt/src/lib.rs
++++ b/compiler/crates/kryos-rt/src/lib.rs
+@@ -53,6 +53,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ // (separate allocator staticlib on the AOT link line, never in the JIT
+ // host). Until then, retention behavior is the platform allocator's.
+ 
++// The C library of a static Linux program (musl) keeps about 4 KB more for every
++// TLS handshake of a busy server, without end. dlmalloc does not, and with one
++// heap for all threads an idle connection stays small.
++#[cfg(target_env = "musl")]
++#[global_allocator]
++static GLOBAL: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
++
+ /// When true, runtime functions (assert) store failure info in a thread-local
+ /// instead of aborting — used by the `@test` annotation runner.
+ static TEST_MODE: AtomicBool = AtomicBool::new(false);
+diff --git a/compiler/crates/kryos-rt/src/spawn.rs b/compiler/crates/kryos-rt/src/spawn.rs
+index d7b4f6884c6df1d865a5898c5ff2bd7461d9d142..5b57955e21d11e1336cd6a6e1f36b068e7cb4bb5 100644
+--- a/compiler/crates/kryos-rt/src/spawn.rs
++++ b/compiler/crates/kryos-rt/src/spawn.rs
+@@ -59,6 +59,9 @@ pub extern "C" fn kryos_spawn(fn_ptr: i64, args_ptr: *const i64, arg_count: i64)
+         Ok(h) => h,
+         Err(p) => p.into_inner(),
+     };
++    // Let go of threads that have finished. Keeping every handle until exit
++    // leaked one OS handle per spawn for the life of a server.
++    handles.retain(|h| !h.is_finished());
+     handles.push(handle);
+     0
+ }
+@@ -217,6 +220,18 @@ pub extern "C" fn kryos_sleep_ms(millis: i64) {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    extern "C" fn quick_task() {}
++
++    #[test]
++    fn finished_threads_are_released() {
++        for _ in 0..200 {
++            assert_eq!(kryos_spawn(quick_task as *const () as i64, std::ptr::null(), 0), 0);
++            std::thread::sleep(std::time::Duration::from_millis(1));
++        }
++        let kept = get_handles().lock().unwrap_or_else(|p| p.into_inner()).len();
++        assert!(kept < 50, "{kept} of 200 finished thread handles still held");
++    }
+     use std::sync::atomic::{AtomicI64, Ordering};
+ 
+     // Use test-specific counters to avoid parallel test contamination.
+diff --git a/compiler/crates/kryos-stdlib-native/Cargo.toml b/compiler/crates/kryos-stdlib-native/Cargo.toml
+index b7f7800aacfb6102483c230b12805c35b682a802..e0022f2c521cebc75fd00ef740d05b96c24e2e13 100644
+--- a/compiler/crates/kryos-stdlib-native/Cargo.toml
++++ b/compiler/crates/kryos-stdlib-native/Cargo.toml
+@@ -18,18 +18,27 @@ full = ["crypto", "sqlite", "tls", "postgres", "http2"]
+ minimal = []
+ crypto = ["ring"]
+ sqlite = ["rusqlite"]
+-tls = ["rustls", "rustls-pemfile", "rustls-pki-types", "webpki-roots"]
++tls = ["ring", "rcgen", "time", "rustls", "rustls-pemfile", "rustls-pki-types", "webpki-roots", "rustls-webpki", "aes", "aes-gcm", "cbc", "ctr"]
+ postgres = ["dep:postgres", "dep:postgres-native-tls", "dep:native-tls"]
+ http2 = ["dep:reqwest"]
+ 
+ [dependencies]
+ kryos-rt.workspace = true
++socket2 = { version = "0.6", features = ["all"] }
++rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"], optional = true }
++time = { version = "0.3", optional = true }
+ ring = { workspace = true, optional = true }
+ rusqlite = { workspace = true, optional = true }
+ rustls = { workspace = true, optional = true }
+ rustls-pemfile = { workspace = true, optional = true }
+ rustls-pki-types = { workspace = true, optional = true }
+ webpki-roots = { workspace = true, optional = true }
++# ovpn.rs: certificate chains without a host name, and the AES modes ring does not have
++rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"], optional = true }
++aes = { version = "0.9", default-features = false, optional = true }
++aes-gcm = { version = "0.11", default-features = false, features = ["aes"], optional = true }
++cbc = { version = "0.2", default-features = false, optional = true }
++ctr = { version = "0.10", default-features = false, optional = true }
+ postgres = { workspace = true, optional = true }
+ postgres-native-tls = { workspace = true, optional = true }
+ native-tls = { workspace = true, optional = true }
+diff --git a/compiler/crates/kryos-stdlib-native/src/crypto.rs b/compiler/crates/kryos-stdlib-native/src/crypto.rs
+index a32d07b99d44b825b988acc7247068f85972bcf0..7bc247c6e000e02967c8e7f4e44a10766f71292a 100644
+--- a/compiler/crates/kryos-stdlib-native/src/crypto.rs
++++ b/compiler/crates/kryos-stdlib-native/src/crypto.rs
+@@ -126,3 +126,42 @@ pub extern "C" fn kryos_random_bytes(buf: *mut u8, len: usize) -> i32 {
+         Err(_) => -1,
+     }
+ }
++
++/// HMAC-SHA256 over raw memory; writes 32 bytes at `out`. 1 on success, 0 for
++/// an address that is missing or a negative length.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_hmac_sha256_raw(key: i64, key_len: i64, data: i64, data_len: i64, out: i64) -> i64 {
++    let slice = |p: i64, n: i64| -> Option<&[u8]> {
++        match n {
++            0 => Some(&[]),
++            n if n > 0 && p != 0 => Some(std::slice::from_raw_parts(p as *const u8, n as usize)),
++            _ => None,
++        }
++    };
++    let (Some(key), Some(data)) = (slice(key, key_len), slice(data, data_len)) else { return 0 };
++    if out == 0 {
++        return 0;
++    }
++    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
++    let tag = ring::hmac::sign(&key, data);
++    std::ptr::copy_nonoverlapping(tag.as_ref().as_ptr(), out as *mut u8, 32);
++    1
++}
++
++#[cfg(test)]
++mod hmac_raw_tests {
++    use super::*;
++
++    #[test]
++    fn rfc4231_case_2() {
++        let (key, data) = (b"Jefe", b"what do ya want for nothing?");
++        let mut out = [0u8; 32];
++        let n = unsafe {
++            kryos_hmac_sha256_raw(key.as_ptr() as i64, 4, data.as_ptr() as i64, data.len() as i64, out.as_mut_ptr() as i64)
++        };
++        assert_eq!(n, 1);
++        let hex: String = out.iter().map(|b| format!("{b:02x}")).collect();
++        assert_eq!(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
++        assert_eq!(unsafe { kryos_hmac_sha256_raw(0, 4, 0, 0, out.as_mut_ptr() as i64) }, 0);
++    }
++}
+diff --git a/compiler/crates/kryos-stdlib-native/src/datetime.rs b/compiler/crates/kryos-stdlib-native/src/datetime.rs
+index 15549831bb0c58b7a62b2d9771adadd03758a56f..214a8f344c756def1955091fea13178340f1895f 100644
+--- a/compiler/crates/kryos-stdlib-native/src/datetime.rs
++++ b/compiler/crates/kryos-stdlib-native/src/datetime.rs
+@@ -3,7 +3,8 @@
+ //! All time values are seconds (or milliseconds / nanoseconds) since the Unix
+ //! epoch, UTC. Date breakdowns use the proleptic Gregorian calendar.
+ 
+-use std::time::SystemTime;
++use std::sync::OnceLock;
++use std::time::{Instant, SystemTime};
+ 
+ /// Returns the current time as seconds since the Unix epoch.
+ ///
+@@ -34,6 +35,15 @@ pub extern "C" fn kryos_time_now_nanos() -> i64 {
+     }
+ }
+ 
++/// Milliseconds on a clock that only moves forward, for limits and intervals:
++/// unlike `kryos_time_now_millis` it does not jump when the computer's clock is
++/// set. It starts at 1,000,000,000 so that 0 can stand for "never".
++#[no_mangle]
++pub extern "C" fn kryos_time_steady_millis() -> i64 {
++    static START: OnceLock<Instant> = OnceLock::new();
++    1_000_000_000 + START.get_or_init(Instant::now).elapsed().as_millis() as i64
++}
++
+ /// Sleep the current thread for `millis` milliseconds.
+ #[no_mangle]
+ pub extern "C" fn kryos_time_sleep_millis(millis: i64) {
+diff --git a/compiler/crates/kryos-stdlib-native/src/ffi.rs b/compiler/crates/kryos-stdlib-native/src/ffi.rs
+index 7fe8b816e40c4dabe8109e9fdbd71f41014c9f4a..c5ae55349141d11c262525d6d2a1e68fd2fb0751 100644
+--- a/compiler/crates/kryos-stdlib-native/src/ffi.rs
++++ b/compiler/crates/kryos-stdlib-native/src/ffi.rs
+@@ -148,7 +148,9 @@ macro_rules! dlcall_arity {
+         pub unsafe extern "C" fn $name(fp: i64, $($arg: $ty),*) -> i64 {
+             if fp == 0 { return 0 }
+             let f: $tret = std::mem::transmute(fp as *const ());
+-            f($($arg),*)
++            let r = f($($arg),*);
++            keep_last_error();
++            r
+         }
+     };
+ }
+@@ -169,48 +171,121 @@ pub unsafe extern "C" fn kryos_ffi_dlcallv0(fp: i64) {
+     if fp == 0 { return }
+     let f: Fn0V = std::mem::transmute(fp as *const ());
+     f();
++    keep_last_error();
+ }
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_ffi_dlcallv1(fp: i64, a1: i64) {
+     if fp == 0 { return }
+     let f: Fn1V = std::mem::transmute(fp as *const ());
+     f(a1);
++    keep_last_error();
+ }
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_ffi_dlcallv2(fp: i64, a1: i64, a2: i64) {
+     if fp == 0 { return }
+     let f: Fn2V = std::mem::transmute(fp as *const ());
+     f(a1, a2);
++    keep_last_error();
+ }
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_ffi_dlcallv3(fp: i64, a1: i64, a2: i64, a3: i64) {
+     if fp == 0 { return }
+     let f: Fn3V = std::mem::transmute(fp as *const ());
+     f(a1, a2, a3);
++    keep_last_error();
+ }
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_ffi_dlcallv4(fp: i64, a1: i64, a2: i64, a3: i64, a4: i64) {
+     if fp == 0 { return }
+     let f: Fn4V = std::mem::transmute(fp as *const ());
+     f(a1, a2, a3, a4);
++    keep_last_error();
+ }
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_ffi_dlcallv5(fp: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) {
+     if fp == 0 { return }
+     let f: Fn5V = std::mem::transmute(fp as *const ());
+     f(a1, a2, a3, a4, a5);
++    keep_last_error();
+ }
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_ffi_dlcallv6(fp: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) {
+     if fp == 0 { return }
+     let f: Fn6V = std::mem::transmute(fp as *const ());
+     f(a1, a2, a3, a4, a5, a6);
++    keep_last_error();
+ }
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_ffi_dlcallv7(fp: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64) {
+     if fp == 0 { return }
+     let f: Fn7V = std::mem::transmute(fp as *const ());
+     f(a1, a2, a3, a4, a5, a6, a7);
++    keep_last_error();
++}
++
++// ===========================================================================
++// More than eight arguments, and the Windows error code
++// ===========================================================================
++
++thread_local! {
++    static LAST_ERROR: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
++}
++
++/// Must run straight after the foreign call, before anything else can reset it.
++#[cfg(windows)]
++fn keep_last_error() {
++    extern "system" {
++        fn GetLastError() -> u32;
++    }
++    let code = unsafe { GetLastError() };
++    LAST_ERROR.with(|c| c.set(code as i64));
++}
++#[cfg(not(windows))]
++fn keep_last_error() {}
++
++/// `GetLastError` of this thread's last call through std::ffi or `calln`.
++/// -1 on other systems.
++#[no_mangle]
++pub extern "C" fn kryos_ffi_last_error() -> i64 {
++    if cfg!(windows) { LAST_ERROR.with(|c| c.get()) } else { -1 }
++}
++
++/// Call `fp` with the `argc` numbers at `argv` (0 to 16). Returns 0 without
++/// calling anything when `fp` is 0 or `argc` is out of range.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_ffi_calln(fp: i64, argv: i64, argc: i64) -> i64 {
++    if fp == 0 || !(0..=16).contains(&argc) || (argc > 0 && argv == 0) {
++        return 0;
++    }
++    let a = |i: usize| *((argv as *const i64).add(i));
++    macro_rules! call {
++        (@ty $i:tt) => { i64 };
++        ($($i:tt)*) => {{
++            let f: unsafe extern "C" fn($(call!(@ty $i)),*) -> i64 = std::mem::transmute(fp as *const ());
++            f($(a($i)),*)
++        }};
++    }
++    let r = match argc {
++        0 => call!(),
++        1 => call!(0),
++        2 => call!(0 1),
++        3 => call!(0 1 2),
++        4 => call!(0 1 2 3),
++        5 => call!(0 1 2 3 4),
++        6 => call!(0 1 2 3 4 5),
++        7 => call!(0 1 2 3 4 5 6),
++        8 => call!(0 1 2 3 4 5 6 7),
++        9 => call!(0 1 2 3 4 5 6 7 8),
++        10 => call!(0 1 2 3 4 5 6 7 8 9),
++        11 => call!(0 1 2 3 4 5 6 7 8 9 10),
++        12 => call!(0 1 2 3 4 5 6 7 8 9 10 11),
++        13 => call!(0 1 2 3 4 5 6 7 8 9 10 11 12),
++        14 => call!(0 1 2 3 4 5 6 7 8 9 10 11 12 13),
++        15 => call!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14),
++        _ => call!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15),
++    };
++    keep_last_error();
++    r
+ }
+ 
+ // ===========================================================================
+@@ -363,3 +438,48 @@ mod platform {
+         if FreeLibrary(handle) != 0 { 0 } else { 1 }
+     }
+ }
++
++#[cfg(test)]
++mod calln_tests {
++    use super::*;
++
++    extern "C" fn sixteen(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64, k: i64, l: i64, m: i64, n: i64, o: i64, p: i64) -> i64 {
++        [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p].iter().fold(0, |s, x| s * 3 + x)
++    }
++    extern "C" fn nine(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64) -> i64 {
++        [a, b, c, d, e, f, g, h, i].iter().fold(0, |s, x| s * 3 + x)
++    }
++
++    #[test]
++    fn calln_passes_every_argument_in_order() {
++        let args: Vec<i64> = (1..=16).collect();
++        let want = |n: i64| (1..=n).fold(0, |s, x| s * 3 + x);
++        let argv = args.as_ptr() as i64;
++        unsafe {
++            assert_eq!(kryos_ffi_calln(sixteen as *const () as i64, argv, 16), want(16));
++            assert_eq!(kryos_ffi_calln(nine as *const () as i64, argv, 9), want(9));
++            assert_eq!(kryos_ffi_calln(nine as *const () as i64, argv, 17), 0);
++            assert_eq!(kryos_ffi_calln(0, argv, 1), 0);
++        }
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn last_error_is_the_one_the_call_left() {
++        extern "system" {
++            fn SetLastError(code: u32);
++        }
++        extern "C" fn fails() -> i64 {
++            unsafe { SetLastError(1234) };
++            0
++        }
++        unsafe {
++            kryos_ffi_dlcall0(fails as *const () as i64);
++            SetLastError(5);
++            assert_eq!(kryos_ffi_last_error(), 1234);
++            kryos_ffi_calln(fails as *const () as i64, 0, 0);
++            SetLastError(5);
++            assert_eq!(kryos_ffi_last_error(), 1234);
++        }
++    }
++}
+diff --git a/compiler/crates/kryos-stdlib-native/src/lib.rs b/compiler/crates/kryos-stdlib-native/src/lib.rs
+index 177fbc322dfe2d550bf5400c328423b7b9502497..7a97aa6d96a4238cb2b0927f51300555088fa906 100644
+--- a/compiler/crates/kryos-stdlib-native/src/lib.rs
++++ b/compiler/crates/kryos-stdlib-native/src/lib.rs
+@@ -43,6 +43,7 @@
+ 
+ #[cfg(feature = "crypto")]
+ pub mod crypto;
++pub mod addr;
+ pub mod base64;
+ pub mod bindings;
+ pub mod datetime;
+@@ -52,16 +53,24 @@ pub mod fs;
+ pub mod io;
+ pub mod json;
+ pub mod math;
++pub mod mem;
+ pub mod net;
+ pub mod path;
+ pub mod process;
+ pub mod rand;
+ pub mod re;
++pub mod service;
++pub mod wg;
++pub mod window;
++#[cfg(feature = "tls")]
++pub mod ovpn;
+ #[cfg(feature = "sqlite")]
+ pub mod sqlite;
+ pub mod string;
+ pub mod sync_prims;
++pub mod msgwin;
+ pub mod term;
++pub mod udp;
+ pub mod unix_socket;
+ pub mod uuid;
+ pub mod websocket;
+diff --git a/compiler/crates/kryos-stdlib-native/src/net.rs b/compiler/crates/kryos-stdlib-native/src/net.rs
+index 0829b8099eb280983478ebfdef35b2f87937e8a0..7098fcd8c8305724f8b64a783824cc7a848ed3bd 100644
+--- a/compiler/crates/kryos-stdlib-native/src/net.rs
++++ b/compiler/crates/kryos-stdlib-native/src/net.rs
+@@ -1,20 +1,21 @@
+ //! TCP/UDP networking for the Kryos native stdlib.
+ //!
+-//! Uses a global socket descriptor table (similar to io.rs) to map Kryos handles
+-//! to Rust `TcpStream` and `TcpListener` objects.
++//! A global table maps Kryos handles to shared connections and listeners. A
++//! handle number is never used twice.
+ 
++use crate::addr::{from16, to16};
+ use std::collections::HashMap;
+-use std::io::{Read, Write};
+-use std::net::{TcpListener, TcpStream};
++use std::io::{ErrorKind, Read, Write};
++use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
+ 
+ static SOCKET_TABLE: Mutex<Option<SocketTable>> = Mutex::new(None);
+ 
+ enum SocketEntry {
+-    Stream(TcpStream),
+-    // Wrapped in Arc so we can clone a handle, release the mutex, then call
+-    // the blocking accept() without holding the global lock the whole time.
+-    Listener(Arc<TcpListener>),
++    Stream(Arc<Conn>),
++    Listener(Arc<Listener>),
+ }
+ 
+ struct SocketTable {
+@@ -47,17 +48,305 @@ where
+     f(table)
+ }
+ 
+-/// Returns a clone of the TCP stream for the given fd, if it exists.
+-///
+-/// Used by adjacent modules (e.g. `websocket`) that need to do I/O on a fd
+-/// the user has already established via `tcp_accept`.
+-pub(crate) fn with_tcp_stream(fd: i64) -> Option<TcpStream> {
++// ── waiting ──────────────────────────────────────────────────────────────────
++//
++// Every socket is non-blocking underneath and every wait is a poll in slices of
++// at most 250 ms. On Windows a shutdown does not wake a recv or send already
++// blocked in another thread, so between slices the wait looks at `closed`.
++// Data still ends the wait at once.
++
++#[cfg(windows)]
++mod sys {
++    #[repr(C)]
++    pub struct PollFd {
++        pub fd: usize,
++        pub events: i16,
++        pub revents: i16,
++    }
++    pub const IN: i16 = 0x0100; // POLLRDNORM
++    pub const OUT: i16 = 0x0010; // POLLWRNORM
++    #[link(name = "ws2_32")]
++    extern "system" {
++        fn WSAPoll(fds: *mut PollFd, n: u32, timeout_ms: i32) -> i32;
++    }
++    pub fn poll(s: &impl std::os::windows::io::AsRawSocket, events: i16, ms: i32) -> bool {
++        let mut p = PollFd { fd: s.as_raw_socket() as usize, events, revents: 0 };
++        // Non-zero: ready, ended or failed. The call that follows reports which.
++        unsafe { WSAPoll(&mut p, 1, ms) != 0 }
++    }
++}
++#[cfg(unix)]
++mod sys {
++    #[repr(C)]
++    pub struct PollFd {
++        pub fd: i32,
++        pub events: i16,
++        pub revents: i16,
++    }
++    pub const IN: i16 = 0x1;
++    pub const OUT: i16 = 0x4;
++    #[cfg(target_os = "linux")]
++    type NFds = u64;
++    #[cfg(not(target_os = "linux"))]
++    type NFds = u32;
++    extern "C" {
++        fn poll(fds: *mut PollFd, n: NFds, timeout_ms: i32) -> i32;
++    }
++    pub use self::wait as poll_one;
++    pub fn wait(s: &impl std::os::fd::AsRawFd, events: i16, ms: i32) -> bool {
++        let mut p = PollFd { fd: s.as_raw_fd(), events, revents: 0 };
++        unsafe { poll(&mut p, 1, ms) != 0 }
++    }
++}
++#[cfg(windows)]
++use sys::poll as poll_socket;
++#[cfg(unix)]
++use sys::poll_one as poll_socket;
++
++/// Why a wait ended without the socket being ready.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum Stop {
++    Closed,
++    TimedOut,
++}
++
++impl From<Stop> for std::io::Error {
++    fn from(s: Stop) -> Self {
++        match s {
++            Stop::Closed => ErrorKind::NotConnected.into(),
++            Stop::TimedOut => ErrorKind::TimedOut.into(),
++        }
++    }
++}
++
++#[cfg(windows)]
++pub(crate) trait Pollable: std::os::windows::io::AsRawSocket {}
++#[cfg(windows)]
++impl<T: std::os::windows::io::AsRawSocket> Pollable for T {}
++#[cfg(unix)]
++pub(crate) trait Pollable: std::os::fd::AsRawFd {}
++#[cfg(unix)]
++impl<T: std::os::fd::AsRawFd> Pollable for T {}
++
++/// Wait until `s` can be read (or written), `closed` is set, or `deadline`.
++pub(crate) fn wait_ready(
++    s: &impl Pollable,
++    write: bool,
++    closed: &AtomicBool,
++    deadline: Option<Instant>,
++) -> Result<(), Stop> {
++    loop {
++        if closed.load(Ordering::Acquire) {
++            return Err(Stop::Closed);
++        }
++        let mut slice = 250u128;
++        if let Some(d) = deadline {
++            let left = d.saturating_duration_since(Instant::now());
++            if left.is_zero() {
++                return Err(Stop::TimedOut);
++            }
++            slice = slice.min(left.as_micros().div_ceil(1000));
++        }
++        if poll_socket(s, if write { sys::OUT } else { sys::IN }, slice as i32) {
++            return Ok(());
++        }
++    }
++}
++
++/// `ms` 0 or less means no limit.
++pub(crate) fn deadline_in(ms: i64) -> Option<Instant> {
++    (ms > 0).then(|| Instant::now() + Duration::from_millis(ms as u64))
++}
++
++/// One TCP connection. Threads share it through an `Arc`, so a send or receive
++/// never duplicates the socket, and the socket is only released when the last
++/// user has let go.
++pub(crate) struct Conn {
++    pub(crate) s: TcpStream,
++    pub(crate) closed: AtomicBool,
++    /// The program asked for `tcp_set_nonblocking`: a recv must not wait.
++    nowait: AtomicBool,
++    send_limit_ms: AtomicU64,
++}
++
++impl Conn {
++    pub(crate) fn new(s: TcpStream) -> std::io::Result<Arc<Conn>> {
++        s.set_nonblocking(true)?;
++        Ok(Arc::new(Conn {
++            s,
++            closed: AtomicBool::new(false),
++            nowait: AtomicBool::new(false),
++            send_limit_ms: AtomicU64::new(0),
++        }))
++    }
++
++    pub(crate) fn wait(&self, write: bool, deadline: Option<Instant>) -> Result<(), Stop> {
++        wait_ready(&self.s, write, &self.closed, deadline)
++    }
++
++    /// One read that waits for data until `deadline`. 0 is a clean end.
++    pub(crate) fn read(&self, buf: &mut [u8], deadline: Option<Instant>) -> std::io::Result<usize> {
++        loop {
++            match (&self.s).read(buf) {
++                Err(e) if e.kind() == ErrorKind::WouldBlock => self.wait(false, deadline)?,
++                Err(e) if e.kind() == ErrorKind::Interrupted => {}
++                done => return done,
++            }
++        }
++    }
++
++    /// Write everything. Gives up at `deadline`, or after the send limit
++    /// passes with nothing at all getting through. The count of bytes that did
++    /// get through is returned with the error.
++    pub(crate) fn write_all(
++        &self,
++        data: &[u8],
++        deadline: Option<Instant>,
++    ) -> Result<(), (usize, std::io::Error)> {
++        let limit = self.send_limit_ms.load(Ordering::Relaxed) as i64;
++        let mut done = 0;
++        let mut stalled = deadline_in(limit);
++        while done < data.len() {
++            if self.closed.load(Ordering::Acquire) {
++                return Err((done, Stop::Closed.into()));
++            }
++            match (&self.s).write(&data[done..]) {
++                Ok(0) => return Err((done, ErrorKind::WriteZero.into())),
++                Ok(n) => {
++                    done += n;
++                    stalled = deadline_in(limit);
++                }
++                Err(e) if e.kind() == ErrorKind::WouldBlock => {
++                    let until = match (deadline, stalled) {
++                        (Some(a), Some(b)) => Some(a.min(b)),
++                        (a, b) => a.or(b),
++                    };
++                    self.wait(true, until).map_err(|s| (done, s.into()))?;
++                }
++                Err(e) if e.kind() == ErrorKind::Interrupted => {}
++                Err(e) => return Err((done, e)),
++            }
++        }
++        Ok(())
++    }
++
++    /// Wake every thread waiting on this connection and end it both ways.
++    pub(crate) fn close(&self) {
++        self.closed.store(true, Ordering::Release);
++        let _ = self.s.shutdown(Shutdown::Both);
++    }
++
++    /// `send_limit_ms` 0: no limit. `keepalive_s` 0: no keepalive.
++    pub(crate) fn tune(&self, send_limit_ms: i64, keepalive_s: i64) -> std::io::Result<()> {
++        self.send_limit_ms.store(send_limit_ms.max(0) as u64, Ordering::Relaxed);
++        let s = socket2::SockRef::from(&self.s);
++        if keepalive_s <= 0 {
++            return s.set_keepalive(false);
++        }
++        let every = Duration::from_secs(keepalive_s as u64);
++        s.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(every).with_interval(every))
++    }
++}
++
++/// Blocking reads and writes, for code that works on a stream (websockets).
++pub(crate) struct Stream(pub(crate) Arc<Conn>);
++
++impl Read for Stream {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        self.0.read(buf, None)
++    }
++}
++
++impl Write for Stream {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        match self.0.write_all(buf, None) {
++            Ok(()) => Ok(buf.len()),
++            Err((0, e)) => Err(e),
++            Err((n, _)) => Ok(n),
++        }
++    }
++    fn flush(&mut self) -> std::io::Result<()> {
++        Ok(())
++    }
++}
++
++pub(crate) struct Listener {
++    s: TcpListener,
++    closed: AtomicBool,
++    nowait: AtomicBool,
++    /// Nagle off on accepted connections.
++    nodelay: bool,
++}
++
++impl Listener {
++    fn new(s: TcpListener, nodelay: bool) -> std::io::Result<Arc<Listener>> {
++        s.set_nonblocking(true)?;
++        Ok(Arc::new(Listener {
++            s,
++            closed: AtomicBool::new(false),
++            nowait: AtomicBool::new(false),
++            nodelay,
++        }))
++    }
++
++    /// The next connection; `None` when the listener is closed or fails, or
++    /// nothing is waiting and `wait` is false.
++    fn accept(&self, wait: bool) -> std::io::Result<TcpStream> {
++        loop {
++            if self.closed.load(Ordering::Acquire) {
++                return Err(Stop::Closed.into());
++            }
++            match self.s.accept() {
++                Ok((s, _)) => {
++                    if self.nodelay {
++                        let _ = s.set_nodelay(true);
++                    }
++                    return Ok(s);
++                }
++                Err(e) if e.kind() == ErrorKind::WouldBlock && wait => {
++                    wait_ready(&self.s, false, &self.closed, None)?
++                }
++                // A caller that gave up while it was still waiting.
++                Err(e) if matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset) && wait => {}
++                Err(e) => return Err(e),
++            }
++        }
++    }
++}
++
++pub(crate) fn conn(fd: i64) -> Option<Arc<Conn>> {
++    with_socket_table(|t| match t.map.get(&fd) {
++        Some(SocketEntry::Stream(c)) => Some(Arc::clone(c)),
++        _ => None,
++    })
++}
++
++fn listener(fd: i64) -> Option<Arc<Listener>> {
+     with_socket_table(|t| match t.map.get(&fd) {
+-        Some(SocketEntry::Stream(s)) => s.try_clone().ok(),
++        Some(SocketEntry::Listener(l)) => Some(Arc::clone(l)),
+         _ => None,
+     })
+ }
+ 
++fn add_stream(s: TcpStream) -> i64 {
++    match Conn::new(s) {
++        Ok(c) => with_socket_table(|t| t.insert(SocketEntry::Stream(c))),
++        Err(_) => -1,
++    }
++}
++
++fn add_listener(s: TcpListener, nodelay: bool) -> i64 {
++    match Listener::new(s, nodelay) {
++        Ok(l) => with_socket_table(|t| t.insert(SocketEntry::Listener(l))),
++        Err(_) => -1,
++    }
++}
++
++/// A blocking stream over an open connection.
++pub(crate) fn with_tcp_stream(fd: i64) -> Option<Stream> {
++    conn(fd).map(Stream)
++}
++
+ /// Connects to a TCP server at `host:port`.
+ ///
+ /// Returns a socket descriptor on success, or -1 on error.
+@@ -73,7 +362,7 @@ pub extern "C" fn kryos_tcp_connect(host_ptr: *const u8, host_len: usize, port:
+     // On a coop task, connect off the baton so sibling async tasks run while
+     // the (slow) handshake blocks.
+     match kryos_rt::executor::io_offload(|| TcpStream::connect(&addr)) {
+-        Ok(stream) => with_socket_table(|table| table.insert(SocketEntry::Stream(stream))),
++        Ok(stream) => add_stream(stream),
+         Err(_) => -1,
+     }
+ }
+@@ -91,122 +380,250 @@ pub extern "C" fn kryos_tcp_bind(host_ptr: *const u8, host_len: usize, port: u16
+ 
+     let addr = format!("{host}:{port}");
+     match TcpListener::bind(&addr) {
+-        Ok(listener) => {
+-            with_socket_table(|table| table.insert(SocketEntry::Listener(Arc::new(listener))))
+-        }
++        Ok(listener) => add_listener(listener, false),
+         Err(_) => -1,
+     }
+ }
+ 
+ /// Accepts a connection on a TCP listener.
+ ///
+-/// Returns a new stream descriptor on success, or -1 on error.
+-///
+-/// The global socket mutex is released before calling the blocking `accept()`
+-/// so that other socket operations (recv/send/close) on spawned threads can
+-/// proceed while the main thread waits for a new connection.
++/// Returns a new stream descriptor, or -1 on error or when the listener is
++/// closed by another thread.
+ #[no_mangle]
+ pub extern "C" fn kryos_tcp_accept(listener_fd: i64) -> i64 {
+-    // Phase 1: hold the lock only long enough to clone the Arc.
+-    let listener_arc = with_socket_table(|table| match table.map.get(&listener_fd) {
+-        Some(SocketEntry::Listener(l)) => Some(Arc::clone(l)),
+-        _ => None,
+-    });
+-
+-    let listener_arc = match listener_arc {
+-        Some(a) => a,
+-        None => return -1,
+-    };
+-
+-    // Phase 2: block on accept() WITHOUT holding the mutex (off the coop baton
+-    // so other async tasks run while we wait for a connection).
+-    match kryos_rt::executor::io_offload(|| listener_arc.accept()) {
+-        Ok((stream, _addr)) => {
+-            // Phase 3: re-acquire briefly to insert the new stream.
+-            with_socket_table(|table| {
+-                let fd = table.next_fd;
+-                table.next_fd += 1;
+-                table.map.insert(fd, SocketEntry::Stream(stream));
+-                fd
+-            })
+-        }
++    let Some(l) = listener(listener_fd) else { return -1 };
++    let wait = !l.nowait.load(Ordering::Relaxed);
++    match kryos_rt::executor::io_offload(|| l.accept(wait)) {
++        Ok(stream) => add_stream(stream),
+         Err(_) => -1,
+     }
+ }
+ 
+-/// Sends data over a TCP stream.
++/// Sends all of `data` over a TCP stream.
+ ///
+-/// Returns the number of bytes written, or -1 on error.
+-///
+-/// The global socket mutex is released before calling the blocking `write()`
+-/// so that other socket operations (accept/recv/close on other fds) can
+-/// proceed concurrently.
++/// Returns the number of bytes written (less than `len` only when the
++/// connection failed or timed out part way), or -1 on error.
+ #[no_mangle]
+ pub extern "C" fn kryos_tcp_send(fd: i64, data: *const u8, len: usize) -> i64 {
+     if data.is_null() || len == 0 {
+         return -1;
+     }
+     let slice = unsafe { std::slice::from_raw_parts(data, len) };
+-
+-    // Phase 1: hold the lock only long enough to clone the stream handle.
+-    let mut stream = match with_socket_table(|table| match table.map.get(&fd) {
+-        Some(SocketEntry::Stream(s)) => s.try_clone().ok(),
+-        _ => None,
+-    }) {
+-        Some(s) => s,
+-        None => return -1,
+-    };
+-
+-    // Phase 2: blocking I/O WITHOUT holding the mutex (off the coop baton).
+-    match kryos_rt::executor::io_offload(|| stream.write(slice)) {
+-        Ok(n) => n as i64,
+-        Err(_) => -1,
++    let Some(c) = conn(fd) else { return -1 };
++    match kryos_rt::executor::io_offload(|| c.write_all(slice, None)) {
++        Ok(()) => len as i64,
++        Err((0, _)) => -1,
++        Err((n, _)) => n as i64,
+     }
+ }
+ 
+ /// Receives data from a TCP stream.
+ ///
+-/// Returns the number of bytes read, 0 on EOF, or -1 on error.
+-///
+-/// The global socket mutex is released before calling the blocking `read()`
+-/// so that other socket operations (accept/send/close on other fds) can
+-/// proceed concurrently. This is critical for servers that handle multiple
+-/// connections from spawned threads.
++/// Returns the number of bytes read, 0 on EOF (or when another thread closed
++/// the connection), or -1 on error.
+ #[no_mangle]
+ pub extern "C" fn kryos_tcp_recv(fd: i64, buf: *mut u8, buf_len: usize) -> i64 {
+     if buf.is_null() || buf_len == 0 {
+         return -1;
+     }
+     let slice = unsafe { std::slice::from_raw_parts_mut(buf, buf_len) };
+-
+-    // Phase 1: hold the lock only long enough to clone the stream handle.
+-    let mut stream = match with_socket_table(|table| match table.map.get(&fd) {
+-        Some(SocketEntry::Stream(s)) => s.try_clone().ok(),
+-        _ => None,
+-    }) {
+-        Some(s) => s,
+-        None => return -1,
+-    };
+-
+-    // Phase 2: blocking I/O WITHOUT holding the mutex (off the coop baton).
+-    match kryos_rt::executor::io_offload(|| stream.read(slice)) {
++    let Some(c) = conn(fd) else { return -1 };
++    let read = kryos_rt::executor::io_offload(|| {
++        if c.nowait.load(Ordering::Relaxed) {
++            (&c.s).read(slice)
++        } else {
++            c.read(slice, None)
++        }
++    });
++    match read {
+         Ok(n) => n as i64,
++        Err(_) if c.closed.load(Ordering::Acquire) => 0,
+         Err(_) => -1,
+     }
+ }
+ 
+-/// Closes a socket (stream or listener).
++/// Closes a socket (stream or listener). Threads waiting on it are woken.
+ ///
+ /// Returns 0 on success, -1 if the fd was not found.
+ #[no_mangle]
+ pub extern "C" fn kryos_socket_close(fd: i64) -> i32 {
+-    with_socket_table(|table| {
+-        if table.map.remove(&fd).is_some() {
++    match with_socket_table(|table| table.map.remove(&fd)) {
++        Some(SocketEntry::Stream(c)) => {
++            c.close();
+             0
+-        } else {
+-            -1
+         }
+-    })
++        Some(SocketEntry::Listener(l)) => {
++            l.closed.store(true, Ordering::Release);
++            0
++        }
++        None => -1,
++    }
++}
++
++// ── knet: addresses as 16 bytes, limits everywhere ───────────────────────────
++
++/// The socket address for 16 bytes at `addr`; `None` when `addr` is 0.
++pub(crate) unsafe fn sock_addr(addr: i64, port: i64) -> Option<SocketAddr> {
++    if addr == 0 || !(0..=65535).contains(&port) {
++        return None;
++    }
++    Some(SocketAddr::new(from16(*(addr as *const [u8; 16])), port as u16))
++}
++
++/// Writes the 16-byte form of `ip` at `out` unless `out` is 0.
++pub(crate) unsafe fn put_addr(out: i64, ip: IpAddr) {
++    if out != 0 {
++        std::ptr::copy_nonoverlapping(to16(ip).as_ptr(), out as *mut u8, 16);
++    }
++}
++
++/// A socket bound to `addr`, or to every address of both families when `addr`
++/// is 0 or `::`.
++pub(crate) unsafe fn bound_socket(
++    addr: i64,
++    port: i64,
++    kind: socket2::Type,
++) -> std::io::Result<socket2::Socket> {
++    if !(0..=65535).contains(&port) {
++        return Err(ErrorKind::InvalidInput.into());
++    }
++    let ip = match sock_addr(addr, port) {
++        Some(a) => a.ip(),
++        None => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
++    };
++    let at = SocketAddr::new(ip, port as u16);
++    let s = socket2::Socket::new(socket2::Domain::for_address(at), kind, None)?;
++    if at.is_ipv6() {
++        s.set_only_v6(!ip.is_unspecified())?;
++    }
++    // Not on Windows, where it lets another program take the port over.
++    #[cfg(unix)]
++    s.set_reuse_address(kind == socket2::Type::STREAM)?;
++    s.bind(&at.into())?;
++    Ok(s)
++}
++
++/// Why [`connect`] failed, as the code the program gets.
++pub(crate) const REFUSED: i64 = -1;
++pub(crate) const TOO_SLOW: i64 = -2;
++pub(crate) const BAD_SOURCE: i64 = -3;
++
++/// Connect to `to`, from `source` if given, within `limit_ms` (0: the
++/// system's own limit).
++pub(crate) fn connect(to: SocketAddr, source: Option<IpAddr>, limit_ms: i64) -> Result<TcpStream, i64> {
++    let s = socket2::Socket::new(socket2::Domain::for_address(to), socket2::Type::STREAM, None)
++        .map_err(|_| REFUSED)?;
++    if let Some(ip) = source {
++        if ip.is_ipv4() != to.is_ipv4() {
++            return Err(BAD_SOURCE);
++        }
++        s.bind(&SocketAddr::new(ip, 0).into()).map_err(|_| BAD_SOURCE)?;
++    }
++    let done = if limit_ms > 0 {
++        s.connect_timeout(&to.into(), Duration::from_millis(limit_ms as u64))
++    } else {
++        s.connect(&to.into())
++    };
++    done.map_err(|e| if e.kind() == ErrorKind::TimedOut { TOO_SLOW } else { REFUSED })?;
++    let s: TcpStream = s.into();
++    let _ = s.set_nodelay(true);
++    Ok(s)
++}
++
++/// Returns a handle, -1 refused or unreachable, -2 too slow, -3 source
++/// address not usable. `src` 0: the system picks.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64 {
++    let Some(to) = sock_addr(addr, port) else { return REFUSED };
++    let source = sock_addr(src, 0).map(|a| a.ip());
++    match kryos_rt::executor::io_offload(|| connect(to, source, limit_ms)) {
++        Ok(s) => add_stream(s),
++        Err(code) => code,
++    }
++}
++
++/// `addr` 0: every address, IPv4 and IPv6 on one listener. `port` 0: any.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tcp_listen_addr(addr: i64, port: i64, backlog: i64) -> i64 {
++    let mut backlog = backlog.clamp(1, 4096) as i32;
++    // Windows cuts anything above 200 down to 200 unless it is asked with
++    // SOMAXCONN_HINT, which is the negative number.
++    if cfg!(windows) && backlog > 200 {
++        backlog = -backlog;
++    }
++    let made = bound_socket(addr, port, socket2::Type::STREAM).and_then(|s| {
++        s.listen(backlog)?;
++        Ok(TcpListener::from(s))
++    });
++    match made {
++        Ok(l) => add_listener(l, true),
++        Err(_) => -1,
++    }
++}
++
++/// Fills the 16-byte `local` and `peer` (either may be 0) and returns
++/// `local_port * 65536 + peer_port`, or -1. A listener has no peer: zeros.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tcp_names(fd: i64, local: i64, peer: i64) -> i64 {
++    let (here, there) = if let Some(c) = conn(fd) {
++        match (c.s.local_addr(), c.s.peer_addr()) {
++            (Ok(a), Ok(b)) => (a, Some(b)),
++            _ => return -1,
++        }
++    } else if let Some(l) = listener(fd) {
++        match l.s.local_addr() {
++            Ok(a) => (a, None),
++            Err(_) => return -1,
++        }
++    } else {
++        return -1;
++    };
++    put_addr(local, here.ip());
++    let mut peer_port = 0;
++    match there {
++        Some(b) => {
++            put_addr(peer, b.ip());
++            peer_port = b.port() as i64;
++        }
++        None if peer != 0 => std::ptr::write_bytes(peer as *mut u8, 0, 16),
++        None => {}
++    }
++    here.port() as i64 * 65536 + peer_port
++}
++
++/// n, 0 ended, -1 failed (or closed here), -2 time is up. `ms` 0: no limit.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64 {
++    if buf == 0 || len <= 0 {
++        return -1;
++    }
++    let slice = std::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
++    let Some(c) = conn(fd) else { return -1 };
++    let deadline = deadline_in(ms);
++    match kryos_rt::executor::io_offload(|| c.read(slice, deadline)) {
++        Ok(n) if !c.closed.load(Ordering::Acquire) => n as i64,
++        Err(e) if e.kind() == ErrorKind::TimedOut => -2,
++        _ => -1,
++    }
++}
++
++/// We send nothing more; receiving goes on.
++#[no_mangle]
++pub extern "C" fn kryos_tcp_finish(fd: i64) -> i64 {
++    match conn(fd) {
++        Some(c) if c.s.shutdown(Shutdown::Write).is_ok() => 0,
++        _ => -1,
++    }
++}
++
++/// `send_limit_ms`: a send that moves nothing for this long fails (0: no
++/// limit). `keepalive_s`: probe an idle connection this often (0: not at all).
++#[no_mangle]
++pub extern "C" fn kryos_tcp_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64 {
++    match conn(fd) {
++        Some(c) if c.tune(send_limit_ms, keepalive_s).is_ok() => 0,
++        _ => -1,
++    }
+ }
+ 
+ // ── Kryos-string-handle wrappers ─────────────────────────────────────────────
+@@ -316,14 +733,11 @@ pub extern "C" fn kryos_socket_close_ks(fd: i64) -> i64 {
+ //
+ // On top of this, `std.poll` provides a slightly higher-level interface.
+ 
+-/// Remove and return the underlying TcpStream for the given fd.
+-/// Used by the TLS module to promote a raw TCP fd to a TLS server stream.
+-/// Returns None if the fd is not found or is not a stream.
+-pub(crate) fn take_tcp_stream(fd: i64) -> Option<TcpStream> {
++/// Remove and return the connection for the given fd (TLS takes it over).
++pub(crate) fn take_conn(fd: i64) -> Option<Arc<Conn>> {
+     with_socket_table(|table| match table.map.remove(&fd) {
+-        Some(SocketEntry::Stream(s)) => Some(s),
++        Some(SocketEntry::Stream(c)) => Some(c),
+         Some(other) => {
+-            // Not a stream - put it back to avoid breaking the caller
+             table.map.insert(fd, other);
+             None
+         }
+@@ -335,71 +749,42 @@ pub(crate) fn take_tcp_stream(fd: i64) -> Option<TcpStream> {
+ /// Returns 0 on success, -1 on failure.
+ #[no_mangle]
+ pub extern "C" fn kryos_tcp_set_nonblocking(fd: i64, nonblocking: i64) -> i64 {
+-    let nb = nonblocking != 0;
+-    with_socket_table(|table| {
+-        match table.map.get(&fd) {
+-            Some(SocketEntry::Stream(s)) => s.set_nonblocking(nb).map(|_| 0).unwrap_or(-1),
+-            Some(SocketEntry::Listener(l)) => l.set_nonblocking(nb).map(|_| 0).unwrap_or(-1),
+-            None => -1,
+-        }
+-    })
++    let flag = nonblocking != 0;
++    if let Some(c) = conn(fd) {
++        c.nowait.store(flag, Ordering::Relaxed);
++    } else if let Some(l) = listener(fd) {
++        l.nowait.store(flag, Ordering::Relaxed);
++    } else {
++        return -1;
++    }
++    0
+ }
+ 
+ /// Non-blocking accept. Returns the new stream fd, 0 if no pending connection
+ /// (would-block), or -1 on error.
+ #[no_mangle]
+ pub extern "C" fn kryos_tcp_try_accept(listener_fd: i64) -> i64 {
+-    let listener_arc = with_socket_table(|table| match table.map.get(&listener_fd) {
+-        Some(SocketEntry::Listener(l)) => Some(Arc::clone(l)),
+-        _ => None,
+-    });
+-    let listener_arc = match listener_arc {
+-        Some(a) => a,
+-        None => return -1,
+-    };
+-    match listener_arc.accept() {
+-        Ok((stream, _addr)) => {
++    let Some(l) = listener(listener_fd) else { return -1 };
++    match l.accept(false) {
++        Ok(stream) => {
++            let fd = add_stream(stream);
+             // Inherit non-blocking from listener for convenience.
+-            let _ = stream.set_nonblocking(true);
+-            with_socket_table(|table| {
+-                let fd = table.next_fd;
+-                table.next_fd += 1;
+-                table.map.insert(fd, SocketEntry::Stream(stream));
+-                fd
+-            })
++            kryos_tcp_set_nonblocking(fd, 1);
++            fd
+         }
+-        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
++        Err(ref e) if e.kind() == ErrorKind::WouldBlock => 0,
+         Err(_) => -1,
+     }
+ }
+ 
+-/// Non-blocking recv. Returns:
+-///   > 0  : bytes actually read (data is in the returned string)
+-/// > 0  : EOF (peer closed) OR no data ready (would-block)
+-/// > -1   : error
+-/// > Use tcp_recv_status() to disambiguate 0.
+-///
+-/// For now we encode would-block as an empty string + a thread-local flag;
+-/// callers can simply retry on empty until they want to time out.
++/// Non-blocking recv: whatever is there now, or an empty string (nothing yet,
++/// end, or error).
+ #[no_mangle]
+ pub extern "C" fn kryos_tcp_try_recv_ks(fd: i64, max_bytes: i64) -> i64 {
+-    let buf_len = if max_bytes <= 0 { 4096 } else { max_bytes as usize };
++    let buf_len = if max_bytes <= 0 { 4096 } else { (max_bytes as usize).min(16 << 20) };
+     let mut buf = vec![0u8; buf_len];
+-    let stream_opt = with_socket_table(|table| match table.map.get(&fd) {
+-        Some(SocketEntry::Stream(s)) => s.try_clone().ok(),
+-        _ => None,
+-    });
+-    let mut stream = match stream_opt {
+-        Some(s) => s,
+-        None => return empty_string_handle(),
+-    };
+-    // Force non-blocking just in case the caller didn't set it.
+-    let _ = stream.set_nonblocking(true);
+-    let n = match stream.read(&mut buf) {
+-        Ok(n) => n,
+-        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+-        Err(_) => 0,
+-    };
++    let Some(c) = conn(fd) else { return empty_string_handle() };
++    let n = (&c.s).read(&mut buf).unwrap_or(0);
+     // Build the string with the RUNTIME's constructor, not a hand-rolled
+     // Box. kryos_string_free deallocates the data buffer with
+     // KryosString::layout(cap) -- size cap+1, for the null terminator -- but
+@@ -439,18 +824,12 @@ pub extern "C" fn kryos_poll_readable(fds_arr: *const i64, n_fds: i64, timeout_m
+     loop {
+         let mut mask: i64 = 0;
+         for (i, &fd) in fds.iter().enumerate() {
+-            let ready = with_socket_table(|table| match table.map.get(&fd) {
+-                Some(SocketEntry::Stream(s)) => {
+-                    if let Ok(clone) = s.try_clone() {
+-                        let _ = clone.set_nonblocking(true);
+-                        let mut peek = [0u8; 1];
+-                        // peek without consuming
+-                        matches!(clone.peek(&mut peek), Ok(n) if n > 0)
+-                    } else { false }
+-                }
+-                Some(SocketEntry::Listener(_)) => true, // listeners reported as ready; caller uses try_accept
+-                None => false,
+-            });
++            let ready = match conn(fd) {
++                // peek without consuming
++                Some(c) => matches!(c.s.peek(&mut [0u8; 1]), Ok(n) if n > 0),
++                // listeners reported as ready; caller uses try_accept
++                None => listener(fd).is_some(),
++            };
+             if ready { mask |= 1i64 << i; }
+         }
+         if mask != 0 || std::time::Instant::now() >= deadline {
+diff --git a/compiler/crates/kryos-stdlib-native/src/process.rs b/compiler/crates/kryos-stdlib-native/src/process.rs
+index 77579848b9947a882ddaaa7cfd84aab48f67b15c..7c223c7b60af8c49126de42edc9ddbc2c94fd995 100644
+--- a/compiler/crates/kryos-stdlib-native/src/process.rs
++++ b/compiler/crates/kryos-stdlib-native/src/process.rs
+@@ -157,7 +157,7 @@ pub extern "C" fn kryos_process_exec_simple(cmd_ptr: *const u8, cmd_len: i64) ->
+ /// Returns the number of command-line arguments.
+ #[no_mangle]
+ pub extern "C" fn kryos_process_argc() -> i64 {
+-    std::env::args().count() as i64
++    kryos_rt::builtins::command_line().len() as i64
+ }
+ 
+ /// Returns the Nth command-line argument as a KryosString handle.
+@@ -168,7 +168,7 @@ pub extern "C" fn kryos_process_argv(index: i64) -> i64 {
+         return 0;
+     }
+     let idx = index as usize;
+-    match std::env::args().nth(idx) {
++    match kryos_rt::builtins::command_line().into_iter().nth(idx) {
+         Some(arg) => (unsafe { kryos_string_new(arg.as_ptr(), arg.len() as i64) }) as i64,
+         None => 0,
+     }
+diff --git a/compiler/crates/kryos-stdlib-native/src/tls.rs b/compiler/crates/kryos-stdlib-native/src/tls.rs
+index 13dafce303d7f3da757d4067ca90ae039bb6ce32..d75530e72d900af28ddf32e494598ca4bfac3b9d 100644
+--- a/compiler/crates/kryos-stdlib-native/src/tls.rs
++++ b/compiler/crates/kryos-stdlib-native/src/tls.rs
+@@ -5,47 +5,191 @@
+ //!
+ //! Supports both client-side (TLS connect) and server-side (TLS accept) streams.
+ 
+-use rustls::pki_types::ServerName;
+-use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
++use crate::net::{self, Conn};
++use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
++use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
++use rustls::{CertificateError, ClientConfig, ClientConnection, Connection, DigitallySignedStruct};
++use rustls::{ServerConfig, ServerConnection, SignatureScheme};
+ use std::collections::HashMap;
+-use std::io::{Read, Write};
+-use std::net::TcpStream;
+-use std::sync::atomic::{AtomicI64, Ordering};
++use std::io::{ErrorKind, Read, Write};
++use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
++use std::time::Instant;
+ 
+ static TLS_COUNTER: AtomicI64 = AtomicI64::new(5000);
+ static TLS_SERVER_CFG_COUNTER: AtomicI64 = AtomicI64::new(7000);
+ 
+ // ---------------------------------------------------------------------------
+-// TLS stream enum - holds either a client or a server stream
++// TLS connections
++//
++// Each connection owns its locks; the global table lock is only held to look a
++// handle up. `session` guards the rustls state and is never held across a
++// wait, so one thread can wait in recv while another sends on the same
++// connection. Lock order: `tx` or `rx` first, then `session`.
+ // ---------------------------------------------------------------------------
+ 
+-enum TlsStream {
+-    Client(StreamOwned<ClientConnection, TcpStream>),
+-    Server(StreamOwned<ServerConnection, TcpStream>),
++struct TlsConn {
++    tcp: Arc<Conn>,
++    session: Mutex<Connection>,
++    /// Serialises writers so records reach the socket in order, and holds
++    /// their buffer so a send does not allocate.
++    tx: Mutex<Vec<u8>>,
++    /// Serialises readers.
++    rx: Mutex<()>,
++    closed: AtomicBool,
+ }
+ 
+-impl TlsStream {
+-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+-        match self {
+-            TlsStream::Client(s) => s.write(buf),
+-            TlsStream::Server(s) => s.write(buf),
++/// Encrypted bytes rustls has ready to go, appended to `wire`.
++fn take_records(session: &mut Connection, wire: &mut Vec<u8>) -> std::io::Result<()> {
++    while session.wants_write() {
++        session.write_tls(wire)?;
++    }
++    Ok(())
++}
++
++fn tls_error(e: rustls::Error) -> std::io::Error {
++    std::io::Error::new(ErrorKind::InvalidData, e)
++}
++
++/// Read what has arrived into rustls. `Ok(false)`: nothing was there after all.
++fn feed(session: &mut Connection, tcp: &Conn) -> std::io::Result<Option<usize>> {
++    match session.read_tls(&mut &tcp.s) {
++        Ok(n) => Ok(Some(n)),
++        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(None),
++        Err(e) => Err(e),
++    }
++}
++
++impl TlsConn {
++    /// Complete the handshake, then wrap the connection. The deadline covers
++    /// all of it, however slowly or however steadily bytes arrive.
++    fn establish(mut session: Connection, tcp: Arc<Conn>, deadline: Option<Instant>) -> std::io::Result<TlsConn> {
++        let mut wire = Vec::new();
++        loop {
++            if deadline.is_some_and(|d| Instant::now() >= d) {
++                return Err(ErrorKind::TimedOut.into());
++            }
++            wire.clear();
++            take_records(&mut session, &mut wire)?;
++            tcp.write_all(&wire, deadline).map_err(|(_, e)| e)?;
++            if !session.is_handshaking() {
++                break;
++            }
++            tcp.wait(false, deadline)?;
++            match feed(&mut session, &tcp)? {
++                Some(0) => return Err(ErrorKind::UnexpectedEof.into()),
++                Some(_) => {
++                    if let Err(e) = session.process_new_packets() {
++                        // Tell the peer why before giving up.
++                        wire.clear();
++                        let _ = take_records(&mut session, &mut wire);
++                        let _ = tcp.write_all(&wire, deadline);
++                        return Err(tls_error(e));
++                    }
++                }
++                None => {}
++            }
++        }
++        let _ = tcp.s.set_nodelay(true);
++        Ok(TlsConn { tcp, session: Mutex::new(session), tx: Mutex::new(wire), rx: Mutex::new(()), closed: AtomicBool::new(false) })
++    }
++
++    /// Sends all of `data`.
++    fn send(&self, data: &[u8]) -> std::io::Result<usize> {
++        let mut wire = lock(&self.tx);
++        let mut done = 0;
++        while done < data.len() {
++            wire.clear();
++            {
++                let mut session = lock(&self.session);
++                // rustls takes at most its buffer limit (64 KiB) at a time.
++                let n = session.writer().write(&data[done..])?;
++                if n == 0 {
++                    return Err(ErrorKind::WriteZero.into());
++                }
++                done += n;
++                take_records(&mut session, &mut wire)?;
++            }
++            self.tcp.write_all(&wire, None).map_err(|(_, e)| e)?;
++        }
++        Ok(done)
++    }
++
++    /// Plaintext, or 0 after the peer's close_notify.
++    fn recv(&self, buf: &mut [u8], deadline: Option<Instant>) -> std::io::Result<usize> {
++        let _rx = lock(&self.rx);
++        loop {
++            match lock(&self.session).reader().read(buf) {
++                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
++                done => return done,
++            }
++            // Wait for bytes without holding the session lock.
++            self.tcp.wait(false, deadline)?;
++            let mut session = lock(&self.session);
++            if feed(&mut session, &self.tcp)?.is_some() {
++                session.process_new_packets().map_err(tls_error)?;
++                if session.wants_write() {
++                    // A key update or an alert. If a writer is busy it will
++                    // carry these out with its own records.
++                    drop(session);
++                    if let Ok(mut wire) = self.tx.try_lock() {
++                        wire.clear();
++                        take_records(&mut lock(&self.session), &mut wire)?;
++                        self.tcp.write_all(&wire, deadline).map_err(|(_, e)| e)?;
++                    }
++                }
++            }
++        }
++    }
++
++    /// close_notify and FIN towards the peer; receiving goes on.
++    fn finish(&self) -> std::io::Result<()> {
++        let mut wire = lock(&self.tx);
++        wire.clear();
++        {
++            let mut session = lock(&self.session);
++            session.send_close_notify();
++            take_records(&mut session, &mut wire)?;
+         }
++        self.tcp.write_all(&wire, None).map_err(|(_, e)| e)?;
++        self.tcp.s.shutdown(std::net::Shutdown::Write)
+     }
+ 
+-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+-        match self {
+-            TlsStream::Client(s) => s.read(buf),
+-            TlsStream::Server(s) => s.read(buf),
++    fn close(&self) {
++        self.closed.store(true, Ordering::Release);
++        // Skip the goodbye if a writer is stuck: shutting down frees it.
++        if let Ok(mut wire) = self.tx.try_lock() {
++            wire.clear();
++            {
++                let mut session = lock(&self.session);
++                session.send_close_notify();
++                let _ = take_records(&mut session, &mut wire);
++            }
++            let _ = self.tcp.write_all(&wire, net::deadline_in(1000));
+         }
++        self.tcp.close();
+     }
+ }
+ 
+-fn tls_table() -> &'static Mutex<HashMap<i64, TlsStream>> {
+-    static TABLE: OnceLock<Mutex<HashMap<i64, TlsStream>>> = OnceLock::new();
++fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
++    m.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++fn tls_table() -> &'static Mutex<HashMap<i64, Arc<TlsConn>>> {
++    static TABLE: OnceLock<Mutex<HashMap<i64, Arc<TlsConn>>>> = OnceLock::new();
+     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+ }
+ 
++fn tls_conn(fd: i64) -> Option<Arc<TlsConn>> {
++    lock(tls_table()).get(&fd).cloned()
++}
++
++fn register(conn: TlsConn) -> i64 {
++    let id = TLS_COUNTER.fetch_add(1, Ordering::Relaxed);
++    lock(tls_table()).insert(id, Arc::new(conn));
++    id
++}
++
+ // ---------------------------------------------------------------------------
+ // Server config table — stores Arc<ServerConfig> keyed by i64 handles
+ // ---------------------------------------------------------------------------
+@@ -93,54 +237,210 @@ unsafe fn ptr_to_str<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
+ // Client-side: tls_connect
+ // ---------------------------------------------------------------------------
+ 
+-/// Establish a TLS connection to `host:port`.
+-/// Returns a positive handle on success, -1 on failure.
++/// Why a handshake did not happen, as the code the program gets.
++const NO_CONNECTION: i64 = -1;
++const TOO_SLOW: i64 = -2;
++const BAD_CERTIFICATE: i64 = -4;
++const FAILED: i64 = -5;
++
++fn handshake_code(e: &std::io::Error) -> i64 {
++    if e.kind() == ErrorKind::TimedOut {
++        return TOO_SLOW;
++    }
++    match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
++        // The signature check failing means the peer does not own the key.
++        Some(rustls::Error::InvalidCertificate(CertificateError::BadSignature)) => FAILED,
++        Some(rustls::Error::InvalidCertificate(_)) => BAD_CERTIFICATE,
++        _ => FAILED,
++    }
++}
++
++fn client_session(config: Arc<ClientConfig>, name: ServerName<'static>, tcp: Arc<Conn>, deadline: Option<Instant>) -> i64 {
++    let Ok(session) = ClientConnection::new(config, name) else { return FAILED };
++    match TlsConn::establish(session.into(), tcp, deadline) {
++        Ok(conn) => register(conn),
++        Err(e) => handshake_code(&e),
++    }
++}
++
++fn connect_with(host: &str, port: u16, config: Arc<ClientConfig>) -> Option<i64> {
++    let name = ServerName::try_from(host.to_string()).ok()?;
++    let id = kryos_rt::executor::io_offload(|| {
++        let Ok(tcp) = std::net::TcpStream::connect((host, port)).and_then(Conn::new) else {
++            return NO_CONNECTION;
++        };
++        client_session(config, name, tcp, net::deadline_in(10_000))
++    });
++    (id > 0).then_some(id)
++}
++
++// ---------------------------------------------------------------------------
++// knet: one server, known by the fingerprint of its certificate
++// ---------------------------------------------------------------------------
++
++#[derive(Debug)]
++struct Pinned {
++    pin: [u8; 32],
++    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
++}
++
++impl ServerCertVerifier for Pinned {
++    fn verify_server_cert(
++        &self,
++        end_entity: &CertificateDer<'_>,
++        _: &[CertificateDer<'_>],
++        _: &ServerName<'_>,
++        _: &[u8],
++        _: UnixTime,
++    ) -> Result<ServerCertVerified, rustls::Error> {
++        if ring::digest::digest(&ring::digest::SHA256, end_entity).as_ref() == self.pin {
++            Ok(ServerCertVerified::assertion())
++        } else {
++            Err(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure))
++        }
++    }
++
++    fn verify_tls12_signature(
++        &self,
++        _: &[u8],
++        _: &CertificateDer<'_>,
++        _: &DigitallySignedStruct,
++    ) -> Result<HandshakeSignatureValid, rustls::Error> {
++        Err(rustls::Error::General("TLS 1.2 is not offered".into()))
++    }
++
++    fn verify_tls13_signature(
++        &self,
++        message: &[u8],
++        cert: &CertificateDer<'_>,
++        dss: &DigitallySignedStruct,
++    ) -> Result<HandshakeSignatureValid, rustls::Error> {
++        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
++    }
++
++    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
++        self.algorithms.supported_schemes()
++    }
++}
++
++/// One config per pin, kept so that sessions can be resumed.
++fn pinned_config(pin: [u8; 32]) -> Arc<ClientConfig> {
++    static CONFIGS: OnceLock<Mutex<HashMap<[u8; 32], Arc<ClientConfig>>>> = OnceLock::new();
++    let mut configs = lock(CONFIGS.get_or_init(Default::default));
++    if configs.len() >= 32 && !configs.contains_key(&pin) {
++        configs.clear();
++    }
++    configs
++        .entry(pin)
++        .or_insert_with(|| {
++            let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
++            Arc::new(
++                ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
++                    .dangerous()
++                    .with_custom_certificate_verifier(Arc::new(Pinned { pin, algorithms }))
++                    .with_no_client_auth(),
++            )
++        })
++        .clone()
++}
++
++/// TLS 1.3 to `addr:port`, accepting exactly the certificate whose SHA-256 is
++/// the 32 bytes at `pin`. Returns a handle, -1 no connection, -2 too slow, -3
++/// source address not usable, -4 wrong certificate, -5 TLS failed. `limit_ms`
++/// covers connecting and the handshake together.
+ #[no_mangle]
+-pub unsafe extern "C" fn kryos_tls_connect(host_ptr: *const u8, host_len: usize, port: u16) -> i64 {
++pub unsafe extern "C" fn kryos_tls_connect_pin(addr: i64, port: i64, pin: i64, src: i64, limit_ms: i64) -> i64 {
+     ensure_crypto_provider();
++    let (Some(to), true) = (net::sock_addr(addr, port), pin != 0) else { return NO_CONNECTION };
++    let pin = *(pin as *const [u8; 32]);
++    let source = net::sock_addr(src, 0).map(|a| a.ip());
++    let deadline = net::deadline_in(limit_ms);
++    kryos_rt::executor::io_offload(|| {
++        let tcp = match net::connect(to, source, limit_ms) {
++            Ok(s) => s,
++            Err(code) => return code,
++        };
++        let Ok(tcp) = Conn::new(tcp) else { return NO_CONNECTION };
++        client_session(pinned_config(pin), ServerName::IpAddress(to.ip().into()), tcp, deadline)
++    })
++}
+ 
+-    let host = match ptr_to_str(host_ptr, host_len) {
+-        Some(s) => s,
+-        None => return -1,
+-    };
+-
+-    let server_name = match ServerName::try_from(host.to_string()) {
+-        Ok(n) => n,
+-        Err(_) => return -1,
+-    };
++/// Ordinary web TLS (public CAs) over the TCP connection `tcp_fd`, which is
++/// used up either way. `host` may be a name or an address. Returns a handle,
++/// -1 bad handle or name, -2 too slow, -4 certificate refused, -5 TLS failed.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tls_wrap(tcp_fd: i64, host: i64, host_len: i64, limit_ms: i64) -> i64 {
++    ensure_crypto_provider();
++    let Some(tcp) = net::take_conn(tcp_fd) else { return NO_CONNECTION };
++    if host == 0 || !(1..=253).contains(&host_len) {
++        return NO_CONNECTION;
++    }
++    let bytes = std::slice::from_raw_parts(host as *const u8, host_len as usize);
++    let Ok(host) = std::str::from_utf8(bytes) else { return NO_CONNECTION };
++    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
++    let Ok(name) = ServerName::try_from(host.to_string()) else { return NO_CONNECTION };
++    static WEB: OnceLock<Arc<ClientConfig>> = OnceLock::new();
++    let config = WEB.get_or_init(make_tls_config).clone();
++    let deadline = net::deadline_in(limit_ms);
++    kryos_rt::executor::io_offload(|| client_session(config, name, tcp, deadline))
++}
+ 
+-    let config = make_tls_config();
+-    let conn = match ClientConnection::new(config, server_name) {
+-        Ok(c) => c,
+-        Err(_) => return -1,
+-    };
++/// Establish a TLS connection to `host:port`.
++/// Returns a positive handle on success, -1 on failure (including a rejected
++/// certificate).
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tls_connect(host_ptr: *const u8, host_len: usize, port: u16) -> i64 {
++    ensure_crypto_provider();
++    match ptr_to_str(host_ptr, host_len) {
++        Some(host) => connect_with(host, port, make_tls_config()).unwrap_or(-1),
++        None => -1,
++    }
++}
+ 
+-    let tcp = match TcpStream::connect(format!("{host}:{port}")) {
+-        Ok(s) => s,
+-        Err(_) => return -1,
++/// Like `kryos_tls_connect`, but trusts ONLY the CA certificates in the PEM
++/// file at `ca_ptr`. Public CAs are not consulted. Returns -1 on failure.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tls_connect_ca(
++    host_ptr: *const u8,
++    host_len: usize,
++    port: u16,
++    ca_ptr: *const u8,
++    ca_len: usize,
++) -> i64 {
++    ensure_crypto_provider();
++    let (Some(host), Some(ca)) = (ptr_to_str(host_ptr, host_len), ptr_to_str(ca_ptr, ca_len)) else {
++        return -1;
+     };
++    let Some(config) = private_ca_config(ca) else { return -1 };
++    connect_with(host, port, config).unwrap_or(-1)
++}
+ 
+-    let stream = StreamOwned::new(conn, tcp);
+-    let id = TLS_COUNTER.fetch_add(1, Ordering::Relaxed);
+-    tls_table().lock().unwrap().insert(id, TlsStream::Client(stream));
+-    id
++fn private_ca_config(path: &str) -> Option<Arc<ClientConfig>> {
++    let pem = std::fs::read(path).ok()?;
++    let mut roots = rustls::RootCertStore::empty();
++    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
++        roots.add(cert.ok()?).ok()?;
++    }
++    if roots.is_empty() {
++        return None;
++    }
++    Some(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()))
+ }
+ 
+ // ---------------------------------------------------------------------------
+ // Shared send / recv / close (work for both client and server streams)
+ // ---------------------------------------------------------------------------
+ 
+-/// Send data over a TLS stream.
+-/// Returns bytes written, or -1 on error.
++/// Send all of `data` over a TLS stream.
++/// Returns `len`, or -1 on error.
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_tls_send(fd: i64, data: *const u8, len: usize) -> i64 {
+     if data.is_null() || len == 0 {
+         return -1;
+     }
+     let slice = std::slice::from_raw_parts(data, len);
+-    let mut guard = tls_table().lock().unwrap();
+-    match guard.get_mut(&fd) {
+-        Some(stream) => match stream.write(slice) {
++    match tls_conn(fd) {
++        Some(conn) => match kryos_rt::executor::io_offload(|| conn.send(slice)) {
+             Ok(n) => n as i64,
+             Err(_) => -1,
+         },
+@@ -156,9 +456,8 @@ pub unsafe extern "C" fn kryos_tls_recv(fd: i64, buf: *mut u8, buf_len: usize) -
+         return -1;
+     }
+     let slice = std::slice::from_raw_parts_mut(buf, buf_len);
+-    let mut guard = tls_table().lock().unwrap();
+-    match guard.get_mut(&fd) {
+-        Some(stream) => match stream.read(slice) {
++    match tls_conn(fd) {
++        Some(conn) => match kryos_rt::executor::io_offload(|| conn.recv(slice, None)) {
+             Ok(n) => n as i64,
+             Err(_) => -1,
+         },
+@@ -166,14 +465,51 @@ pub unsafe extern "C" fn kryos_tls_recv(fd: i64, buf: *mut u8, buf_len: usize) -
+     }
+ }
+ 
+-/// Flush and close a TLS stream.
++/// n, 0 ended, -1 failed (or closed here), -2 time is up. `ms` 0: no limit.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tls_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64 {
++    if buf == 0 || len <= 0 {
++        return -1;
++    }
++    let slice = std::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
++    let Some(conn) = tls_conn(fd) else { return -1 };
++    let deadline = net::deadline_in(ms);
++    match kryos_rt::executor::io_offload(|| conn.recv(slice, deadline)) {
++        Ok(n) if !conn.closed.load(Ordering::Acquire) => n as i64,
++        Err(e) if e.kind() == ErrorKind::TimedOut => -2,
++        _ => -1,
++    }
++}
++
++/// close_notify and FIN towards the peer; receiving goes on.
++#[no_mangle]
++pub extern "C" fn kryos_tls_finish(fd: i64) -> i64 {
++    match tls_conn(fd) {
++        Some(conn) if kryos_rt::executor::io_offload(|| conn.finish()).is_ok() => 0,
++        _ => -1,
++    }
++}
++
++/// As `kryos_tcp_tune`, for the connection under a TLS handle.
++#[no_mangle]
++pub extern "C" fn kryos_tls_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64 {
++    match tls_conn(fd) {
++        Some(conn) if conn.tcp.tune(send_limit_ms, keepalive_s).is_ok() => 0,
++        _ => -1,
++    }
++}
++
++/// Flush and close a TLS stream. Threads waiting on it are woken.
+ /// Returns 0 on success, -1 if handle unknown.
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_tls_close(fd: i64) -> i32 {
+-    if tls_table().lock().unwrap().remove(&fd).is_some() {
+-        0
+-    } else {
+-        -1
++    let conn = lock(tls_table()).remove(&fd);
++    match conn {
++        Some(conn) => {
++            conn.close();
++            0
++        }
++        None => -1,
+     }
+ }
+ 
+@@ -191,6 +527,16 @@ pub unsafe extern "C" fn kryos_tls_server_config(
+     cert_path_len: usize,
+     key_path_ptr: *const u8,
+     key_path_len: usize,
++) -> i64 {
++    server_config(cert_path_ptr, cert_path_len, key_path_ptr, key_path_len, rustls::DEFAULT_VERSIONS)
++}
++
++unsafe fn server_config(
++    cert_path_ptr: *const u8,
++    cert_path_len: usize,
++    key_path_ptr: *const u8,
++    key_path_len: usize,
++    versions: &[&'static rustls::SupportedProtocolVersion],
+ ) -> i64 {
+     ensure_crypto_provider();
+ 
+@@ -237,11 +583,17 @@ pub unsafe extern "C" fn kryos_tls_server_config(
+     };
+ 
+     // Build ServerConfig
+-    let config = match ServerConfig::builder()
++    let config = match ServerConfig::builder_with_protocol_versions(versions)
+         .with_no_client_auth()
+         .with_single_cert(certs, key)
+     {
+-        Ok(c) => Arc::new(c),
++        Ok(mut c) => {
++            // Stateless tickets: resumption costs the server no memory.
++            if let Ok(t) = rustls::crypto::ring::Ticketer::new() {
++                c.ticketer = t;
++            }
++            Arc::new(c)
++        }
+         Err(_) => return -1,
+     };
+ 
+@@ -250,6 +602,13 @@ pub unsafe extern "C" fn kryos_tls_server_config(
+     id
+ }
+ 
++/// The same, for servers that speak TLS 1.3 only. Paths as pointer and length.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tls_server_config13(cert_path: i64, cert_len: i64, key_path: i64, key_len: i64) -> i64 {
++    let (cert, key) = (cert_path as *const u8, key_path as *const u8);
++    server_config(cert, cert_len as usize, key, key_len as usize, &[&rustls::version::TLS13])
++}
++
+ // ---------------------------------------------------------------------------
+ // Kryos-string-handle wrappers for tls_send / tls_recv (used by JIT builtins)
+ // ---------------------------------------------------------------------------
+@@ -288,39 +647,141 @@ pub unsafe extern "C" fn kryos_tls_server_config_ks(cert_handle: i64, key_handle
+ /// Wrap an accepted TCP stream in a TLS ServerConnection using the given config.
+ /// `client_fd` is a Kryos TCP fd (from tcp_accept / tcp_try_accept) that gets
+ /// *removed* from the SOCKET_TABLE and promoted into a server-side TLS stream.
++/// The handshake has 10 seconds.
+ ///
+ /// Returns a TLS handle (compatible with tls_send / tls_recv / tls_close), or -1.
+ #[no_mangle]
+ pub unsafe extern "C" fn kryos_tls_accept(client_fd: i64, config_handle: i64) -> i64 {
+-    // Look up the ServerConfig
+-    let config = match tls_server_config_table().lock().unwrap().get(&config_handle).cloned() {
+-        Some(c) => c,
+-        None => return -1,
+-    };
++    kryos_tls_accept_within(client_fd, config_handle, 10_000)
++}
+ 
+-    // Take the TcpStream out of the net module's SOCKET_TABLE
+-    let tcp_stream = match crate::net::take_tcp_stream(client_fd) {
+-        Some(s) => s,
+-        None => return -1,
+-    };
++/// Like `kryos_tls_accept` with a limit on the whole handshake (0: none).
++/// The TCP handle is used up, and the connection closed, when this fails.
++/// Closing the TCP handle meanwhile makes it fail at once.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tls_accept_within(tcp_fd: i64, cfg: i64, limit_ms: i64) -> i64 {
++    let Some(config) = lock(tls_server_config_table()).get(&cfg).cloned() else { return -1 };
++    // The handle stays open during the handshake, so that another thread can end
++    // it with tcp_close.
++    let Some(tcp) = net::conn(tcp_fd) else { return -1 };
++    let made = ServerConnection::new(config).ok().and_then(|session| {
++        let deadline = net::deadline_in(limit_ms);
++        kryos_rt::executor::io_offload(|| TlsConn::establish(session.into(), tcp, deadline)).ok()
++    });
++    match (net::take_conn(tcp_fd), made) {
++        (Some(_), Some(conn)) => register(conn),
++        _ => -1,
++    }
++}
+ 
+-    // Set to blocking mode for the TLS handshake
+-    let _ = tcp_stream.set_nonblocking(false);
++// ---------------------------------------------------------------------------
++// knet: the server's own certificate
++// ---------------------------------------------------------------------------
+ 
+-    // Create a ServerConnection
+-    let conn = match ServerConnection::new(config) {
+-        Ok(c) => c,
+-        Err(_) => return -1,
+-    };
++/// Creates a file only its owner can read, with `text` in it.
++fn write_secret(path: &std::path::Path, text: &str) -> std::io::Result<()> {
++    let mut options = std::fs::OpenOptions::new();
++    options.write(true).create(true).truncate(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        options.mode(0o600);
++    }
++    let mut file = options.open(path)?;
++    #[cfg(windows)]
++    owner_only(path)?;
++    file.write_all(text.as_bytes())?;
++    file.sync_all()
++}
++
++/// Replaces the file's access list with one entry: the owner, full access.
++#[cfg(windows)]
++fn owner_only(path: &std::path::Path) -> std::io::Result<()> {
++    use std::os::windows::ffi::OsStrExt;
++    #[link(name = "advapi32")]
++    extern "system" {
++        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
++            text: *const u16,
++            revision: u32,
++            descriptor: *mut *mut std::ffi::c_void,
++            size: *mut u32,
++        ) -> i32;
++        fn SetFileSecurityW(file: *const u16, what: u32, descriptor: *mut std::ffi::c_void) -> i32;
++    }
++    #[link(name = "kernel32")]
++    extern "system" {
++        fn LocalFree(p: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
++    }
++    const DACL: u32 = 4;
++    const PROTECTED_DACL: u32 = 0x8000_0000;
++    // Protected (nothing inherited): full access for "owner rights" only.
++    let rule: Vec<u16> = "D:P(A;;FA;;;OW)\0".encode_utf16().collect();
++    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
++    unsafe {
++        let mut descriptor = std::ptr::null_mut();
++        if ConvertStringSecurityDescriptorToSecurityDescriptorW(rule.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) == 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        let ok = SetFileSecurityW(name.as_ptr(), DACL | PROTECTED_DACL, descriptor);
++        let error = std::io::Error::last_os_error();
++        LocalFree(descriptor);
++        if ok == 0 {
++            return Err(error);
++        }
++    }
++    Ok(())
++}
+ 
+-    // Wrap in StreamOwned and complete the handshake via flush()
+-    let mut stream = StreamOwned::new(conn, tcp_stream);
+-    // Drive the handshake by doing a flush (which processes pending TLS records)
+-    let _ = stream.flush();
++fn make_identity(dir: &std::path::Path) -> Option<i64> {
++    let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
++    match (cert_path.exists(), key_path.exists()) {
++        (true, true) => return Some(0),
++        // Half an identity: never overwrite a key that may be in use.
++        (true, false) => return None,
++        _ => {}
++    }
++    std::fs::create_dir_all(dir).ok()?;
++    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).ok()?;
++    // Anyone can read it. The name most self-signed certificates have says nothing.
++    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).ok()?;
++    let today = time::OffsetDateTime::from(std::time::SystemTime::now());
++    params.not_before = today - time::Duration::days(1);
++    params.not_after = today + time::Duration::days(20 * 365 + 5);
++    params.distinguished_name.push(rcgen::DnType::CommonName, "localhost");
++    let cert = params.self_signed(&key).ok()?;
++    write_secret(&key_path, &key.serialize_pem()).ok()?;
++    let part = dir.join("cert.pem.new");
++    std::fs::write(&part, cert.pem()).ok()?;
++    std::fs::rename(&part, &cert_path).ok()?;
++    Some(1)
++}
+ 
+-    let id = TLS_COUNTER.fetch_add(1, Ordering::Relaxed);
+-    tls_table().lock().unwrap().insert(id, TlsStream::Server(stream));
+-    id
++/// Makes `cert.pem` and `key.pem` in the folder: 1 made, 0 they were there
++/// already, -1 failed.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tls_identity(dir: i64, dir_len: i64) -> i64 {
++    if dir == 0 || !(1..=4096).contains(&dir_len) {
++        return -1;
++    }
++    let bytes = std::slice::from_raw_parts(dir as *const u8, dir_len as usize);
++    let Ok(dir) = std::str::from_utf8(bytes) else { return -1 };
++    make_identity(std::path::Path::new(dir)).unwrap_or(-1)
++}
++
++/// SHA-256 of the first certificate (DER) in a PEM file, 32 bytes at `out`.
++#[no_mangle]
++pub unsafe extern "C" fn kryos_tls_fingerprint(cert_path: i64, len: i64, out: i64) -> i64 {
++    if cert_path == 0 || out == 0 || !(1..=4096).contains(&len) {
++        return -1;
++    }
++    let bytes = std::slice::from_raw_parts(cert_path as *const u8, len as usize);
++    let Some(pem) = std::str::from_utf8(bytes).ok().and_then(|p| std::fs::read(p).ok()) else {
++        return -1;
++    };
++    let Some(Ok(cert)) = rustls_pemfile::certs(&mut pem.as_slice()).next() else { return -1 };
++    let digest = ring::digest::digest(&ring::digest::SHA256, &cert);
++    std::ptr::copy_nonoverlapping(digest.as_ref().as_ptr(), out as *mut u8, 32);
++    1
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -364,3 +825,50 @@ pub unsafe extern "C" fn kryos_tls_recv_ks(fd: i64, max_bytes: i64) -> i64 {
+ pub unsafe extern "C" fn kryos_tls_close_ks(fd: i64) -> i64 {
+     kryos_tls_close(fd) as i64
+ }
++
++#[cfg(test)]
++mod resume_tests {
++    use super::*;
++    use crate::net::*;
++
++    #[test]
++    fn a_second_connection_resumes_the_session() {
++        let dir = std::env::temp_dir().join(format!("kryos-resume-{}", std::process::id()));
++        let d = dir.to_str().unwrap().to_string();
++        let made = unsafe { kryos_tls_identity(d.as_ptr() as i64, d.len() as i64) };
++        assert_eq!(made, 1);
++        let (cert, key) = (format!("{d}/cert.pem"), format!("{d}/key.pem"));
++        let cfg = unsafe { kryos_tls_server_config(cert.as_ptr(), cert.len(), key.as_ptr(), key.len()) };
++        let mut pin = [0u8; 32];
++        unsafe { kryos_tls_fingerprint(cert.as_ptr() as i64, cert.len() as i64, pin.as_mut_ptr() as i64) };
++        let lo = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets();
++        let l = unsafe { kryos_tcp_listen_addr(lo.as_ptr() as i64, 0, 8) };
++        let port = unsafe { kryos_tcp_names(l, 0, 0) } >> 16;
++        let once = || {
++            let s = std::thread::spawn(move || unsafe {
++                let s = kryos_tls_accept_within(kryos_tcp_accept(l), cfg, 5000);
++                assert_eq!(kryos_tls_send(s, b"hi".as_ptr(), 2), 2);
++                s
++            });
++            let c = unsafe {
++                kryos_tls_connect_pin(lo.as_ptr() as i64, port, pin.as_ptr() as i64, 0, 5000)
++            };
++            assert!(c > 0, "{c}");
++            // The tickets arrive with the first data the client reads.
++            let mut b = [0u8; 8];
++            assert_eq!(unsafe { kryos_tls_recv(c, b.as_mut_ptr(), 8) }, 2);
++            let s = s.join().unwrap();
++            let kind = lock(&tls_conn(c).unwrap().session).handshake_kind();
++            unsafe {
++                kryos_tls_close(c);
++                kryos_tls_close(s);
++            }
++            kind.unwrap()
++        };
++        assert_eq!(once(), rustls::HandshakeKind::Full);
++        assert_eq!(once(), rustls::HandshakeKind::Resumed);
++        assert_eq!(once(), rustls::HandshakeKind::Resumed);
++        kryos_socket_close(l);
++        let _ = std::fs::remove_dir_all(dir);
++    }
++}

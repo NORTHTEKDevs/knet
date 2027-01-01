@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The practice server in front of a tunnel, with lines to the name servers that are not TLS
+// (build.sh changes a copy of nslook.kry): front <folder> <how> <port of the tunnel> <secret>
+use mem
+use inner
+use nslook
+use server
+
+@capabilities(ffi, net, crypto, io, fs, process)
+fn main() {
+    let all = args()
+    let b = mem_new(64)
+    hex_to(all[4], b, 32)
+    inner_set(server_number(all[3]), b)
+    server_direct_set(2, b + 32, b + 32, b + 32, 0)
+    nslook_way(server_number(all[2]))
+    exit(server_main(all[1], true, 0, 0))
+}

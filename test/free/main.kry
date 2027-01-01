@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Drives free.kry for free_test.py: a command on each line of standard input (words
+// apart by tabs), one line of JSON as the answer. It may look into the tables and turn
+// its clocks back, which nobody else does.
+use mem
+use win
+use addr
+use json
+use around
+use free
+use std::utf8::{is_valid}
+use std::ffi::{open, sym, call0, call1, call3, call5, read_i64, write_i64}
+
+// 0 from, 8 to, 16 read last, 64 the bytes that came in
+let IN: i64 = mem_new(65536 + 64)
+
+@capabilities(all)
+fn next_line() -> str {
+    let k = open("kernel32.dll")
+    let input = call1(sym(k, "GetStdHandle"), -10)
+    loop {
+        let from = read_i64(IN)
+        let to = read_i64(IN + 8)
+        let feed = free_line(IN + 64, from, to)
+        if feed < to {
+            write_i64(IN, feed + 1)
+            let end = if feed > from and ptr_byte_at(IN + 64, feed - 1) == 13 { feed - 1 } else { feed }
+            return if end > from { buf_to_str(IN + 64 + from, end - from) } else { "" }
+        }
+        let mut n = 0
+        while from + n < to {
+            ptr_set_byte(IN + 64, n, ptr_byte_at(IN + 64, from + n))
+            n = n + 1
+        }
+        write_i64(IN, 0)
+        write_i64(IN + 16, 0)
+        let ok = call5(sym(k, "ReadFile"), input, IN + 64 + n, 65536 - n, IN + 16, 0) & 4294967295
+        let more = read_i64(IN + 16) & 4294967295
+        if ok == 0 or more == 0 { return "quit" }
+        write_i64(IN + 8, n + more)
+    }
+    return "quit"
+}
+
+@capabilities(all)
+fn private_kb() -> i64 {
+    let k = open("kernel32.dll")
+    let p = mem_new(80)
+    call3(sym(k, "K32GetProcessMemoryInfo"), call0(sym(k, "GetCurrentProcess")), p, 72)
+    let v = read_i64(p + 56) / 1024
+    free_bytes(p, 80)
+    return v
+}
+
+@capabilities(all)
+fn file(path: str) -> (i64, i64) {
+    let room = 8388608
+    let p = alloc(room)
+    return (p, free_read(path, p, room))
+}
+
+@capabilities(all)
+fn rows(w: i64) {
+    let l = read_i64(FREE)
+    lock_take(l)
+    json_key(w, "rows")
+    json_arr(w)
+    for i in 0..FREE_ROWS {
+        let row = free_at_row(i)
+        if read_i64(row) == 0 { continue }
+        json_obj(w)
+        json_knum(w, "state", read_i64(row))
+        json_knum(w, "ticket", read_i64(row + 8))
+        json_knum(w, "kind", read_i64(row + 16))
+        json_kstr(w, "address", free_address_text(read_i64(row + 32)))
+        json_kstr(w, "country", free_letters(read_i64(row + 40)))
+        json_knum(w, "speed", read_i64(row + 48))
+        json_knum(w, "sessions", read_i64(row + 56))
+        json_knum(w, "ms", read_i64(row + 96))
+        json_knum(w, "tcp", read_i64(row + 120))
+        json_kstr(w, "city", text_get(row + 240))
+        json_key(w, "ways")
+        json_arr(w)
+        for k in 0..read_i64(row + 152) { json_num(w, read_i64(row + 160 + k * 8)) }
+        json_arr_end(w)
+        json_obj_end(w)
+    }
+    json_arr_end(w)
+    let mut texts = 0
+    for i in 0..FREE_TEXTS {
+        if read_i64(FREE + 2432 + i * 16 + 8) > 0 { texts = texts + 1 }
+    }
+    json_knum(w, "texts", texts)
+    json_knum(w, "pass_ends", read_i64(FREE + 56))
+    json_key(w, "made")
+    json_arr(w)
+    for i in 0..4 { json_num(w, read_i64(FREE + 128 + i * 32)) }
+    json_arr_end(w)
+    json_key(w, "last")
+    json_arr(w)
+    for i in 0..4 { json_num(w, read_i64(FREE + 144 + i * 32)) }
+    json_arr_end(w)
+    lock_give(l)
+}
+
+// As if this much time had passed for what is kept in memory (ms), and for the lists (seconds).
+@capabilities(all)
+fn later(ms: i64, seconds: i64) {
+    let l = read_i64(FREE)
+    lock_take(l)
+    for i in 0..FREE_ROWS {
+        let row = free_at_row(i)
+        for k in [104, 112, 128, 136, 144] {
+            if read_i64(row + k) != 0 { write_i64(row + k, read_i64(row + k) - ms) }
+        }
+    }
+    write_i64(FREE + 72, read_i64(FREE + 72) - ms)
+    for i in 0..4 {
+        let at = FREE + 128 + i * 32
+        if read_i64(at) != 0 { write_i64(at, read_i64(at) - seconds) }
+        if read_i64(at + 24) != 0 { write_i64(at + 24, read_i64(at + 24) - ms) }
+        // until when it is left alone
+        let rest = FREE + FREE_REST + i * 16 + 8
+        if read_i64(rest) != 0 { write_i64(rest, read_i64(rest) - ms) }
+    }
+    lock_give(l)
+}
+
+// "" when every line of a server's text is one we could have written, else the line.
+@capabilities(all)
+fn strange(text: str) -> str {
+    let n = len(text)
+    let p = str_to_ptr(text)
+    let mut bad = ""
+    let mut pem = false
+    let mut at = 0
+    while at < n and bad == "" {
+        let end = free_line(p, at, n)
+        let mut ok = false
+        if pem and ptr_byte_at(p, at) != 45 {
+            ok = end - at <= 64 and end > at
+            let mut i = at
+            while i < end {
+                let c = ptr_byte_at(p, i)
+                if not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 47 and c <= 57) or c == 43 or c == 61) { ok = false }
+                i = i + 1
+            }
+        } elif end > at {
+            let line = buf_to_str(p + at, end - at)
+            let word = split(line, " ")
+            if starts_with(line, "-----") {
+                pem = starts_with(line, "-----BEGIN ")
+                ok = contains("|CERTIFICATE|PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|", "|" + replace(replace(replace(line, "-----BEGIN ", ""), "-----END ", ""), "-----", "") + "|")
+            } elif word[0] == "remote" and len(word) == 4 {
+                let port = free_number(win_ptr(word[2]), len(word[2]))
+                let a = mem_new(16)
+                ok = addr_read(word[1], a) and addr_is4(a) and (addr_public(a) or addr_loopback(a)) and port > 0 and port < 65536 and (word[3] == "udp" or word[3] == "tcp")
+                free_bytes(a, 16)
+            } elif len(word) == 2 and (word[0] == "cipher" or word[0] == "data-ciphers" or word[0] == "auth") {
+                ok = free_option(word[0], word[1]) == line + "\n"
+            } else {
+                ok = contains("|client|dev tun|nobind|remote-cert-tls server|pull-filter ignore \"ifconfig-ipv6\"|verify-x509-name opengw.net name|auth-user-pass|<ca>|</ca>|<cert>|</cert>|<key>|</key>|", "|" + line + "|")
+            }
+        }
+        if not ok { bad = "[" + (if end > at { buf_to_str(p + at, end - at) } else { "" }) + "]" }
+        at = end + 1
+    }
+    return bad
+}
+
+// "" when everything in the tables is as it must be. Whole texts only of every `step`-th server.
+@capabilities(all)
+fn sound(step: i64) -> str {
+    let a = mem_new(16)
+    let mut says = ""
+    let mut live = [0, 0]
+    for i in 0..FREE_ROWS {
+        let row = free_at_row(i)
+        if read_i64(row) != 1 { continue }
+        let own = if read_i64(row + 16) == 1 { 0 } else { 1 }
+        live[own] = live[own] + 1
+        free_address_put(read_i64(row + 32), a)
+        if not addr_is4(a) or not (addr_public(a) or addr_loopback(a)) { says = "address" }
+        if free_allowed(free_letters(read_i64(row + 40))) == 0 { says = "country" }
+        let city = text_get(row + 240)
+        if len(city) > 40 or not is_valid(city) or free_clean(city, 40) != city { says = "city" }
+        if read_i64(row + 48) < 0 or read_i64(row + 56) < 0 { says = "a negative number" }
+        let ways = read_i64(row + 152)
+        if ways < 1 or ways > 8 { says = "ways" }
+        for k in 0..ways {
+            let v = read_i64(row + 160 + k * 8)
+            if v < 2 or v > 131071 { says = "port" }
+        }
+        if own == 1 and (read_i64(row + 64) < 0 or read_i64(row + 72) < 0 or (read_i64(row + 80) < 0) != (read_i64(row + 88) < 0)) { says = "a relay without its texts" }
+        if i % step == 0 {
+            let line = strange(free_text(read_i64(row + 8)))
+            if line != "" { says = "line " + line }
+        }
+    }
+    for i in 0..FREE_TEXTS {
+        let line = strange(free_said(i))
+        if line != "" { says = "text " + line }
+    }
+    free_bytes(a, 16)
+    if live[0] > FREE_MOST or live[1] > FREE_MOST { says = "too many" }
+    return says
+}
+
+@capabilities(all)
+fn next_random(at: i64) -> i64 {
+    // xorshift, kept to 62 bits so that nothing overflows
+    let mut x = read_i64(at)
+    x = x ^ ((x << 13) & 4611686018427387903)
+    x = x ^ (x >> 7)
+    x = x ^ ((x << 17) & 4611686018427387903)
+    write_i64(at, x)
+    return x
+}
+
+// Takes `rounds` changed copies of a file as if they had come from outside.
+@capabilities(all)
+fn fuzz(what: i64, path: str, rounds: i64, seed: i64, w: i64) {
+    let (p, n) = file(path)
+    let r = mem_new(8)
+    write_i64(r, seed * 2654435761 + 88172645463325252)
+    let marks = [0, 9, 10, 13, 32, 34, 35, 42, 44, 45, 47, 58, 60, 61, 62, 91, 92, 93, 123, 125, 128, 195, 237, 255]
+    let copy = alloc(n * 2 + 4096)
+    let mut taken = 0
+    let mut servers = 0
+    let mut says = ""
+    let mut round = 0
+    while round < rounds and says == "" {
+        let mut m = n
+        mem_copy(copy, p, n)
+        let changes = 1 + next_random(r) % 6
+        for c in 0..changes {
+            let kind = next_random(r) % 7
+            let at = if m > 0 { next_random(r) % m } else { 0 }
+            if m < 2 { continue }
+            if kind == 0 { ptr_set_byte(copy, at, next_random(r) % 256) }
+            elif kind == 1 { ptr_set_byte(copy, at, marks[next_random(r) % 24]) }
+            elif kind == 2 { ptr_set_byte(copy, at, ptr_byte_at(copy, at) ^ (1 << (next_random(r) % 8))) }
+            elif kind == 3 {
+                // a piece is gone
+                let size = next_random(r) % 200
+                let mut i = at
+                while i + size < m {
+                    ptr_set_byte(copy, i, ptr_byte_at(copy, i + size))
+                    i = i + 1
+                }
+                if at + size < m { m = m - size }
+            } elif kind == 4 and m < n + 3000 {
+                // a piece is there twice
+                let mut size = next_random(r) % 200
+                if at + size > m { size = m - at }
+                let mut i = m - 1
+                while i >= at {
+                    ptr_set_byte(copy, i + size, ptr_byte_at(copy, i))
+                    i = i - 1
+                }
+                m = m + size
+            } elif kind == 5 and next_random(r) % 8 == 0 { m = at }
+            elif kind == 6 {
+                // digits run on
+                let mut i = at
+                while i < m and i < at + 30 {
+                    if ptr_byte_at(copy, i) >= 48 and ptr_byte_at(copy, i) <= 57 { ptr_set_byte(copy, i, 57) }
+                    i = i + 1
+                }
+            }
+        }
+        if free_take(what, copy, m) { taken = taken + 1 }
+        says = sound(8)
+        if says != "" { says = "round " + to_string(round) + ": " + says }
+        round = round + 1
+    }
+    json_knum(w, "taken", taken)
+    json_kstr(w, "says", says)
+    free_bytes(copy, n * 2 + 4096)
+    free_bytes(r, 8)
+    free_bytes(p, 8388608)
+}
+
+// Where the crowd counts: 0 to do until, 8 still running, 16 calls, 24 strange things, 32 lock
+let CROWD: i64 = mem_new(64)
+
+@capabilities(all)
+fn one_of_crowd(k: i64) {
+    let r = mem_new(8)
+    write_i64(r, k * 7919 + 88172645463325252)
+    let mut calls = 0
+    let mut bad = 0
+    let codes = ["", "NL", "FR", "JP", "KR", "XX", "US"]
+    while mem_ms() < read_i64(CROWD) {
+        let what = next_random(r) % 10
+        let code = codes[next_random(r) % 7]
+        if what < 3 {
+            let i = free_pick(code, -1)
+            if i != -1 {
+                let (c, city, by) = free_place(i)
+                if (code != "" and c != code and c != "") or (code == "" and by != "riseup" and by != "") { bad = bad + 1 }
+                if strange(free_text(i)) != "" { bad = bad + 1 }
+                free_mark(i, next_random(r) % 3 != 0)
+            }
+        } elif what == 3 {
+            let w = json_new()
+            free_countries(w)
+            let d = json_read(json_take(w))
+            if d == 0 { bad = bad + 1 }
+            json_done(d)
+        } elif what == 4 {
+            free_load(200)
+        } elif what == 5 {
+            free_again(50)
+            free_says()
+        } elif what == 6 {
+            later(100000, 20000)
+        } elif what == 7 {
+            free_known(code)
+            free_at()
+            free_loading()
+        } elif what == 8 {
+            free_text(next_random(r) % 500000)
+            free_login(next_random(r) % 500000)
+            free_mark(next_random(r) % 500000, false)
+        } else {
+            sleep(1)
+        }
+        calls = calls + 1
+    }
+    lock_take(read_i64(CROWD + 32))
+    write_i64(CROWD + 8, read_i64(CROWD + 8) - 1)
+    write_i64(CROWD + 16, read_i64(CROWD + 16) + calls)
+    write_i64(CROWD + 24, read_i64(CROWD + 24) + bad)
+    lock_give(read_i64(CROWD + 32))
+    free_bytes(r, 8)
+}
+
+@capabilities(all)
+fn crowd(threads: i64, ms: i64, w: i64) {
+    if read_i64(CROWD + 32) == 0 { write_i64(CROWD + 32, lock_new()) }
+    write_i64(CROWD, mem_ms() + ms)
+    write_i64(CROWD + 8, threads)
+    write_i64(CROWD + 16, 0)
+    write_i64(CROWD + 24, 0)
+    for k in 0..threads { spawn one_of_crowd(k + 1) }
+    while read_i64(CROWD + 8) > 0 { sleep(10) }
+    json_knum(w, "calls", read_i64(CROWD + 16))
+    json_knum(w, "bad", read_i64(CROWD + 24))
+    json_kstr(w, "says", sound(1))
+}
+
+@capabilities(all)
+fn answer(a: [str], w: i64) {
+    let cmd = a[0]
+    let one = if len(a) > 1 { a[1] } else { "" }
+    let two = if len(a) > 2 { a[2] } else { "" }
+    let n1 = if one != "" and free_number(win_ptr(one), len(one)) >= 0 { parse_int(one) } else { -1 }
+    if cmd == "open" {
+        free_open(one)
+        // as after the user's yes to Riseup; "allow no" takes it back
+        free_allow(true)
+    } elif cmd == "allow" { free_allow(one != "no") }
+    elif cmd == "nudge" { free_nudge() }
+    elif cmd == "load" { json_kstr(w, "says", free_load(n1)) }
+    elif cmd == "again" { json_kstr(w, "says", free_again(n1)) }
+    elif cmd == "loading" { json_kbool(w, "loading", free_loading()) }
+    elif cmd == "says" { json_kstr(w, "says", free_says()) }
+    elif cmd == "at" { json_knum(w, "at", free_at()) }
+    elif cmd == "countries" {
+        json_key(w, "countries")
+        free_countries(w)
+    } elif cmd == "home" {
+        free_home(one)
+        json_kstr(w, "home", free_home_code())
+    } elif cmd == "known" { json_kbool(w, "known", free_known(one)) }
+    elif cmd == "pick" { json_knum(w, "i", free_pick(one, if two == "" { -1 } else { parse_int(two) })) }
+    elif cmd == "text" { json_kstr(w, "text", free_text(n1)) }
+    elif cmd == "login" {
+        let (user, pass) = free_login(n1)
+        json_kstr(w, "user", user)
+        json_kstr(w, "pass", pass)
+    } elif cmd == "place" {
+        let (code, city, by) = free_place(n1)
+        json_kstr(w, "code", code)
+        json_kstr(w, "city", city)
+        json_kstr(w, "by", by)
+    } elif cmd == "mark" { free_mark(n1, two == "good") }
+    elif cmd == "failed" {
+        // as if this source had just failed so
+        let l = read_i64(FREE)
+        lock_take(l)
+        write_i64(FREE + 144 + n1 * 32, parse_int(two))
+        lock_give(l)
+    } elif cmd == "rows" { rows(w) }
+    elif cmd == "later" { later(n1, if two == "" { 0 } else { parse_int(two) }) }
+    elif cmd == "memory" { json_knum(w, "kb", private_kb()) }
+    elif cmd == "sound" { json_kstr(w, "says", sound(1)) }
+    elif cmd == "names" {
+        json_key(w, "names")
+        json_obj(w)
+        for i in 0..read_i64(FREE_NAMES + 10832) {
+            let c = read_i64(FREE_NAMES + 10840 + i * 8)
+            json_kstr(w, free_letters(c), free_name(c))
+        }
+        json_obj_end(w)
+        json_kstr(w, "not", FREE_NOT)
+    } elif cmd == "ends" {
+        let (p, n) = file(one)
+        json_knum(w, "ends", free_ends(free_pem(p, n, false, 4)))
+        free_bytes(p, 8388608)
+    } elif cmd == "pem" {
+        let (p, n) = file(one)
+        json_kstr(w, "pem", free_pem(p, n, two == "key", 2))
+        free_bytes(p, 8388608)
+    } elif cmd == "clean" {
+        let (p, n) = file(one)
+        json_kstr(w, "clean", free_clean(if n > 0 { buf_to_str(p, n) } else { "" }, parse_int(two)))
+        free_bytes(p, 8388608)
+    } elif cmd == "conf" {
+        let (p, n) = file(one)
+        let c = free_conf(p, n)
+        json_kbool(w, "good", c.good)
+        json_knum(w, "address", c.address)
+        json_knum(w, "port", c.port)
+        json_knum(w, "tcp", c.tcp)
+        json_kstr(w, "lines", c.lines)
+        json_kstr(w, "ca", c.ca)
+        json_kstr(w, "cert", c.cert)
+        json_kstr(w, "key", c.key)
+        free_bytes(p, 8388608)
+    } elif cmd == "take" {
+        let (p, n) = file(two)
+        json_kbool(w, "good", free_take(n1, p, n))
+        free_bytes(p, 8388608)
+    } elif cmd == "read" {
+        // the saved file, or what stands for it
+        json_kbool(w, "good", free_read_file(cfg_read_file(one)))
+    } elif cmd == "fuzz" { fuzz(n1, two, parse_int(a[3]), parse_int(a[4]), w) }
+    elif cmd == "crowd" { crowd(n1, parse_int(two), w) }
+    elif cmd == "windows" {
+        let buf = alloc(65536)
+        let (status, n) = free_get_windows(one, parse_int(two), "/", parse_int(a[3]), buf, 65536)
+        json_knum(w, "status", status)
+        json_knum(w, "n", n)
+        free_bytes(buf, 65536)
+    }
+    elif cmd == "around" {
+        // is there a way out of this PC?
+        json_kbool(w, "online", free_online())
+        json_kbool(w, "carried", around_luid() != 0)
+    } else { json_kstr(w, "error", "no such command") }
+}
+
+@capabilities(all)
+fn main() {
+    loop {
+        let line = next_line()
+        if line == "quit" { break }
+        let start = mem_ms()
+        let w = json_new()
+        json_obj(w)
+        answer(split(line, "\t"), w)
+        json_knum(w, "took", mem_ms() - start)
+        json_obj_end(w)
+        println(json_take(w))
+    }
+}

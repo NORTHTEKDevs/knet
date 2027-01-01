@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Runs the logic modules for test.py. Input lines are hex, one case each; the
+// answers come back one line per case. Also the checks that need threads.
+use mem
+use addr
+use wire
+use exit
+use std::string::{split, string_builder, repeat}
+use std::ffi::{read_i64, write_i64}
+
+// Bytes of a hex line at p (at most room of them); how many.
+@capabilities(ffi)
+fn unhex(line: str, p: i64, room: i64) -> i64 {
+    let n = len(line) / 2
+    let t = str_to_ptr(line)
+    let mut i = 0
+    while i < n and i < room {
+        put8(p + i, hex_digit(get8(t + i * 2)) * 16 + hex_digit(get8(t + i * 2 + 1)))
+        i = i + 1
+    }
+    return i
+}
+
+@capabilities(ffi)
+fn text_hex(s: str) -> str {
+    if len(s) == 0 { return "-" }
+    return hex_of(str_to_ptr(s), len(s))
+}
+
+// 16 bytes of 0xAA around an output, to see writes past it.
+@capabilities(ffi)
+fn guard_new(n: i64) -> i64 {
+    let p = mem_new(n + 32)
+    guard_reset(p + 16, n)
+    return p + 16
+}
+@capabilities(ffi)
+fn guard_reset(p: i64, n: i64) {
+    let mut i = -16
+    while i < n + 16 { put8(p + i, 170)  i = i + 1 }
+}
+@capabilities(ffi)
+fn guard_ok(p: i64, n: i64) -> bool {
+    let mut i = 1
+    while i <= 16 {
+        if get8(p - i) != 170 or get8(p + n + i - 1) != 170 { return false }
+        i = i + 1
+    }
+    return true
+}
+// True when nothing at all was written.
+@capabilities(ffi)
+fn untouched(p: i64, n: i64) -> bool {
+    let mut i = 0
+    while i < n {
+        if get8(p + i) != 170 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+@capabilities(ffi, crypto)
+fn run_case(mode: str, line: str, buf: i64, a: i64, b: i64, c: i64) -> str {
+    mem_zero(buf, 8192)
+    let n = unhex(line, buf, 8191)
+    guard_reset(a, 32)
+    guard_reset(b, 32)
+    let mut out = ""
+    if mode == "addr" {
+        let text = buf_to_str(buf, n)
+        if addr_read(text, a) {
+            out = ("1 " + hex_of(a, 16) + " " + to_string(addr_public(a)) + " " + to_string(addr_private(a)) + " " +
+                to_string(addr_loopback(a)) + " " + to_string(addr_is4(a)) + " " + addr_text(a))
+        } else {
+            out = "0"
+            if not untouched(a, 16) { out = "WROTE" }
+        }
+    } elif mode == "host" {
+        let text = buf_to_str(buf, n)
+        let ok = host_valid(text)
+        let mut site = "-"
+        if ok { site = text_hex(host_site(text)) } else {
+            if host_site(text) != text { site = "CHANGED" }
+        }
+        out = to_string(ok) + " " + site
+    } elif mode == "request" {
+        let more = wire_request_head(buf)
+        let (kind, family, host, port) = wire_request_read(buf, a)
+        out = to_string(more) + " " + to_string(kind) + " " + to_string(family) + " " + text_hex(host) + " " + to_string(port)
+        if kind == 0 {
+            if not untouched(a, 16) { out = "WROTE" }
+        } else {
+            let size = wire_request(c, kind, a, family, host, port)
+            if size != 19 + more or not mem_same(c, buf, size) { out = "REBUILD " + out }
+        }
+    } elif mode == "welcome" {
+        let (flags, bits) = wire_welcome_read(buf, a, b)
+        out = to_string(flags) + " " + to_string(bits)
+        if flags < 0 {
+            if not untouched(a, 16) or not untouched(b, 16) { out = "WROTE" }
+        } else {
+            let size = wire_welcome(c, flags, a, bits, b)
+            if size != wire_welcome_size() or not mem_same(c, buf, size) { out = "REBUILD " + out }
+        }
+    } elif mode == "other" {
+        let status = wire_reply_read(buf, a)
+        out = to_string(status)
+        if status < 0 {
+            if not untouched(a, 16) { out = "WROTE" }
+        } elif wire_reply(c, status, a) != 17 or not mem_same(c, buf, 17) {
+            out = "REBUILD"
+        }
+        let (size, port) = wire_frame_read(buf, b)
+        if wire_frame_head(c, size, b, port) != 20 or not mem_same(c, buf, 20) { out = "REBUILD" }
+        let version = wire_hello_read(buf, a)
+        if wire_hello(c, a) != 33 or not mem_same(c + 1, buf + 1, 32) { out = "REBUILD" }
+        out = out + " " + to_string(size) + " " + to_string(port) + " " + to_string(version) + " " + to_string(len(wire_says(status)) > 0)
+    } elif mode == "pair" {
+        let text = buf_to_str(buf, n)
+        let (host, port) = pair_read(text, a, b)
+        if port == 0 {
+            out = "0"
+            if not untouched(a, 32) or not untouched(b, 32) or host != "" { out = "WROTE" }
+        } else {
+            out = "1 " + text_hex(host) + " " + to_string(port) + " " + hex_of(a, 32) + hex_of(b, 32) + " " + text_hex(pair_make(a, b, host, port))
+        }
+    }
+    if not guard_ok(a, 32) or not guard_ok(b, 32) { out = "GUARD " + out }
+    return out
+}
+
+@capabilities(ffi, crypto, fs)
+fn run_file(mode: str, from: str, to: str) {
+    let lines = split(file_read(from), "\n")
+    let buf = mem_new(8192)
+    let a = guard_new(32)
+    let b = guard_new(32)
+    let c = mem_new(512)
+    let mut sb = string_builder()
+    let mut i = 0
+    while i < len(lines) - 1 {
+        sb.append(run_case(mode, lines[i], buf, a, b, c) + "\n")
+        i = i + 1
+    }
+    file_write(to, sb.build())
+}
+
+// --- exit.kry ----------------------------------------------------------------
+
+@capabilities(ffi)
+fn check(fails: i64, ok: bool, what: str) {
+    if not ok {
+        println("FAIL " + what)
+        write_i64(fails, read_i64(fails) + 1)
+    }
+}
+
+@capabilities(ffi, crypto)
+fn address_of(host: str, now: i64) -> str {
+    let A = mem_new(16)
+    exit_for(host, now, A)
+    let s = addr_text(A)
+    free_bytes(A, 16)
+    return s
+}
+
+// Own part (after the prefix) as the rule in exit.kry wants it.
+@capabilities(ffi, crypto)
+fn rule_holds(prefix: i64, bits: i64, rounds: i64) -> bool {
+    exit_set("connection", 1, prefix, bits)
+    let A = mem_new(16)
+    let zero = mem_new(16)
+    let mut ok = true
+    let mut i = 0
+    while i < rounds {
+        exit_for("x", 0, A)
+        if not addr_in(A, prefix, bits) { ok = false }
+        // own part = A with the prefix taken away
+        addr_make(A, zero, bits, A)
+        let mut high = 0
+        let mut j = 0
+        while j < 14 { high = high | get8(A + j)  j = j + 1 }
+        let low = get16(A + 14)
+        if bits >= 112 { if low < 2 { ok = false } } elif high == 0 { ok = false }
+        i = i + 1
+    }
+    return ok
+}
+
+@capabilities(ffi, crypto)
+fn worker(prefix: i64, fails: i64, done: i64, id: i64, want: i64) {
+    let A = mem_new(16)
+    let mut i = 0
+    while i < 3000 {
+        let host = "h" + to_string(i % 40) + ".example" + to_string((i + id) % 7) + ".com"
+        exit_for(host, 1000, A)
+        if not addr_in(A, prefix, 64) or addr_none(A) { write_i64(fails, read_i64(fails) + 1) }
+        exit_note(host, A, 1000)
+        let (site, at, since, n) = exit_list(i % 50)
+        if i % 500 == 0 and id == 0 { exit_new() }
+        if i % 3 == 0 { exit_done(host, A) }
+        i = i + 1
+    }
+    kryos_mem_add64(done, 1)
+}
+
+extern {
+    fn kryos_mem_add64(p: i64, v: i64) -> i64
+}
+
+@capabilities(ffi, crypto)
+fn address_at(text: str) -> i64 {
+    let a = mem_new(16)
+    let ok = addr_read(text, a)
+    return a
+}
+
+@capabilities(ffi, crypto)
+fn exit_tests() {
+    let fails = mem_new(8)
+    let prefix = mem_new(16)
+    let bad = addr_read("2a01:4f8:1:2::", prefix)
+    let A = mem_new(16)
+
+    // nothing without a prefix, or with choice server
+    exit_set("site", 10, 0, 64)
+    check(fails, address_of("a.com", 0) == "::", "no prefix")
+    exit_set("site", 10, prefix, 31)
+    check(fails, address_of("a.com", 0) == "::", "31 bits")
+    exit_set("site", 10, prefix, 121)
+    check(fails, address_of("a.com", 0) == "::", "121 bits")
+    exit_set("server", 10, prefix, 64)
+    check(fails, address_of("a.com", 0) == "::", "server")
+
+    exit_set("site", 10, prefix, 64)
+    let one = address_of("mail.example.co.uk", 0)
+    check(fails, one != "::" and one == address_of("WWW.Example.co.uk.", 99999), "site: same site same address")
+    check(fails, one != address_of("example.com", 0), "site: other site other address")
+    check(fails, address_of("::1", 0) == address_of("[0:0::1]", 0), "site: one address literal, two spellings")
+    check(fails, exit_next_change(100) == 0, "no next change outside timer")
+    exit_new()
+    check(fails, one != address_of("mail.example.co.uk", 0), "new address changes it")
+
+    exit_set("fixed", 10, prefix, 64)
+    let f = address_of("a.com", 0)
+    check(fails, f == address_of("b.org", 5000000), "fixed")
+    exit_new()
+    check(fails, f != address_of("a.com", 0), "fixed, new")
+
+    exit_set("timer", 10, prefix, 64)
+    let t = address_of("a.com", 1200)
+    check(fails, t == address_of("b.org", 1799), "timer: same window")
+    check(fails, t != address_of("a.com", 1800), "timer: next window")
+    check(fails, exit_next_change(1201) == 599, "next change")
+    exit_set("timer", 0, prefix, 64)
+    check(fails, exit_next_change(120) == 60, "minutes below 1")
+    exit_set("nonsense", 1, prefix, 64)
+    check(fails, address_of("x.a.com", 0) == address_of("a.com", 9999), "unknown choice is site")
+
+    exit_set("connection", 10, prefix, 64)
+    check(fails, address_of("a.com", 0) != address_of("a.com", 0), "connection")
+
+    for bits in [32, 48, 63, 64, 96, 104, 111, 112, 116, 120] {
+        check(fails, rule_holds(prefix, bits, 3000), "own part, prefix " + to_string(bits))
+    }
+
+    // the list. Nothing was noted yet.
+    exit_set("site", 10, prefix, 64)
+    check(fails, exit_used() == 0, "used starts at 0")
+    let zero = mem_new(16)
+    exit_note("a.com", zero, 1)
+    let (s0, a0, t0, n0) = exit_list(0)
+    check(fails, s0 == "" and exit_used() == 0, "server address is not listed")
+    let keep = mem_new(16)
+    exit_for("keep.com", 0, keep)
+    exit_note("keep.com", keep, 5)
+    exit_note("www.keep.com", keep, 6)
+    let (s1, a1, t1, n1) = exit_list(0)
+    check(fails, s1 == "keep.com" and a1 == addr_text(keep) and t1 == 5 and n1 == 2 and exit_used() == 1, "note twice")
+    exit_note("second.com", keep, 7)
+    let (s2, a2, t2, n2) = exit_list(0)
+    check(fails, s2 == "second.com" and exit_used() == 2, "newest first, a row for each site")
+    exit_done("second.com", keep)
+    exit_done("second.com", keep)
+    let (s3, a3, t3, n3) = exit_list(0)
+    check(fails, n3 == 0, "done never below 0")
+    let mut i = 0
+    while i < 500 {
+        exit_for("s" + to_string(i) + ".com", 0, A)
+        exit_note("s" + to_string(i) + ".com", A, 100 + i)
+        exit_done("s" + to_string(i) + ".com", A)
+        i = i + 1
+    }
+    let (first, b1, c1, d1) = exit_list(0)
+    let (last, b2, c2, d2) = exit_list(199)
+    let (past, b3, c3, d3) = exit_list(200)
+    let (neg, b4, c4, d4) = exit_list(-1)
+    check(fails, first == "s499.com" and past == "" and neg == "", "200 kept")
+    // keep.com still has connections, so it survives 500 newer ones
+    check(fails, last == "keep.com" and d2 == 2, "a row with connections is not dropped")
+    check(fails, exit_used() == 200, "used is the rows in the list, got " + to_string(exit_used()))
+    check(fails, exit_current() == b1, "current is the newest")
+
+    // "New address": only what has a connection stays, and nothing is current
+    exit_new()
+    let (kept, b5, c5, d5) = exit_list(0)
+    check(fails, exit_used() == 1 and kept == "keep.com" and exit_current() == "", "after new: one row, no current, got " + to_string(exit_used()) + " " + exit_current())
+    exit_done("www.keep.com", keep)
+    exit_done("keep.com", keep)
+    check(fails, exit_used() == 0, "the old row goes with its last connection")
+
+    // noted after "New address", made before it: listed, not current
+    let made_in = exit_generation(100)
+    exit_for("late.com", 100, A)
+    exit_new()
+    exit_note_from("late.com", A, 100, made_in)
+    check(fails, exit_used() == 1 and exit_current() == "", "a late one is not current, got '" + exit_current() + "'")
+    exit_done("late.com", A)
+    check(fails, exit_used() == 0, "and goes when it ends")
+
+    // the timer: a new window is a change. 1000 is a window long past.
+    exit_set("timer", 1, prefix, 64)
+    let then = time_now() - 120
+    exit_for("old.com", then, A)
+    exit_note("old.com", A, then)
+    check(fails, exit_current() == "" and exit_used() == 1, "an address of a past window is not current, got '" + exit_current() + "'")
+    exit_done("old.com", A)
+    check(fails, exit_used() == 0, "nor listed without a connection")
+
+    // one address per connection: it is over when its connection is
+    exit_set("connection", 10, prefix, 64)
+    exit_for("x", 0, A)
+    exit_note("x.com", A, 5)
+    check(fails, exit_used() == 1, "connection: listed while open")
+    exit_done("x.com", A)
+    check(fails, exit_used() == 0 and exit_current() == addr_text(A), "connection: gone when it ends, still the current one")
+
+    // 200 rows that all have connections: none is lost for a new one
+    exit_set("site", 10, prefix, 64)
+    let mut j = 0
+    while j < 201 {
+        exit_for("b" + to_string(j) + ".com", 0, A)
+        exit_note("b" + to_string(j) + ".com", A, 5)
+        j = j + 1
+    }
+    let (oldest, b6, c6, d6) = exit_list(199)
+    check(fails, exit_used() == 200 and oldest == "b0.com", "a full list loses no row in use, oldest " + oldest)
+    check(fails, exit_current() == addr_text(A), "and the newest is still the current one")
+    exit_new()
+    let mut k = 0
+    while k < 201 {
+        let (site9, at9, since9, n9) = exit_list(0)
+        exit_done(site9, address_at(at9))
+        k = k + 1
+    }
+
+    // 8 threads at once
+    exit_set("site", 10, prefix, 64)
+    let done = mem_new(8)
+    let mut w = 0
+    while w < 8 {
+        spawn worker(prefix, fails, done, w, 0)
+        w = w + 1
+    }
+    let mut waited = 0
+    while kryos_mem_add64(done, 0) < 8 and waited < 3000 {
+        sleep(10)
+        waited = waited + 1
+    }
+    check(fails, kryos_mem_add64(done, 0) == 8, "threads finished")
+    let mut rows = 0
+    while rows < 201 {
+        let (site, at, since, n) = exit_list(rows)
+        if site == "" { break }
+        check(fails, n >= 0 and at != "::", "row after threads")
+        rows = rows + 1
+    }
+    check(fails, rows <= 200 and rows == exit_used(), "rows after threads, got " + to_string(rows))
+
+    // A UDP flow has no host. "" ends the list, so a row must never carry it.
+    // Nor may a row carry half of a character.
+    exit_set("site", 10, prefix, 64)
+    exit_new()
+    for odd in ["", "a b", repeat(char_from(233), 200)] {
+        exit_for(odd, 0, A)
+        exit_note(odd, A, 9)
+        let (site, at, since, n) = exit_list(0)
+        check(fails, site == "(no name)" and since == 9 and n == 1, "row for a host that is none, got '" + site + "'")
+        exit_done(odd, A)
+        let (site2, at2, since2, n2) = exit_list(0)
+        check(fails, n2 == 0, "done for a host that is none")
+    }
+
+    println("exit: " + to_string(read_i64(fails)) + " failures")
+}
+
+@capabilities(ffi, crypto)
+fn misc_tests() {
+    let fails = mem_new(8)
+    let buf = mem_new(512)
+    let a = mem_new(32)
+    let b = mem_new(32)
+    check(fails, wire_hello(buf, a) == wire_hello_size(), "hello size")
+    check(fails, get8(buf) == 2, "version 2")
+    check(fails, wire_request(buf, 1, 0, 0, "a.com", 443) == 26, "request size")
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa."
+    let name = long + long + long + substr(long, 0, 61)
+    check(fails, len(name) == 253 and wire_request(buf, 1, 0, 6, name, 1) == wire_request_max(), "longest host")
+    let (k, fam, h, p) = wire_request_read(buf, a)
+    check(fails, k == 1 and fam == 6 and h == name and p == 1, "longest host read")
+    check(fails, wire_request(buf, 1, 0, 0, name + "a", 1) == -1, "host too long")
+    check(fails, wire_request(buf, 1, 0, 0, "a", 65536) == -1, "port too big")
+    check(fails, pair_make(a, b, "bad host", 1) == "" and pair_make(a, b, "a.com", 0) == "", "pair_make refuses")
+    put8(a, 9)
+    let code = pair_make(a, b, name, 65535)
+    let c = mem_new(32)
+    let (h2, p2) = pair_read("\r\n  " + code + " . \n", c, b)
+    check(fails, h2 == name and p2 == 65535 and get8(c) == 9, "longest code")
+    let (h3, p3) = pair_read(pair_make(a, b, "2001:db8::1", 443), c, b)
+    check(fails, h3 == "2001:db8::1" and p3 == 443, "address as host")
+    for s in 0..8 {
+        check(fails, len(wire_says(s)) >= 10, "says")
+    }
+    let prefix = mem_new(16)
+    let x = mem_new(16)
+    let ok = addr_read("2a01:4f8:ab00::", prefix) and addr_read("2a01:4f8:abff::1", x)
+    check(fails, ok and addr_in(x, prefix, 40) and not addr_in(x, prefix, 41) and addr_in(x, prefix, 0), "addr_in")
+    check(fails, not addr_in(x, prefix, 129) and not addr_in(x, prefix, -1) and addr_in(x, x, 128), "addr_in limits")
+    addr_copy(prefix, x)
+    check(fails, addr_same(prefix, x) and not addr_none(x), "copy and same")
+    println("misc: " + to_string(read_i64(fails)) + " failures")
+}
+
+// The same work over and over; test.py watches the memory.
+@capabilities(ffi, crypto)
+fn churn(n: i64) {
+    let A = mem_new(16)
+    let pin = mem_new(32)
+    let prefix = mem_new(16)
+    let ok = addr_read("2a01:4f8:1:2::", prefix)
+    exit_set("site", 10, prefix, 64)
+    let request = mem_new(wire_request_max())
+    let mut i = 0
+    while i < n {
+        let host = "h" + to_string(i % 300) + ".Example.co.uk"
+        let site = host_site(host)
+        exit_for(host, 100, A)
+        exit_note(host, A, 100)
+        exit_done(host, A)
+        let (s, at, since, c) = exit_list(0)
+        let made = pair_make(pin, pin, host, 443)
+        let (h, p) = pair_read(made, pin, pin)
+        let text = addr_text(A)
+        let again = addr_read(text, A)
+        let size = wire_request(request, 1, 0, 0, host, 443)
+        i = i + 1
+    }
+}
+
+@capabilities(ffi, crypto, fs, process)
+fn main() {
+    let a = args()
+    let n = len(a)
+    if n >= 3 and a[n - 2] == "churn" {
+        churn(parse_int(a[n - 1]))
+    } elif n >= 4 {
+        run_file(a[n - 3], a[n - 2], a[n - 1])
+    } else {
+        misc_tests()
+        exit_tests()
+    }
+}

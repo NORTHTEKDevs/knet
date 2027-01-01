@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The 16-byte addresses (IPv6, IPv4 as ::ffff:a.b.c.d): text, public or not,
+// making new ones, and host names. No sockets, no Windows.
+use mem
+use std::ffi::{read_i64, write_i64}
+use std::string::{split, to_lower}
+
+extern {
+    fn kryos_net_parse_ip(text: i64, len: i64, out: i64) -> i64
+    fn kryos_net_ip_text(addr: i64, out: i64, room: i64) -> i64
+}
+
+// A is 16 bytes. Written only when the answer is true. Accepts an IPv4 or IPv6
+// address, IPv6 also in brackets; no zone ids, no octal or hex IPv4 parts.
+@capabilities(ffi)
+fn addr_read(text: str, A: i64) -> bool {
+    let n = len(text)
+    if n < 2 or n > 64 { return false }
+    return kryos_net_parse_ip(str_to_ptr(text), n, A) == 1
+}
+
+@capabilities(ffi)
+fn addr_text(A: i64) -> str {
+    let out = alloc(48)
+    let n = kryos_net_ip_text(A, out, 48)
+    let mut s = ""
+    if n > 0 { s = buf_to_str(out, n) }
+    free_bytes(out, 48)
+    return s
+}
+
+@capabilities(ffi)
+fn addr_is4(A: i64) -> bool {
+    return read_i64(A) == 0 and get32(A + 8) == 65535
+}
+
+@capabilities(ffi)
+fn addr_none(A: i64) -> bool {
+    return read_i64(A) == 0 and read_i64(A + 8) == 0
+}
+
+// False for everything the server must never connect to. IPv4 is judged by the
+// IANA special-purpose list. IPv6 is public only inside 2000::/3, which already
+// leaves out mapped-like, compatible, NAT64, local and multicast forms.
+@capabilities(ffi)
+fn addr_public(A: i64) -> bool {
+    if addr_is4(A) {
+        let v = get32(A + 12)
+        let a = v >> 24
+        let top16 = v >> 16
+        let top24 = v >> 8
+        if a == 0 or a == 10 or a == 127 or a >= 224 { return false }
+        // 100.64/10, 169.254/16, 172.16/12, 192.168/16, 198.18/15
+        if (v >> 22) == 401 or top16 == 43518 or (v >> 20) == 2753 or top16 == 49320 or (v >> 17) == 25353 { return false }
+        // 192.0.0/24, 192.0.2/24, 192.88.99/24, 198.51.100/24, 203.0.113/24
+        if top24 == 12582912 or top24 == 12582914 or top24 == 12605539 or top24 == 12989284 or top24 == 13303921 { return false }
+        // 168.63.129.16: a public-looking address that is Azure's door into the host
+        if v == 2822734096 { return false }
+        return true
+    }
+    let w = get32(A)
+    let first = w >> 24
+    // 2000::/3, and nothing from 2d00:: up (not handed out, 3fff::/20 documentation)
+    if first < 32 or first > 44 { return false }
+    // 2001::/23 protocol assignments (Teredo, benchmarking, ORCHID), 2001:db8::/32
+    if (w >> 9) == 1048704 or w == 536939960 { return false }
+    // 6to4
+    if (w >> 16) == 8194 { return false }
+    return true
+}
+
+// The user's local network.
+@capabilities(ffi)
+fn addr_private(A: i64) -> bool {
+    if addr_is4(A) {
+        let v = get32(A + 12)
+        return (v >> 24) == 10 or (v >> 20) == 2753 or (v >> 16) == 49320 or (v >> 16) == 43518
+    }
+    let first = get8(A)
+    return (first & 254) == 252 or (first == 254 and (get8(A + 1) & 192) == 128)
+}
+
+@capabilities(ffi)
+fn addr_loopback(A: i64) -> bool {
+    if addr_is4(A) { return get8(A + 12) == 127 }
+    return read_i64(A) == 0 and get32(A + 8) == 0 and get32(A + 12) == 1
+}
+
+// The part of byte i that belongs to a prefix of that many bits, as a mask.
+fn addr_mask(i: i64, bits: i64) -> i64 {
+    let left = bits - i * 8
+    if left >= 8 { return 255 }
+    if left <= 0 { return 0 }
+    return (255 << (8 - left)) & 255
+}
+
+@capabilities(ffi)
+fn addr_in(A: i64, prefix: i64, bits: i64) -> bool {
+    if bits < 0 or bits > 128 { return false }
+    let mut i = 0
+    while i < 16 {
+        if ((get8(A + i) ^ get8(prefix + i)) & addr_mask(i, bits)) != 0 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+@capabilities(ffi)
+fn addr_copy(to: i64, from: i64) {
+    write_i64(to, read_i64(from))
+    write_i64(to + 8, read_i64(from + 8))
+}
+
+@capabilities(ffi)
+fn addr_same(a: i64, b: i64) -> bool {
+    return read_i64(a) == read_i64(b) and read_i64(a + 8) == read_i64(b + 8)
+}
+
+// The first `bits` bits of prefix, the rest from random16.
+@capabilities(ffi)
+fn addr_make(out: i64, prefix: i64, bits: i64, random16: i64) {
+    let mut i = 0
+    while i < 16 {
+        let m = addr_mask(i, bits)
+        put8(out + i, (get8(prefix + i) & m) | (get8(random16 + i) & (255 - m)))
+        i = i + 1
+    }
+}
+
+// --- host names --------------------------------------------------------------
+
+// A name (letters, digits, - and _, dot separated) or an address as text. A
+// name whose last part is a number is refused: resolvers read 127.1 or
+// 0x7f000001 as an IPv4 address.
+@capabilities(ffi)
+fn host_valid(host: str) -> bool {
+    let n = len(host)
+    if n < 1 or n > 253 { return false }
+    let A = alloc(16)
+    let literal = addr_read(host, A)
+    free_bytes(A, 16)
+    if literal { return true }
+    let p = str_to_ptr(host)
+    let first = get8(p)
+    if first == 45 or first == 46 { return false }
+    let mut end = n
+    if get8(p + n - 1) == 46 { end = n - 1 }
+    let mut start = 0
+    let mut i = 0
+    while i < end {
+        let c = get8(p + i)
+        if c == 46 {
+            if i == start or i - start > 63 { return false }
+            start = i + 1
+        } elif not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 45 or c == 95) {
+            return false
+        }
+        i = i + 1
+    }
+    if end == start or end - start > 63 { return false }
+    return not host_number(p + start, end - start)
+}
+
+// Digits only, or 0x followed by hex digits.
+@capabilities(ffi)
+fn host_number(p: i64, n: i64) -> bool {
+    let hex = n >= 2 and get8(p) == 48 and (get8(p + 1) | 32) == 120
+    let mut i = 0
+    if hex { i = 2 }
+    while i < n {
+        let c = get8(p + i)
+        if hex {
+            if hex_digit(c) < 0 { return false }
+        } elif c < 48 or c > 57 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Endings under which each name has its own owner: country second levels from
+// the Public Suffix List, then shared hosts.
+// The first and last space matter.
+let HOST_SUFFIXES: str = " co.uk net.uk org.uk gov.uk ac.uk nhs.uk police.uk ltd.uk plc.uk me.uk com.br net.br org.br gov.br edu.br mil.br com.au net.au org.au gov.au edu.au co.jp ac.jp or.jp ne.jp go.jp ed.jp gr.jp lg.jp ad.jp com.cn net.cn org.cn gov.cn edu.cn ac.cn mil.cn com.in co.in net.in org.in gov.in edu.in ac.in mil.in me.in gen.in firm.in res.in school.in co.za net.za org.za gov.za edu.za ac.za mil.za web.za school.za co.nz net.nz org.nz ac.nz mil.nz gen.nz govt.nz school.nz co.kr ac.kr or.kr ne.kr go.kr mil.kr me.kr com.mx net.mx org.mx edu.mx gob.mx com.ar net.ar org.ar gov.ar edu.ar gob.ar mil.ar com.co net.co org.co gov.co edu.co mil.co com.tr net.tr org.tr gov.tr edu.tr mil.tr gen.tr web.tr k12.tr co.il net.il org.il gov.il ac.il k12.il co.id net.id ac.id or.id go.id mil.id sch.id web.id co.th net.th ac.th or.th go.th in.th com.my net.my org.my gov.my edu.my mil.my com.sg net.sg org.sg gov.sg edu.sg com.hk net.hk org.hk gov.hk edu.hk com.tw net.tw org.tw gov.tw edu.tw mil.tw com.ph net.ph org.ph gov.ph edu.ph mil.ph com.vn net.vn org.vn gov.vn edu.vn ac.vn ad.vn com.pk net.pk org.pk gov.pk edu.pk ac.pk gob.pk web.pk com.bd co.bd net.bd org.bd gov.bd edu.bd ac.bd mil.bd sch.bd com.lk net.lk org.lk gov.lk edu.lk ac.lk sch.lk ltd.lk web.lk com.sa net.sa org.sa gov.sa edu.sa sch.sa co.ae net.ae org.ae gov.ae ac.ae mil.ae sch.ae com.eg net.eg org.eg gov.eg edu.eg ac.eg mil.eg me.eg com.ng net.ng org.ng gov.ng edu.ng mil.ng sch.ng co.ke ac.ke or.ke ne.ke go.ke me.ke co.tz ac.tz or.tz ne.tz go.tz mil.tz me.tz com.ug co.ug org.ug gov.ug edu.ug ac.ug or.ug ne.ug go.ug mil.ug com.gh net.gh org.gh gov.gh edu.gh mil.gh co.ma net.ma org.ma gov.ma ac.ma com.dz net.dz org.dz gov.dz edu.dz com.tn net.tn org.tn gov.tn com.pe net.pe org.pe edu.pe gob.pe mil.pe com.ve co.ve net.ve org.ve gov.ve edu.ve gob.ve mil.ve firm.ve web.ve com.uy net.uy org.uy edu.uy mil.uy com.py net.py org.py gov.py edu.py mil.py com.bo net.bo org.bo edu.bo gob.bo mil.bo web.bo com.ec net.ec org.ec gov.ec edu.ec gob.ec mil.ec k12.ec com.do net.do org.do gov.do edu.do gob.do mil.do web.do com.gt net.gt org.gt edu.gt gob.gt mil.gt com.pa net.pa org.pa edu.pa ac.pa gob.pa co.cr ac.cr or.cr go.cr ed.cr com.sv org.sv edu.sv gob.sv com.ni co.ni net.ni org.ni edu.ni ac.ni gob.ni mil.ni in.ni web.ni com.pr net.pr org.pr gov.pr edu.pr ac.pr com.cu net.cu org.cu edu.cu gob.cu com.ua net.ua org.ua gov.ua edu.ua in.ua lg.ua com.pl net.pl org.pl gov.pl edu.pl mil.pl com.gr net.gr org.gr gov.gr edu.gr com.pt net.pt org.pt gov.pt edu.pt com.es org.es edu.es gob.es com.fr co.it gov.it edu.it or.it go.it me.it gr.it co.at ac.at or.at co.rs org.rs gov.rs edu.rs ac.rs in.rs com.cy net.cy org.cy gov.cy ac.cy mil.cy ltd.cy com.mt net.mt org.mt edu.mt com.jo net.jo org.jo gov.jo edu.jo mil.jo sch.jo com.lb net.lb org.lb gov.lb edu.lb com.kw net.kw org.kw gov.kw edu.kw com.qa net.qa org.qa gov.qa edu.qa mil.qa sch.qa com.om co.om net.om org.om gov.om edu.om com.iq net.iq org.iq gov.iq edu.iq mil.iq co.ir net.ir org.ir gov.ir ac.ir sch.ir com.kz net.kz org.kz gov.kz edu.kz mil.kz com.uz co.uz net.uz org.uz com.ge net.ge org.ge gov.ge edu.ge school.ge com.am co.am net.am org.am com.az co.az net.az org.az gov.az edu.az mil.az com.by gov.by mil.by com.kh net.kh org.kh gov.kh edu.kh com.ru net.ru org.ru pp.ru com.np org.np edu.np gov.np net.np com.mm net.mm org.mm edu.mm gov.mm github.io gitlab.io vercel.app netlify.app pages.dev workers.dev web.app firebaseapp.com appspot.com herokuapp.com onrender.com fly.dev up.railway.app surge.sh glitch.me repl.co replit.app replit.dev ngrok.io ngrok.app ngrok-free.app ngrok-free.dev trycloudflare.com duckdns.org blogspot.com cloudfront.net azurewebsites.net azurestaticapps.net cloudapp.net azureedge.net blob.core.windows.net web.core.windows.net s3.amazonaws.com elasticbeanstalk.com awsapps.com amplifyapp.com r2.dev deno.dev streamlit.app hf.space myshopify.com wixsite.com wordpress.com weebly.com webflow.io framer.app framer.website notion.site readthedocs.io translate.goog githubusercontent.com codeberg.page bitbucket.io neocities.org carrd.co dyndns.org no-ip.org ddns.net hopto.org zapto.org supabase.co lovable.app pythonanywhere.com "
+
+// The registrable name: a.b.example.co.uk -> example.co.uk. An address is its
+// own site, in its usual text form. Anything that is no host comes back as is.
+@capabilities(ffi)
+fn host_site(host: str) -> str {
+    let A = alloc(16)
+    let literal = addr_read(host, A)
+    let mut text = ""
+    if literal { text = addr_text(A) }
+    free_bytes(A, 16)
+    if literal { return text }
+    if not host_valid(host) { return host }
+    let parts = split(to_lower(host), ".")
+    let mut n = len(parts)
+    if len(parts[n - 1]) == 0 { n = n - 1 }
+    let suffixes = HOST_SUFFIXES
+    // the longest listed ending decides how many parts make the name
+    let mut keep = 2
+    let mut k = 4
+    while k >= 2 {
+        if n >= k and contains(suffixes, " " + host_tail(parts, n, k) + " ") {
+            keep = k + 1
+            k = 0
+        }
+        k = k - 1
+    }
+    if keep > n { keep = n }
+    return host_tail(parts, n, keep)
+}
+
+fn host_tail(parts: [str], n: i64, k: i64) -> str {
+    let mut s = parts[n - k]
+    let mut i = n - k + 1
+    while i < n {
+        s = s + "." + parts[i]
+        i = i + 1
+    }
+    return s
+}

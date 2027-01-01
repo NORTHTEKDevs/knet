@@ -1,0 +1,32 @@
+knet - a VPN and network toolbox for Windows
+Copyright (C) 2026 Northtek
+
+Licence of knet
+
+knet is free software: you can redistribute it and/or modify it under the terms
+of the GNU General Public License as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version, with the
+additional permission for wintun.dll in LICENSE-EXCEPTION.md
+(LICENSE-EXCEPTION.txt in the download).
+
+knet is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the file LICENSE (LICENSE.txt in the download).
+
+Changes to Kryos
+
+knet is written in Kryos. The files in runtime/ are changes to Kryos. They are
+under the Apache License, Version 2.0 (LICENSES/Apache-2.0.txt in the source
+code, and in licences.txt in the download), like Kryos itself.
+
+Parts made by others
+
+They keep their own licences. They are listed in THIRD-PARTY-NOTICES.md in the
+source code and in licences.txt in the download.
+
+Trademarks
+
+OpenVPN® is a registered trademark of OpenVPN Inc. "WireGuard" and the
+"WireGuard" logo are registered trademarks of Jason A. Donenfeld. knet is an
+independent project, not affiliated with or endorsed by either, or by Riseup,
+VPN Gate, Cloudflare, Quad9 or AdGuard.

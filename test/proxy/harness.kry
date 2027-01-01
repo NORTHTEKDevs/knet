@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Test program: proxy, flow and pool, driven by lines on a local control port.
+use mem
+use addr
+use wire
+use rules
+use stats
+use exit
+use pool
+use flow
+use proxy
+use server
+
+extern {
+    fn kryos_tcp_listen_addr(addr: i64, port: i64, backlog: i64) -> i64
+    fn kryos_tcp_names(fd: i64, local: i64, peer: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+}
+
+@capabilities(ffi, net)
+fn t_say(c: i64, s: str) { kryos_tcp_send(c, str_to_ptr(s), len(s)) }
+
+// One line without its end, "" when the other side is gone.
+@capabilities(ffi, net)
+fn t_line(c: i64) -> str {
+    let buf = mem_new(4096)
+    let mut n = 0
+    loop {
+        if kryos_tcp_recv_within(c, buf + n, 1, 0) != 1 {
+            n = 0
+            break
+        }
+        if get8(buf + n) == 10 { break }
+        if n < 4000 { n = n + 1 }
+    }
+    let s = buf_to_str(buf, n)
+    free_bytes(buf, 4096)
+    return s
+}
+
+@capabilities(ffi)
+fn t_rows(recent: bool) -> str {
+    let mut out = ""
+    let mut i = 0
+    while i < 2048 {
+        let r = stats_row(i, recent)
+        if r.id == 0 { break }
+        out = out + to_string(r.id) + "|" + r.program + "|" + r.host + "|" + to_string(r.port) + "|" + r.via + "|" + r.why + "|" + r.address + "|" + to_string(r.up) + "|" + to_string(r.down) + "|" + r.state + "|" + r.says + "\n"
+        i = i + 1
+    }
+    return out
+}
+
+@capabilities(ffi, net, crypto)
+fn t_udp_link(c: i64) {
+    // program name is this test's: 16 bytes address, 2 bytes port
+    let buf = mem_new(18)
+    let mut n = 0
+    while n < 18 {
+        let r = kryos_tcp_recv_within(c, buf + n, 18 - n, 5000)
+        if r <= 0 { break }
+        n = n + r
+    }
+    if n == 18 { flow_udp("udp-test.exe", c, buf, get16(buf + 16)) } else { tcp_close(c) }
+    free_bytes(buf, 18)
+}
+
+@capabilities(ffi, net, crypto)
+fn t_udp_accept(l: i64) {
+    loop {
+        let c = tcp_accept(l)
+        if c <= 0 { break }
+        spawn t_udp_link(c)
+    }
+}
+
+// A connection the way the packet process makes one.
+@capabilities(ffi, net, crypto)
+fn t_inner(c: i64, host: str, port: i64, name: str) {
+    let f = flow_open("adapter-test.exe", host, port, name)
+    t_say(c, to_string(f.status) + "\n")
+    flow_run(f, 1, c)
+}
+
+@capabilities(ffi, net, crypto)
+fn t_inner_accept(l: i64) {
+    loop {
+        let c = tcp_accept(l)
+        if c <= 0 { break }
+        let words = t_line(c).split(" ")
+        if len(words) == 3 {
+            spawn t_inner(c, words[0], parse_int(words[1]), words[2])
+        } else {
+            tcp_close(c)
+        }
+    }
+}
+
+@capabilities(ffi, net, crypto)
+fn t_ask(c: i64, host: str, port: i64) {
+    let t = time_millis()
+    let a = mem_new(16)
+    let (status, h) = pool_request(1, 0, 0, host, port, a)
+    t_say(c, to_string(status) + " " + to_string(time_millis() - t) + "\n")
+    if status == 0 { flow_close(2, h) }
+    free_bytes(a, 16)
+}
+
+@capabilities(ffi, net, crypto, fs:read, fs:write, process)
+fn t_command(c: i64, w: [str]) -> str {
+    let cmd = w[0]
+    if cmd == "pool" {
+        let pin = mem_new(32)
+        let token = mem_new(32)
+        hex_to(w[2], pin, 32)
+        hex_to(w[3], token, 32)
+        let a = mem_new(16 * 8)
+        let mut i = 4
+        while i < len(w) {
+            addr_read(w[i], a + (i - 4) * 16)
+            i = i + 1
+        }
+        pool_set(a, len(w) - 4, parse_int(w[1]), pin, token)
+        return "ok"
+    }
+    if cmd == "open" { return to_string(pool_open(parse_int(w[1]))) }
+    if cmd == "drop" {
+        // nothing ready and nothing refilled: the next request signs in itself
+        pool_put(72, 0)
+        pool_put(80, time_millis())
+        pool_drop_ready()
+        return "ok"
+    }
+    if cmd == "stoppool" {
+        pool_stop()
+        return "ok"
+    }
+    if cmd == "ping" { return to_string(pool_ping(parse_int(w[1]))) }
+    if cmd == "ask" {
+        t_ask(c, w[1], parse_int(w[2]))
+        return ""
+    }
+    if cmd == "askmany" {
+        let mut i = 0
+        while i < parse_int(w[3]) {
+            spawn t_ask(c, w[1], parse_int(w[2]))
+            i = i + 1
+        }
+        return ""
+    }
+    if cmd == "hello" {
+        let a = mem_new(32)
+        let (flags, bits) = pool_hello(a, a + 16)
+        return to_string(flags) + " " + to_string(bits) + " " + addr_text(a) + " " + addr_text(a + 16)
+    }
+    if cmd == "flowset" {
+        flow_set(parse_int(w[1]), w[2] == "1", w[3] == "1")
+        return "ok"
+    }
+    if cmd == "exit" {
+        let p = mem_new(16)
+        if len(w) > 4 { addr_read(w[3], p) }
+        let bits = if len(w) > 4 { parse_int(w[4]) } else { 0 }
+        exit_set(w[1], parse_int(w[2]), if bits == 0 { 0 } else { p }, bits)
+        return "ok"
+    }
+    if cmd == "exitnew" {
+        exit_new()
+        return "ok"
+    }
+    if cmd == "exits" {
+        let mut out = "used|" + to_string(exit_used()) + "\n"
+        let mut i = 0
+        loop {
+            let (site, address, since, n) = exit_list(i)
+            if len(site) == 0 { break }
+            out = out + site + "|" + address + "|" + to_string(n) + "\n"
+            i = i + 1
+        }
+        return out + "."
+    }
+    if cmd == "current" { return "=" + exit_current() }
+    if cmd == "own" {
+        let a = mem_new(16 * 64)
+        let mut i = 1
+        while i < len(w) {
+            addr_read(w[i], a + (i - 1) * 16)
+            i = i + 1
+        }
+        flow_own(a, len(w) - 1)
+        return "ok"
+    }
+    if cmd == "rule" { return to_string(rule_add(parse_int(w[1]), w[2], parse_int(w[3]))) }
+    if cmd == "unrule" {
+        rule_remove(parse_int(w[1]))
+        return "ok"
+    }
+    if cmd == "trackers" { return to_string(trackers_load(w[1])) }
+    if cmd == "proxy" { return to_string(proxy_start(parse_int(w[1]))) }
+    if cmd == "proxystop" {
+        proxy_stop()
+        return to_string(proxy_port())
+    }
+    if cmd == "rows" { return t_rows(false) + "." }
+    if cmd == "recent" { return t_rows(true) + "." }
+    if cmd == "totals" {
+        let t = mem_new(56)
+        stats_totals(t)
+        let mut out = ""
+        let mut i = 0
+        while i < 7 {
+            out = out + to_string(ptr_read_i64(t, i)) + " "
+            i = i + 1
+        }
+        return out
+    }
+    if cmd == "end" { return if flow_end(parse_int(w[1])) { "1" } else { "0" } }
+    if cmd == "endall" {
+        flow_end_all()
+        return "ok"
+    }
+    if cmd == "endtunnel" {
+        flow_end_tunnel()
+        return "ok"
+    }
+    if cmd == "set" {
+        g_set(parse_int(w[1]), parse_int(w[2]))
+        return "ok"
+    }
+    if cmd == "udplink" or cmd == "inner" {
+        let lo = mem_new(16)
+        addr_read("127.0.0.1", lo)
+        let l = kryos_tcp_listen_addr(lo, 0, 64)
+        if cmd == "inner" { spawn t_inner_accept(l) } else { spawn t_udp_accept(l) }
+        return to_string(kryos_tcp_names(l, 0, 0) / 65536)
+    }
+    return "?"
+}
+
+@capabilities(ffi, net, crypto, io, process)
+fn main() {
+    // harness.exe server <dir> <parent pid>: the real server, practice mode
+    let a = args()
+    if len(a) == 4 and a[1] == "server" {
+        exit(server_main(a[2], true, 0, parse_int(a[3])))
+    }
+    if len(a) == 5 and a[1] == "setup" {
+        println(server_setup(a[2], "127.0.0.1", parse_int(a[3]), a[4]))
+        exit(0)
+    }
+    let lo = mem_new(16)
+    addr_read("127.0.0.1", lo)
+    let l = kryos_tcp_listen_addr(lo, 0, 4)
+    println("control " + to_string(kryos_tcp_names(l, 0, 0) / 65536))
+    let c = tcp_accept(l)
+    loop {
+        let s = t_line(c)
+        if len(s) == 0 or s == "quit" { break }
+        let out = t_command(c, s.split(" "))
+        if len(out) > 0 { t_say(c, out + "\n") }
+    }
+    exit(0)
+}

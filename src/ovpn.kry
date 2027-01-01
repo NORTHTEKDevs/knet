@@ -1,0 +1,2841 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// OpenVPN, the side that connects, and the reader for .ovpn files. No
+// sockets, no adapter, no clock: time comes in, packets go out into the
+// caller's memory.
+//
+// Written for knet. The protocol and the file format are OpenVPN's. The
+// source of OpenVPN 2.6.14 (GPL-2.0-only) was read to learn them and to
+// check behaviour. No code of OpenVPN is copied or translated here.
+//
+// Needs runtime/src/ovpn.rs in the runtime.
+//
+// One state belongs to one server. It is not thread safe: one thread uses it,
+// or the caller holds a lock around every call.
+//
+//   now     milliseconds on a steady clock (mem_ms()), above 0
+//   sec     Unix seconds, for the packet stamps of tls-auth and tls-crypt
+//
+// A packet is one UDP datagram, or one packet of the TCP stream without the two
+// bytes of its length. After every call that takes a state, call ovpn_tick until
+// it gives 0, and call it every 100 ms besides.
+//
+// Over UDP a session that ends begins again by itself: ovpn_state goes from 2 to
+// 1 and back, and afterwards addresses, name servers and MTU can be others. Over
+// TCP it stays at 1 until the caller has connected anew and calls ovpn_start.
+//
+// Buffers: every `out` holds OV_OUT bytes. No buffer may overlap another.
+use mem
+use addr
+use std::ffi::{read_i32, read_i64, write_i32, write_i64}
+use std::string::{split, to_upper}
+
+extern {
+    fn kryos_key_free(h: i64) -> i64
+    fn kryos_aead_key(kind: i64, key: i64, n: i64) -> i64
+    fn kryos_aead_seal(h: i64, nonce12: i64, ad: i64, ad_n: i64, buf: i64, n: i64, tag16: i64) -> i64
+    fn kryos_aead_open(h: i64, nonce12: i64, ad: i64, ad_n: i64, buf: i64, n: i64, tag16: i64) -> i64
+    fn kryos_cbc_key(key: i64, n: i64, opening: i64) -> i64
+    fn kryos_cbc_seal(h: i64, iv16: i64, buf: i64, n: i64, room: i64) -> i64
+    fn kryos_cbc_open(h: i64, iv16: i64, buf: i64, n: i64) -> i64
+    fn kryos_ctr_key(key: i64, n: i64) -> i64
+    fn kryos_ctr_xor(h: i64, iv16: i64, buf: i64, n: i64) -> i64
+    fn kryos_mac_key(kind: i64, key: i64, n: i64) -> i64
+    fn kryos_mac_sign(h: i64, a: i64, an: i64, b: i64, bn: i64, c: i64, cn: i64, out: i64) -> i64
+    fn kryos_mac_check(h: i64, a: i64, an: i64, b: i64, bn: i64, c: i64, cn: i64, tag: i64, tag_n: i64) -> i64
+    fn kryos_prf_tls1(secret: i64, secret_n: i64, seed: i64, seed_n: i64, out: i64, out_n: i64) -> i64
+    fn kryos_tlsmem_conf(ca: i64, ca_n: i64, cert: i64, cert_n: i64, key: i64, key_n: i64, list: i64, list_n: i64, name: i64, name_n: i64, flags: i64) -> i64
+    fn kryos_tlsmem_open(conf: i64) -> i64
+    fn kryos_tlsmem_free(h: i64) -> i64
+    fn kryos_tlsmem_feed(h: i64, p: i64, n: i64) -> i64
+    fn kryos_tlsmem_take(h: i64, out: i64, room: i64) -> i64
+    fn kryos_tlsmem_read(h: i64, out: i64, room: i64) -> i64
+    fn kryos_tlsmem_write(h: i64, p: i64, n: i64) -> i64
+    fn kryos_tlsmem_state(h: i64) -> i64
+    fn kryos_tlsmem_export(h: i64, label: i64, label_n: i64, out: i64, n: i64) -> i64
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+    fn kryos_random_bytes(p: i64, n: i64) -> i32
+}
+
+// --- limits ------------------------------------------------------------------
+
+let OV_OUT = 4096
+let OV_PACKET_MAX = 4096
+let OV_INNER_MAX = 1600
+let OV_FILE_MAX = 262144
+let OV_LINE_MAX = 2048
+let OV_WORDS_MAX = 16
+let OV_REMOTES_MAX = 64
+let OV_FILTERS_MAX = 32
+let OV_DNS_MAX = 8
+let OV_LOGIN_MAX = 640
+// one option in a PUSH_REPLY
+let OV_OPTION_MAX = 255
+// TLS bytes in one control packet that we send, and that we take
+let OV_PIECE = 1100
+let OV_PIECE_MAX = 2048
+// control packets on their way at once, and kept when they come too early
+let OV_OUT_SLOTS = 4
+let OV_EARLY_SLOTS = 12
+// SoftEther drops a packet with more acknowledgements
+let OV_ACKS_OUT = 4
+let OV_ACKS_MAX = 16
+let OV_MESSAGE_MAX = 2048
+let OV_PLAIN_MAX = 16640
+let OV_ASK_EVERY = 5000
+let OV_RESEND_FIRST = 1000
+let OV_RESEND_MOST = 8000
+let OV_RESEND_TCP = 10000
+// a server that says nothing about it still sees that we are there
+let OV_PING_OWN = 10
+// a new key long before the 32 bit packet id ends
+let OV_REKEY_PACKET = 536870912
+let OV_LAST_PACKET = 4294967295
+// replay window: 128 words of 64 bits, one word always being cleared
+let OV_WORDS = 128
+let OV_WINDOW = 8128
+// IV_PROTO: DATA_V2, REQUEST_PUSH, TLS_KEY_EXPORT, AUTH_PENDING, DNS options,
+// CC_EXIT, AUTH_FAIL_TEMP
+let OV_PROTO = "IV_PROTO=478"
+
+// packet kinds
+let OV_SOFT_RESET = 3
+let OV_CONTROL = 4
+let OV_ACK = 5
+let OV_DATA_V1 = 6
+let OV_RESET_CLIENT = 7
+let OV_RESET_SERVER = 8
+let OV_DATA_V2 = 9
+let OV_RESET_CLIENT_V3 = 10
+let OV_CONTROL_WKC = 11
+
+// --- settings: at the start of both the file block and the state block --------
+
+// 0 none, 1 tls-auth, 2 tls-crypt, 3 tls-crypt-v2
+let OG_WRAP = 0
+// key-direction 0 or 1; -1 none given
+let OG_DIR = 8
+// 1 SHA1, 2 SHA256, 3 SHA384, 4 SHA512, 0 none, -1 one we do not have
+let OG_AUTH = 16
+// for a server that does not negotiate; 0 none
+let OG_CIPHER = 24
+let OG_CIPHERS_N = 32
+let OG_CIPHERS = 40
+// framing: 0 none, 1 comp-lzo no, 2 compress stub, 3 compress stub-v2
+let OG_COMP = 104
+// seconds; -1 not said
+let OG_PING = 112
+let OG_RESTART = 120
+// seconds; 0 never
+let OG_RENEG = 128
+let OG_RENEG_BYTES = 136
+let OG_RENEG_PKTS = 144
+let OG_HAND = 152
+let OG_TRAN = 160
+let OG_TUN_MTU = 168
+let OG_LINK_MTU = 176
+let OG_MSSFIX = 184
+let OG_V4 = 192
+let OG_V6 = 208
+let OG_DNS_N = 224
+let OG_DNS = 232
+// what is before this can change with a session and is put back for the next
+let OG_LIVE = 360
+// pull-filter: 1 accept, 2 ignore, 3 reject; length; text
+let OG_FILTERS = 360
+let OG_FILTER = 368
+// text slots
+let OG_USER = 4720
+let OG_PASS = 5368
+// tls-crypt-v2: the wrapped key for the server
+let OG_WKC_N = 6016
+let OG_WKC = 6024
+// the words of one line: pointer, length
+let OG_WORDS_N = 7048
+let OG_WORDS = 7056
+let OG_TEXT = 7312
+let OG_SIZE = 9384
+// --- the file block ----------------------------------------------------------
+
+let OF_SIZE = 9384
+let OF_PULL = 9392
+// 1 tun, 2 tap
+let OF_DEV = 9400
+let OF_DEV_TYPE = 9408
+let OF_PORT = 9416
+let OF_TCP = 9424
+// proto-force: -1 none, 0 UDP, 1 TCP
+let OF_FORCE = 9432
+let OF_RANDOM = 9440
+// 1 asked for, 2 user and password are in the file
+let OF_LOGIN = 9448
+// cipher: 0 not said, -1 one we do not have
+let OF_CIPHER = 9456
+let OF_FALLBACK = 9464
+// data-ciphers was there
+let OF_LISTED = 9472
+let OF_NCP_OFF = 9480
+// for kryos_tlsmem_conf
+let OF_FLAGS = 9488
+// ca, cert, key, extra-certs, crl-verify: where in the text, length
+let OF_PARTS = 9496
+// those five and tls-auth, tls-crypt, tls-crypt-v2: 1 in another file, 2 here
+let OF_FILES = 9576
+// verify-x509-name
+let OF_NAME = 9640
+// a cipher we do not have
+let OF_ODD = 9904
+let OF_IGNORED = 9976
+let OF_STATIC = 10384
+let OF_REMOTES = 10640
+// the last one is spare
+let OF_REMOTE = 10648
+// the whole file
+let OF_TEXT = 29368
+// one server in the list: its name as a text slot, port, TCP (-1 not said)
+let OE_PORT = 264
+let OE_TCP = 272
+let OE_SIZE = 288
+
+// --- the state block ---------------------------------------------------------
+
+// the settings of the file
+let OO_BASE = 9384
+let OO_STATE = 9776
+let OO_SAYS = 9784
+let OO_TCP = 9792
+// when to begin again; -1 when the caller has to
+let OO_AGAIN = 9800
+let OO_TRIES = 9808
+// ovpn_tick has nothing to do before
+let OO_QUIET = 9816
+let OO_SEC = 9824
+let OO_HEARD = 9832
+let OO_SENT = 9840
+// handles
+let OO_CONF = 9848
+let OO_MAC_OUT = 9856
+let OO_MAC_IN = 9864
+let OO_CTR_OUT = 9872
+let OO_CTR_IN = 9880
+// length of the tag in a control packet, and where its plain part starts
+let OO_TAG = 9888
+let OO_BODY = 9896
+// the packet stamps of tls-auth and tls-crypt
+let OO_WRAP_ID = 9904
+let OO_WRAP_TIME = 9912
+let OO_WRAP_TIME_IN = 9920
+let OO_WRAP_LAST = 9928
+let OO_WRAP_BITS = 9936
+// the first TLS packet has to carry the wrapped key once more
+let OO_WKC_AGAIN = 9944
+// session ids
+let OO_SID = 9952
+let OO_PEER = 9960
+let OO_KNOWN = 9968
+let OO_CUR = 9976
+// the cipher: 0 nothing pushed yet, -1 one we do not have
+let OO_USED = 9984
+// the one in the server's options text
+let OO_THEIR_CIPHER = 9992
+// -1 none
+let OO_PEER_ID = 10000
+let OO_EKM = 10008
+let OO_CC_EXIT = 10016
+// another PUSH_REPLY follows
+let OO_MORE = 10024
+let OO_ASK_AT = 10032
+let OO_RTT = 10040
+let OO_DNS_N = 10048
+let OO_DNS = 10056
+let OO_TOKEN = 10184
+let OO_TOKEN_USER = 10448
+// random bytes for CBC packets
+let OO_POOL_AT = 10712
+let OO_POOL = 10720
+let OO_SCRATCH = 11232
+// the plain part of a control packet
+let OO_REST = 15328
+let OO_PLAIN = 19424
+// two keys
+let OO_KEYS = 36064
+let OO_SIZE = 102480
+// one of the two keys
+// 0 empty, 1 reset sent, 2 TLS running, 3 key message sent, 4 data keys made
+let OK_PHASE = 0
+let OK_ID = 8
+// phase 4 has to be there by then
+let OK_LIMIT = 16
+let OK_UP = 24
+let OK_DIE = 32
+let OK_TLS = 40
+// the server's key message is complete
+let OK_GOT = 48
+// ids of control packets
+let OK_NEXT_OUT = 56
+let OK_NEXT_IN = 64
+// ids to acknowledge, and the last ones that were
+let OK_ACKS = 72
+let OK_ACK = 80
+let OK_LATES = 208
+let OK_LATE = 216
+// handles
+let OK_SEAL = 248
+let OK_OPEN = 256
+let OK_MAC_OUT = 264
+let OK_MAC_IN = 272
+// packet id 4, then the 8 bytes that stay
+let OK_NONCE_OUT = 280
+let OK_NONCE_IN = 296
+// id of the last data packet sent
+let OK_PACKET = 312
+let OK_BYTES = 320
+let OK_PACKETS = 328
+// the server has used this key
+let OK_HEARD = 336
+// replay window
+let OK_LAST = 344
+let OK_BITS = 352
+// our 48 secret and 2 x 32 random bytes, the server's 2 x 32
+let OK_SOURCE = 1376
+let OK_THEIRS = 1488
+// the server's key message as far as it is here
+let OK_MESSAGE_N = 1552
+let OK_MESSAGE = 1560
+// control packets without an answer
+let OK_OUT = 3608
+// control packets that came too early
+let OK_EARLY = 8344
+let OK_SIZE = 33208
+// a control packet without an answer
+let OT_USED = 0
+let OT_ID = 8
+let OT_DUE = 16
+let OT_WAIT = 24
+let OT_AT = 32
+let OT_TRIES = 40
+// how many later ones the server has answered since
+let OT_LATER = 48
+let OT_KIND = 56
+let OT_N = 64
+let OT_DATA = 72
+let OT_SIZE = 1184
+// a control packet that came too early
+let OR_USED = 0
+let OR_ID = 8
+let OR_N = 16
+let OR_DATA = 24
+let OR_SIZE = 2072
+
+// --- .ovpn files -------------------------------------------------------------
+
+// mem: a block the accessors read; 0 when error is not "". host, port and tcp
+// are the first server. login: the file wants a user name and password and does
+// not hold them. ignored names lines knet does not do; it never runs, opens or
+// loads anything a file names.
+struct OvpnConf {
+    mem: i64,
+    error: str,
+    host: str,
+    port: i64,
+    tcp: bool,
+    remotes: i64,
+    login: bool,
+    ignored: str
+}
+
+// Nothing about the text is trusted. Free the result with ovpn_conf_free.
+@capabilities(ffi, crypto)
+fn ovpn_conf_text(text: str) -> OvpnConf { return ov_read(str_to_ptr(text), len(text)) }
+
+@capabilities(ffi)
+fn ovpn_conf_free(conf: OvpnConf) {
+    if conf.mem != 0 { ov_drop(conf.mem, read_i64(conf.mem + OF_SIZE)) }
+}
+
+// Server i of the list, from 0.
+@capabilities(ffi)
+fn ovpn_conf_remote(conf: OvpnConf, i: i64) -> (str, i64, bool) {
+    if conf.mem == 0 or i < 0 or i >= conf.remotes { return ("", 0, false) }
+    let e = conf.mem + OF_REMOTE + i * OE_SIZE
+    return (text_get(e), read_i64(e + OE_PORT), read_i64(e + OE_TCP) == 1)
+}
+
+@capabilities(ffi, crypto)
+fn ov_read(p: i64, n: i64) -> OvpnConf {
+    if n <= 0 { return ov_bad(0, "The file is empty.") }
+    if n > OV_FILE_MAX { return ov_bad(0, "The file is too large to be an OpenVPN file.") }
+    let mut i = 0
+    while i < n {
+        if ptr_byte_at(p + i, 0) == 0 { return ov_bad(0, "This is not a plain text file.") }
+        i = i + 1
+    }
+    let c = mem_new(OF_TEXT + n)
+    let t = c + OF_TEXT
+    kryos_mem_copy(t, p, n)
+    write_i64(c + OF_SIZE, OF_TEXT + n)
+    write_i64(c + OG_DIR, -1)
+    write_i64(c + OG_AUTH, 1)
+    write_i64(c + OG_PING, -1)
+    write_i64(c + OG_RESTART, -1)
+    write_i64(c + OG_RENEG, 3600)
+    write_i64(c + OG_HAND, 60)
+    write_i64(c + OG_TRAN, 3600)
+    write_i64(c + OG_TUN_MTU, 1500)
+    write_i64(c + OF_PORT, 1194)
+    write_i64(c + OF_FORCE, -1)
+
+    let mut at = 0
+    if n >= 3 and ptr_byte_at(p, 0) == 239 and ptr_byte_at(p, 1) == 187 and ptr_byte_at(p, 2) == 191 { at = 3 }
+    let mut line = 0
+    // the server a <connection> part describes, 0 outside of one
+    let mut here = 0
+    while at < n {
+        line = line + 1
+        let mut end = at
+        while end < n and ptr_byte_at(t + end, 0) != 10 { end = end + 1 }
+        let count = ov_words(c, t + at, end - at)
+        at = end + 1
+        if count < 0 { return ov_bad(c, "Line " + to_string(line) + " of the file is too long, or a quote or a backslash in it is out of place.") }
+        if count == 0 { continue }
+        let w = read_i64(c + OG_WORDS)
+        let wn = read_i64(c + OG_WORDS + 8)
+        if count > 1 or wn < 3 or ptr_byte_at(w, 0) != 60 or ptr_byte_at(w + wn - 1, 0) != 62 {
+            let why = ov_line(c, count, here, line)
+            if why != "" { return ov_bad(c, why) }
+            continue
+        }
+        if ov_is(w, wn, "<connection>") and here == 0 {
+            here = ov_entry(c)
+            continue
+        }
+        if ov_is(w, wn, "</connection>") and here != 0 {
+            if read_i64(here) > 0 { ov_entry_done(c, here) }
+            here = 0
+            continue
+        }
+        if ptr_byte_at(w + 1, 0) == 47 or ov_is(w, wn, "<connection>") {
+            return ov_bad(c, "Line " + to_string(line) + " of the file opens or closes a part where that makes no sense.")
+        }
+        // a part: everything up to the line that closes it
+        let from = at
+        let first = line
+        let mut stop = -1
+        while at < n and stop < 0 {
+            line = line + 1
+            let mut a = at
+            while a < n and ptr_byte_at(t + a, 0) != 10 and ov_blank(ptr_byte_at(t + a, 0)) { a = a + 1 }
+            if ov_closes(t + a, n - a, w + 1, wn - 2) { stop = at }
+            while at < n and ptr_byte_at(t + at, 0) != 10 { at = at + 1 }
+            at = at + 1
+        }
+        if stop < 0 { return ov_bad(c, "The part that starts in line " + to_string(first) + " of the file has no end.") }
+        let why = ov_part(c, w + 1, wn - 2, from, stop - from, here)
+        if why != "" { return ov_bad(c, why) }
+    }
+    if here != 0 { return ov_bad(c, "The last <connection> part of the file has no end.") }
+    let why = ov_settle(c)
+    if why != "" { return ov_bad(c, why) }
+    let e = c + OF_REMOTE
+    return OvpnConf {
+        mem: c, error: "", host: text_get(e), port: read_i64(e + OE_PORT), tcp: read_i64(e + OE_TCP) == 1,
+        remotes: read_i64(c + OF_REMOTES), login: read_i64(c + OF_LOGIN) == 1, ignored: text_get(c + OF_IGNORED)
+    }
+}
+
+@capabilities(ffi)
+fn ov_bad(c: i64, why: str) -> OvpnConf {
+    if c != 0 { ov_drop(c, read_i64(c + OF_SIZE)) }
+    return OvpnConf { mem: 0, error: why, host: "", port: 0, tcp: false, remotes: 0, login: false, ignored: "" }
+}
+
+// Zeroes, then frees.
+@capabilities(ffi)
+fn ov_drop(p: i64, n: i64) {
+    kryos_mem_zero(p, n)
+    free_bytes(p, n)
+}
+
+fn ov_blank(c: i64) -> bool {
+    // space, tab, line feed, the two feeds nobody uses, carriage return; and a zero
+    // byte, which only a damaged file has: the rest of its line is still read
+    return c == 32 or c == 9 or c == 10 or c == 11 or c == 12 or c == 13 or c == 0
+}
+
+// The n bytes at p are exactly `word`.
+@capabilities(ffi)
+fn ov_is(p: i64, n: i64, word: str) -> bool { return n == len(word) and ov_starts(p, n, word) }
+
+@capabilities(ffi)
+fn ov_starts(p: i64, n: i64, word: str) -> bool {
+    let k = len(word)
+    if n < k { return false }
+    let w = str_to_ptr(word)
+    let mut i = 0
+    while i < k {
+        if ptr_byte_at(p + i, 0) != ptr_byte_at(w + i, 0) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The text at p starts with </tag>.
+@capabilities(ffi)
+fn ov_closes(p: i64, n: i64, tag: i64, tn: i64) -> bool {
+    if n < tn + 3 or ptr_byte_at(p, 0) != 60 or ptr_byte_at(p + 1, 0) != 47 or ptr_byte_at(p + tn + 2, 0) != 62 { return false }
+    let mut i = 0
+    while i < tn {
+        if ptr_byte_at(p + i + 2, 0) != ptr_byte_at(tag + i, 0) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The words of one line of an .ovpn file, or of an option a server pushes, by the
+// rules OpenVPN's manual gives for them:
+//   - blanks stand between words, and a word that would begin with # or ; begins
+//     a comment instead
+//   - '...' is one word, every byte in it as it stands
+//   - "..." is one word. In it, and in a word without quotes, a backslash makes the
+//     byte behind it an ordinary one; that byte has to be a backslash, a double
+//     quote or a blank
+// What follows a closing quote is the next word. Not well made are: a quote that is
+// never closed, a backslash before any other byte, and a line of more than 2048
+// bytes. A backslash with nothing behind it where a word would begin says nothing.
+// Only the first 16 words are kept, and the line is not read beyond them. The words
+// go to OG_TEXT, each with a zero byte behind it, their places to OG_WORDS. How
+// many, or -1 when the line is not well made.
+@capabilities(ffi)
+fn ov_words(g: i64, p: i64, n: i64) -> i64 {
+    write_i64(g + OG_WORDS_N, 0)
+    if n > 2048 { return -1 }
+    let mut used = 0
+    let mut count = 0
+    let mut i = 0
+    while count < 16 {
+        while i < n and ov_blank(get8(p + i)) { i = i + 1 }
+        if i >= n { break }
+        let first = get8(p + i)
+        if first == 35 or first == 59 { break }
+        if first == 92 and i + 1 == n { break }
+        let word = g + OG_TEXT + used
+        let mut size = 0
+        if first == 39 {
+            let mut close = i + 1
+            while close < n and get8(p + close) != 39 { close = close + 1 }
+            if close >= n { return -1 }
+            size = close - i - 1
+            kryos_mem_copy(word, p + i + 1, size)
+            i = close + 1
+        } else {
+            let quoted = first == 34
+            if quoted { i = i + 1 }
+            let mut going = true
+            while going {
+                if i >= n {
+                    if quoted { return -1 }
+                    going = false
+                } else {
+                    let c = get8(p + i)
+                    if c == 92 {
+                        if i + 1 >= n { return -1 }
+                        let plain = get8(p + i + 1)
+                        if plain != 92 and plain != 34 and not ov_blank(plain) { return -1 }
+                        put8(word + size, plain)
+                        size = size + 1
+                        i = i + 2
+                    } elif quoted and c == 34 {
+                        i = i + 1
+                        going = false
+                    } elif not quoted and ov_blank(c) {
+                        going = false
+                    } else {
+                        put8(word + size, c)
+                        size = size + 1
+                        i = i + 1
+                    }
+                }
+            }
+        }
+        put8(word + size, 0)
+        write_i64(g + OG_WORDS + count * 16, word)
+        write_i64(g + OG_WORDS + count * 16 + 8, size)
+        used = used + size + 1
+        count = count + 1
+    }
+    write_i64(g + OG_WORDS_N, count)
+    return count
+}
+
+// Printable ASCII as text, or "" (also when longer than `most`).
+@capabilities(ffi)
+fn ov_print(p: i64, n: i64, most: i64) -> str {
+    if n < 1 or n > most { return "" }
+    let mut i = 0
+    while i < n {
+        let c = ptr_byte_at(p + i, 0)
+        if c < 32 or c > 126 { return "" }
+        i = i + 1
+    }
+    return buf_to_str(p, n)
+}
+
+// Word i of the line as text; "" when there is none or it is not printable.
+@capabilities(ffi)
+fn ov_word(g: i64, i: i64, most: i64) -> str {
+    if i >= read_i64(g + OG_WORDS_N) { return "" }
+    let e = g + OG_WORDS + i * 16
+    return ov_print(read_i64(e), read_i64(e + 8), most)
+}
+
+// A decimal number of up to 15 digits, or -1.
+@capabilities(ffi)
+fn ov_digits(p: i64, n: i64) -> i64 {
+    if n < 1 or n > 15 { return -1 }
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        let c = ptr_byte_at(p + i, 0)
+        if c < 48 or c > 57 { return -1 }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+@capabilities(ffi)
+fn ov_number(g: i64, i: i64) -> i64 {
+    if i >= read_i64(g + OG_WORDS_N) { return -1 }
+    let e = g + OG_WORDS + i * 16
+    return ov_digits(read_i64(e), read_i64(e + 8))
+}
+
+// The spare place at the end of the list, empty.
+@capabilities(ffi)
+fn ov_entry(c: i64) -> i64 {
+    let e = c + OF_REMOTE + OV_REMOTES_MAX * OE_SIZE
+    kryos_mem_zero(e, OE_SIZE)
+    write_i64(e + OE_TCP, -1)
+    return e
+}
+
+// Servers past the 64th are left out.
+@capabilities(ffi)
+fn ov_entry_done(c: i64, e: i64) {
+    let n = read_i64(c + OF_REMOTES)
+    if n >= OV_REMOTES_MAX { return }
+    kryos_mem_copy(c + OF_REMOTE + n * OE_SIZE, e, OE_SIZE)
+    write_i64(c + OF_REMOTES, n + 1)
+}
+
+// 0 UDP, 1 TCP, -1 nothing a client uses.
+fn ov_proto(name: str) -> i64 {
+    if name == "udp" or name == "udp4" or name == "udp6" { return 0 }
+    if name == "tcp" or name == "tcp4" or name == "tcp6" or name == "tcp-client" or name == "tcp4-client" or name == "tcp6-client" { return 1 }
+    return -1
+}
+
+// "host [port] [proto]" from word i on, into the entry e.
+@capabilities(ffi)
+fn ov_remote(c: i64, i: i64, args: i64, e: i64) -> bool {
+    let mut host = ov_word(c, i, 255)
+    if args < 1 or args > 3 { return false }
+    if starts_with(host, "[") and ends_with(host, "]") { host = substr(host, 1, len(host) - 1) }
+    if not host_valid(host) { return false }
+    text_put(e, OE_PORT, host)
+    if args >= 2 {
+        let port = ov_number(c, i + 1)
+        if port < 1 or port > 65535 { return false }
+        write_i64(e + OE_PORT, port)
+    }
+    if args == 3 {
+        let tcp = ov_proto(ov_word(c, i + 2, 16))
+        if tcp < 0 { return false }
+        write_i64(e + OE_TCP, tcp)
+    }
+    return true
+}
+
+fn ov_cipher_name(i: i64) -> str {
+    if i == 1 { return "AES-128-GCM" }
+    if i == 2 { return "AES-192-GCM" }
+    if i == 3 { return "AES-256-GCM" }
+    if i == 4 { return "CHACHA20-POLY1305" }
+    if i == 5 { return "AES-128-CBC" }
+    if i == 6 { return "AES-192-CBC" }
+    if i == 7 { return "AES-256-CBC" }
+    return ""
+}
+
+// 0: one we do not have. The name is ASCII.
+fn ov_cipher_no(name: str) -> i64 {
+    let upper = to_upper(name)
+    let mut i = 7
+    while i > 0 and ov_cipher_name(i) != upper { i = i - 1 }
+    return i
+}
+
+fn ov_digest_no(name: str) -> i64 {
+    let mut s = to_upper(name)
+    if starts_with(s, "RSA-") { s = substr(s, 4, len(s)) }
+    if s == "SHA1" or s == "SHA-1" or s == "SHA" { return 1 }
+    if s == "SHA256" or s == "SHA-256" or s == "SHA2-256" { return 2 }
+    if s == "SHA384" or s == "SHA-384" or s == "SHA2-384" { return 3 }
+    if s == "SHA512" or s == "SHA-512" or s == "SHA2-512" { return 4 }
+    if s == "NONE" { return 0 }
+    return -1
+}
+
+fn ov_digest_len(i: i64) -> i64 {
+    if i == 1 { return 20 }
+    return i * 16
+}
+
+// Is this cipher among those we offer?
+@capabilities(ffi)
+fn ov_offered(g: i64, cipher: i64) -> bool {
+    let n = read_i64(g + OG_CIPHERS_N)
+    let mut i = 0
+    while i < n {
+        if read_i64(g + OG_CIPHERS + i * 8) == cipher { return true }
+        i = i + 1
+    }
+    return false
+}
+
+@capabilities(ffi)
+fn ov_offer(g: i64, cipher: i64) {
+    let n = read_i64(g + OG_CIPHERS_N)
+    if cipher < 1 or n >= 8 or ov_offered(g, cipher) { return }
+    write_i64(g + OG_CIPHERS + n * 8, cipher)
+    write_i64(g + OG_CIPHERS_N, n + 1)
+}
+
+// What OpenVPN offers when the file says nothing.
+@capabilities(ffi)
+fn ov_offer_usual(g: i64) {
+    ov_offer(g, 3)
+    ov_offer(g, 1)
+    ov_offer(g, 4)
+}
+
+@capabilities(ffi)
+fn ov_note(c: i64, name: str) {
+    let slot = c + OF_IGNORED
+    let list = text_get(slot)
+    if list == "" { text_put(slot, 408, name) }
+    elif not contains(", " + list + ",", ", " + name + ",") and len(list) + len(name) < 390 { text_put(slot, 408, list + ", " + name) }
+}
+
+// One address for the list of name servers; more than there is room for are left out.
+@capabilities(ffi)
+fn ov_dns_add(list: i64, count: i64, text: str) {
+    let n = read_i64(count)
+    if n >= OV_DNS_MAX { return }
+    let mut s = text
+    if ends_with(s, ":53") and (starts_with(s, "[") or contains(s, ".")) { s = substr(s, 0, len(s) - 3) }
+    let A = alloc(16)
+    if addr_read(s, A) and not addr_none(A) {
+        addr_copy(list + n * 16, A)
+        write_i64(count, n + 1)
+    }
+    free_bytes(A, 16)
+}
+
+// dhcp-option and dns, from word i on.
+@capabilities(ffi)
+fn ov_dns_words(g: i64, i: i64, list: i64, count: i64) {
+    let kind = ov_word(g, i, 16)
+    if kind == "DNS" or kind == "DNS6" { ov_dns_add(list, count, ov_word(g, i + 1, 64)) }
+    if kind == "server" and ov_word(g, i + 2, 16) == "address" {
+        let mut k = i + 3
+        while k < read_i64(g + OG_WORDS_N) {
+            ov_dns_add(list, count, ov_word(g, k, 64))
+            k = k + 1
+        }
+    }
+}
+
+// comp-lzo (lzo) or compress, with its word. False: the traffic would really be
+// compressed.
+@capabilities(ffi)
+fn ov_framing(g: i64, lzo: bool, how: str) -> bool {
+    let mut kind = -1
+    if lzo {
+        if how == "no" { kind = 1 }
+    } else {
+        if how == "" or how == "stub" { kind = 2 }
+        if how == "stub-v2" { kind = 3 }
+        if how == "migrate" { kind = 0 }
+    }
+    if kind < 0 { return false }
+    write_i64(g + OG_COMP, kind)
+    return true
+}
+
+// 0 to 4: ca, cert, key, extra-certs, crl-verify. 5 to 7: tls-auth, tls-crypt,
+// tls-crypt-v2. -1: nothing that comes from a file of its own.
+fn ov_file_no(name: str) -> i64 {
+    if name == "ca" { return 0 }
+    if name == "cert" { return 1 }
+    if name == "key" { return 2 }
+    if name == "extra-certs" { return 3 }
+    if name == "crl-verify" { return 4 }
+    if name == "tls-auth" { return 5 }
+    if name == "tls-crypt" { return 6 }
+    if name == "tls-crypt-v2" { return 7 }
+    return -1
+}
+
+let OV_NO_LZO = "This file asks for compressed traffic, and knet does not do that. Get a file without comp-lzo or compress from the provider."
+let OV_NO_PROXY = "This file goes to its server through another proxy, and knet does not do that. Get a file without a proxy from the provider."
+let OV_NO_STATIC = "This file uses one fixed key instead of certificates. knet does not do that, and new versions of OpenVPN do not either."
+let OV_NO_KEYSTORE = "This file keeps its key in a key store, a card or a PKCS12 file. knet needs the key in the file itself, between <key> and </key>."
+let OV_NO_FINGERPRINT = "This file knows its server by a check that knet cannot do. Get a file with a <ca> part from the provider."
+let OV_TWO_WRAPS = "The file has more than one of the parts tls-auth, tls-crypt and tls-crypt-v2. A connection uses only one of them."
+let OV_KEYS_APART = "This file gives its servers different tls-auth or tls-crypt keys, and knet takes one key for all of them."
+
+// Passed over without a word: they change nothing here, or knet does it anyway.
+let OV_QUIET: str = " nobind bind local lport persist-key persist-tun persist-local-ip persist-remote-ip resolv-retry verb mute mute-replay-warnings float user group nice mlock daemon syslog chroot cd fast-io sndbuf rcvbuf txqueuelen socket-flags passtos mark mtu-disc mtu-test multihome tcp-nodelay tcp-queue-limit bcast-buffers script-security up-delay down-pre up-restart auth-nocache auth-retry askpass allow-pull-fqdn allow-recursive-routing allow-compression comp-noadapt server-poll-timeout connect-timeout connect-retry connect-retry-max tls-timeout tls-exit tls-cipher tls-ciphersuites tls-groups ecdh-curve tls-cert-profile tls-client x509-username-field x509-track redirect-gateway redirect-private route-delay route-metric route-gateway route-method topology tun-ipv6 block-ipv6 block-outside-dns register-dns dhcp-renew dhcp-release ip-win32 dev-node tap-sleep windows-driver win-sys disable-occ disable-dco keysize prng replay-window tun-mtu-extra ping-timer-rem inactive explicit-exit-notify push-peer-info setenv-safe ignore-unknown-option key-derivation compat-mode compat-names no-name-remapping opt-verify verify-client-cert dh engine providers suppress-timestamps machine-readable-output errors-to-stderr echo parameter show-net-up management-query-passwords "
+
+// The option in the words of a line. "", or a sentence why the file cannot be used.
+@capabilities(ffi)
+fn ov_line(c: i64, count: i64, here: i64, line: i64) -> str {
+    let mut w = 0
+    if ov_word(c, 0, 64) == "setenv" {
+        if ov_word(c, 1, 64) == "GENERIC_CONFIG" { return "This file is only a pattern. Get the one made for your account from the provider." }
+        // "setenv opt X": X, but nobody minds when it is unknown
+        if ov_word(c, 1, 64) != "opt" or count < 3 { return "" }
+        w = 2
+    }
+    let mut name = ov_word(c, w, 64)
+    if starts_with(name, "--") { name = substr(name, 2, len(name)) }
+    let args = count - w - 1
+    let a = ov_word(c, w + 1, 255)
+    let v = ov_number(c, w + 1)
+    let odd = "Line " + to_string(line) + " of the file (" + name + ") is not how OpenVPN writes it."
+
+    if name == "remote" {
+        let e = if here != 0 { here } else { ov_entry(c) }
+        if not ov_remote(c, w + 1, args, e) { return odd }
+        if here == 0 { ov_entry_done(c, e) }
+        return ""
+    }
+    if name == "port" or name == "rport" {
+        if v < 1 or v > 65535 { return odd }
+        write_i64(if here != 0 { here + OE_PORT } else { c + OF_PORT }, v)
+        return ""
+    }
+    if name == "proto" or name == "proto-force" {
+        let tcp = ov_proto(a)
+        if tcp < 0 { return odd }
+        if name == "proto-force" { write_i64(c + OF_FORCE, tcp) }
+        else { write_i64(if here != 0 { here + OE_TCP } else { c + OF_TCP }, tcp) }
+        return ""
+    }
+    if name == "client" or name == "pull" {
+        write_i64(c + OF_PULL, 1)
+        return ""
+    }
+    if name == "server" or name == "server-bridge" or name == "tls-server" or name == "mode" { return "This file is for a server, not for a computer that connects to one." }
+    if name == "dev" or name == "dev-type" {
+        let kind = if starts_with(a, "tap") { 2 } elif starts_with(a, "tun") { 1 } else { 0 }
+        write_i64(c + if name == "dev" { OF_DEV } else { OF_DEV_TYPE }, kind)
+        return ""
+    }
+    if name == "remote-random" {
+        write_i64(c + OF_RANDOM, 1)
+        return ""
+    }
+
+    // keys and certificates
+    let f = ov_file_no(name)
+    if f >= 0 {
+        if f > 4 and here != 0 { return OV_KEYS_APART }
+        if a != "[inline]" and read_i64(c + OF_FILES + f * 8) == 0 { write_i64(c + OF_FILES + f * 8, 1) }
+        if f == 5 and args >= 2 {
+            let d = ov_number(c, w + 2)
+            if d != 0 and d != 1 { return odd }
+            write_i64(c + OG_DIR, d)
+        }
+        return ""
+    }
+    if name == "key-direction" {
+        if here != 0 { return OV_KEYS_APART }
+        if v != 0 and v != 1 { return odd }
+        write_i64(c + OG_DIR, v)
+        return ""
+    }
+    if name == "secret" { return OV_NO_STATIC }
+    if name == "pkcs12" or name == "cryptoapicert" or name == "pkcs11-providers" or name == "pkcs11-id" or name == "management-external-key" or name == "management-external-cert" { return OV_NO_KEYSTORE }
+    if name == "auth-user-pass" {
+        // a file named here is never opened
+        if read_i64(c + OF_LOGIN) == 0 { write_i64(c + OF_LOGIN, 1) }
+        return ""
+    }
+    if name == "static-challenge" { return "This server asks for a one-time code at every start, and knet cannot give one. Ask the provider for a login without it." }
+
+    // which server is the right one
+    let flags = read_i64(c + OF_FLAGS)
+    if name == "remote-cert-tls" or name == "ns-cert-type" {
+        if a != "server" { return odd }
+        write_i64(c + OF_FLAGS, flags | if name == "remote-cert-tls" { 4 } else { 8 })
+        return ""
+    }
+    if name == "remote-cert-eku" {
+        if a != "TLS Web Server Authentication" and a != "serverAuth" and a != "1.3.6.1.5.5.7.3.1" { return OV_NO_FINGERPRINT }
+        write_i64(c + OF_FLAGS, flags | 64)
+        return ""
+    }
+    if name == "remote-cert-ku" {
+        if args < 1 or args > 2 { return OV_NO_FINGERPRINT }
+        let one = ov_hex_byte(a)
+        let two = if args == 2 { ov_hex_byte(ov_word(c, w + 2, 8)) } else { 0 }
+        if one < 1 or two < 0 { return odd }
+        write_i64(c + OF_FLAGS, (flags & 65535) | (one << 16) | (two << 24))
+        return ""
+    }
+    if name == "verify-x509-name" {
+        let kind = ov_word(c, w + 2, 16)
+        let mut k = 0
+        if kind == "" or kind == "subject" { k = 1 }
+        if kind == "name" { k = 2 }
+        if kind == "name-prefix" { k = 3 }
+        let e = c + OG_WORDS + (w + 1) * 16
+        if args < 1 or k == 0 or read_i64(e + 8) < 1 or read_i64(e + 8) > 256 { return odd }
+        write_i64(c + OF_NAME, read_i64(e + 8))
+        kryos_mem_copy(c + OF_NAME + 8, read_i64(e), read_i64(e + 8))
+        write_i64(c + OF_FLAGS, (flags & -4) | k)
+        return ""
+    }
+    if name == "tls-remote" or name == "verify-hash" or name == "peer-fingerprint" { return OV_NO_FINGERPRINT }
+    if name == "tls-version-min" or name == "tls-version-max" {
+        if a != "1.0" and a != "1.1" and a != "1.2" and a != "1.3" { return odd }
+        if name == "tls-version-min" {
+            if a == "1.3" { write_i64(c + OF_FLAGS, flags | 16) }
+        } elif a == "1.2" {
+            write_i64(c + OF_FLAGS, flags | 32)
+        } elif a != "1.3" {
+            return "This file allows only versions of TLS that are no longer safe, and knet does not use them. Get a newer file from the provider."
+        }
+        return ""
+    }
+
+    // data packets
+    if name == "cipher" or name == "data-ciphers-fallback" {
+        let k = ov_cipher_no(a)
+        if k == 0 { text_put(c + OF_ODD, 72, ov_word(c, w + 1, 40)) }
+        write_i64(c + if name == "cipher" { OF_CIPHER } else { OF_FALLBACK }, if k == 0 { -1 } else { k })
+        return ""
+    }
+    if name == "data-ciphers" or name == "ncp-ciphers" {
+        if a == "" { return odd }
+        write_i64(c + OG_CIPHERS_N, 0)
+        write_i64(c + OF_LISTED, 1)
+        for item in split(a, ":") {
+            let one = if starts_with(item, "?") { substr(item, 1, len(item)) } else { item }
+            if one == "DEFAULT" { ov_offer_usual(c) }
+            elif ov_cipher_no(one) > 0 { ov_offer(c, ov_cipher_no(one)) }
+            elif len(one) <= 40 { text_put(c + OF_ODD, 72, one) }
+        }
+        return ""
+    }
+    if name == "ncp-disable" {
+        write_i64(c + OF_NCP_OFF, 1)
+        return ""
+    }
+    if name == "auth" {
+        if a == "" { return odd }
+        write_i64(c + OG_AUTH, ov_digest_no(a))
+        return ""
+    }
+    if name == "comp-lzo" or name == "compress" {
+        return if ov_framing(c, name == "comp-lzo", a) { "" } else { OV_NO_LZO }
+    }
+    if name == "fragment" {
+        if v == 0 { return "" }
+        return "This file splits its packets (fragment), and knet does not do that. Get a file without it from the provider."
+    }
+    if name == "http-proxy" or name == "socks-proxy" or name == "http-proxy-option" or name == "http-proxy-user-pass" { return OV_NO_PROXY }
+
+    // numbers
+    let mut to = -1
+    if name == "ping" { to = OG_PING }
+    if name == "ping-restart" or name == "ping-exit" { to = OG_RESTART }
+    if name == "reneg-sec" { to = OG_RENEG }
+    if name == "reneg-bytes" { to = OG_RENEG_BYTES }
+    if name == "reneg-pkts" { to = OG_RENEG_PKTS }
+    if name == "hand-window" { to = OG_HAND }
+    if name == "tran-window" { to = OG_TRAN }
+    if to >= 0 {
+        if v < 0 { return odd }
+        write_i64(c + to, v)
+        return ""
+    }
+    if name == "keepalive" {
+        let r = ov_number(c, w + 2)
+        if v < 0 or r < 0 { return odd }
+        write_i64(c + OG_PING, v)
+        write_i64(c + OG_RESTART, r)
+        return ""
+    }
+    if name == "tun-mtu" or name == "link-mtu" or name == "udp-mtu" {
+        if v < 576 or v > 65535 { return odd }
+        write_i64(c + if name == "tun-mtu" { OG_TUN_MTU } else { OG_LINK_MTU }, v)
+        return ""
+    }
+    if name == "mssfix" {
+        if args > 0 and v < 0 { return odd }
+        // "mtu": the number counts the IP and UDP heads too
+        if args > 0 { write_i64(c + OG_MSSFIX, if ov_word(c, w + 2, 8) == "mtu" and v > 48 { v - 48 } else { v }) }
+        return ""
+    }
+
+    // addresses and name servers
+    if name == "ifconfig" or name == "ifconfig-ipv6" {
+        ov_own_address(c, w + 1, name == "ifconfig")
+        return ""
+    }
+    if name == "dhcp-option" or name == "dns" {
+        ov_dns_words(c, w + 1, c + OG_DNS, c + OG_DNS_N)
+        return ""
+    }
+    if name == "pull-filter" {
+        let kind = if a == "accept" { 1 } elif a == "ignore" { 2 } elif a == "reject" { 3 } else { 0 }
+        let e = c + OG_WORDS + (w + 2) * 16
+        if args != 2 or kind == 0 or read_i64(e + 8) > 120 { return odd }
+        let k = read_i64(c + OG_FILTERS)
+        if k >= OV_FILTERS_MAX { return "The file has more than 32 pull-filter lines, more than knet keeps." }
+        let t = c + OG_FILTER + k * 136
+        write_i64(t, kind)
+        write_i64(t + 8, read_i64(e + 8))
+        kryos_mem_copy(t + 16, read_i64(e), read_i64(e + 8))
+        write_i64(c + OG_FILTERS, k + 1)
+        return ""
+    }
+    if name == "config" { return "This file needs a second file, and knet takes only files that hold everything in one." }
+    if w == 0 and not contains(OV_QUIET, " " + name + " ") { ov_note(c, if name == "" { "line " + to_string(line) } else { name }) }
+    return ""
+}
+
+// 1 to 255 in hex, with or without 0x; -1 for anything else.
+@capabilities(ffi)
+fn ov_hex_byte(text: str) -> i64 {
+    let mut s = text
+    if starts_with(s, "0x") { s = substr(s, 2, len(s)) }
+    if len(s) < 1 or len(s) > 2 { return -1 }
+    return ov_hex_value(s)
+}
+
+@capabilities(ffi)
+fn ov_hex_value(s: str) -> i64 {
+    let p = str_to_ptr(s)
+    let mut v = 0
+    let mut i = 0
+    while i < len(s) {
+        let d = hex_digit(ptr_byte_at(p + i, 0))
+        if d < 0 { return -1 }
+        v = v * 16 + d
+        i = i + 1
+    }
+    return v
+}
+
+// "address ..." or "address/bits ...": the address this end gets.
+@capabilities(ffi)
+fn ov_own_address(g: i64, i: i64, four: bool) {
+    let word = ov_word(g, i, 64)
+    if word == "" { return }
+    let text = split(word, "/")[0]
+    let A = alloc(16)
+    if addr_read(text, A) and addr_is4(A) == four and not addr_none(A) { addr_copy(g + if four { OG_V4 } else { OG_V6 }, A) }
+    free_bytes(A, 16)
+}
+
+// A part <tag>...</tag> of the file: n bytes from `from`. "" or a sentence.
+@capabilities(ffi)
+fn ov_part(c: i64, tag: i64, tn: i64, from: i64, n: i64, here: i64) -> str {
+    let p = c + OF_TEXT + from
+    let name = ov_print(tag, tn, 64)
+    let f = ov_file_no(name)
+    if f >= 0 { write_i64(c + OF_FILES + f * 8, 2) }
+    if f >= 0 and f < 5 {
+        write_i64(c + OF_PARTS + f * 16, from)
+        write_i64(c + OF_PARTS + f * 16 + 8, n)
+        return ""
+    }
+    if f >= 5 {
+        if here != 0 { return OV_KEYS_APART }
+        let kind = f - 4
+        let before = read_i64(c + OG_WRAP)
+        if before != 0 and before != kind { return OV_TWO_WRAPS }
+        write_i64(c + OG_WRAP, kind)
+        let good = if kind == 3 { ov_v2_key(p, n, c) } else { ov_static_key(p, n, c + OF_STATIC) }
+        if good { return "" }
+        return "The <" + name + "> part of the file is not a key knet can read. Get the file again from the provider."
+    }
+    if name == "auth-user-pass" {
+        let mut a = 0
+        while a < n and ptr_byte_at(p + a, 0) != 10 { a = a + 1 }
+        let mut b = a + 1
+        while b < n and ptr_byte_at(p + b, 0) != 10 { b = b + 1 }
+        let user = ov_line_end(p, a)
+        let pass = if a + 1 < n { ov_line_end(p + a + 1, b - a - 1) } else { 0 }
+        if user > OV_LOGIN_MAX or pass > OV_LOGIN_MAX { return "The user name or password in the file is too long." }
+        write_i64(c + OG_USER, user)
+        kryos_mem_copy(c + OG_USER + 8, p, user)
+        if pass > 0 {
+            write_i64(c + OG_PASS, pass)
+            kryos_mem_copy(c + OG_PASS + 8, p + a + 1, pass)
+        }
+        write_i64(c + OF_LOGIN, if user > 0 and pass > 0 { 2 } else { 1 })
+        return ""
+    }
+    if name == "secret" { return OV_NO_STATIC }
+    if name == "pkcs12" { return OV_NO_KEYSTORE }
+    if name == "peer-fingerprint" or name == "verify-hash" { return OV_NO_FINGERPRINT }
+    if name == "http-proxy-user-pass" { return OV_NO_PROXY }
+    if name != "dh" and name != "" { ov_note(c, name) }
+    return ""
+}
+
+// The length without carriage returns at the end.
+@capabilities(ffi)
+fn ov_line_end(p: i64, n: i64) -> i64 {
+    let mut k = n
+    while k > 0 and ptr_byte_at(p + k - 1, 0) == 13 { k = k - 1 }
+    return k
+}
+
+// Where `word` starts in the n bytes at p, or -1.
+@capabilities(ffi)
+fn ov_find(p: i64, n: i64, word: str) -> i64 {
+    let mut i = 0
+    while i < n {
+        if ov_starts(p + i, n - i, word) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// tls-auth and tls-crypt: 256 bytes as hex between two lines.
+@capabilities(ffi)
+fn ov_static_key(p: i64, n: i64, out256: i64) -> bool {
+    let start = ov_find(p, n, "-----BEGIN OpenVPN Static key V1-----")
+    if start < 0 { return false }
+    let mut i = start + 37
+    let mut have = 0
+    while i < n {
+        let c = ptr_byte_at(p + i, 0)
+        if c == 45 { return have == 512 and ov_starts(p + i, n - i, "-----END OpenVPN Static key V1-----") }
+        if not ov_blank(c) {
+            let d = hex_digit(c)
+            if d < 0 or have >= 512 { return false }
+            let b = out256 + (have >> 1)
+            ptr_set_byte(b, 0, if (have & 1) == 0 { d << 4 } else { ptr_byte_at(b, 0) | d })
+            have = have + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// tls-crypt-v2: 256 bytes of key, then the same wrapped for the server, whose
+// last two bytes are its length.
+@capabilities(ffi)
+fn ov_v2_key(p: i64, n: i64, c: i64) -> bool {
+    let head = ov_find(p, n, "-----BEGIN OpenVPN tls-crypt-v2 client key-----")
+    let stop = ov_find(p, n, "-----END OpenVPN tls-crypt-v2 client key-----")
+    if head < 0 or stop < head + 47 { return false }
+    let room = 1280
+    let b = mem_new(room)
+    let k = ov_base64(p + head + 47, stop - head - 47, b, room)
+    let wrapped = k - 256
+    let good = wrapped > 34 and get16(b + k - 2) == wrapped
+    if good {
+        kryos_mem_copy(c + OF_STATIC, b, 256)
+        kryos_mem_copy(c + OG_WKC, b + 256, wrapped)
+        write_i64(c + OG_WKC_N, wrapped)
+    }
+    ov_drop(b, room)
+    return good
+}
+
+// Base64 with any white space in it. The length, or -1.
+@capabilities(ffi)
+fn ov_base64(p: i64, n: i64, out: i64, room: i64) -> i64 {
+    let mut bits = 0
+    let mut have = 0
+    let mut at = 0
+    let mut ended = 0
+    let mut i = 0
+    while i < n {
+        let c = ptr_byte_at(p + i, 0)
+        i = i + 1
+        if ov_blank(c) { continue }
+        if c == 61 {
+            ended = ended + 1
+            continue
+        }
+        let mut v = -1
+        if c >= 65 and c <= 90 { v = c - 65 }
+        if c >= 97 and c <= 122 { v = c - 71 }
+        if c >= 48 and c <= 57 { v = c + 4 }
+        if c == 43 { v = 62 }
+        if c == 47 { v = 63 }
+        if v < 0 or ended > 0 { return -1 }
+        bits = ((bits << 6) | v) & 16777215
+        have = have + 6
+        if have >= 8 {
+            have = have - 8
+            if at >= room { return -1 }
+            ptr_set_byte(out, at, (bits >> have) & 255)
+            at = at + 1
+        }
+    }
+    // 6 left over: a single character that says nothing
+    if ended > 2 or have == 6 { return -1 }
+    return at
+}
+
+// The TLS settings of a file, for kryos_tlsmem_open. Above 0, or minus the reason.
+@capabilities(ffi)
+fn ov_tls_conf(c: i64) -> i64 {
+    let t = c + OF_TEXT
+    let q = c + OF_PARTS
+    let n = read_i64(q + 24)
+    let more = read_i64(q + 56)
+    // our certificate first, then the ones between it and its authority
+    let room = n + more + 1
+    let both = mem_new(room)
+    kryos_mem_copy(both, t + read_i64(q + 16), n)
+    ptr_set_byte(both, n, 10)
+    kryos_mem_copy(both + n + 1, t + read_i64(q + 48), more)
+    let h = kryos_tlsmem_conf(
+        t + read_i64(q), read_i64(q + 8), both, if n > 0 { room } else { 0 }, t + read_i64(q + 32), read_i64(q + 40),
+        t + read_i64(q + 64), read_i64(q + 72), c + OF_NAME + 8, read_i64(c + OF_NAME), read_i64(c + OF_FLAGS)
+    )
+    free_bytes(both, room)
+    return h
+}
+
+// The whole file has been read: is it enough, and what follows from it?
+@capabilities(ffi, crypto)
+fn ov_settle(c: i64) -> str {
+    let kind = read_i64(c + OF_DEV_TYPE)
+    if kind == 2 or (kind == 0 and read_i64(c + OF_DEV) == 2) { return "This file joins two networks card to card (dev tap), and knet does not do that. Get a file with \"dev tun\" from the provider." }
+    let mut i = 0
+    while i < 8 {
+        if read_i64(c + OF_FILES + i * 8) == 1 { return "This file leaves a part of itself in another file (" + ov_file_name(i) + "). knet needs it all in one file, and most providers offer that." }
+        i = i + 1
+    }
+    if read_i64(c + OF_REMOTES) == 0 { return "The file names no server (remote)." }
+    if read_i64(c + OF_PULL) == 0 { return "This is not a file for a client: the line \"client\" is missing." }
+    if read_i64(c + OF_FILES) == 0 { return "The file has no <ca> part, so knet could not tell the right server from a false one." }
+    if (read_i64(c + OF_FILES + 8) == 2) != (read_i64(c + OF_FILES + 16) == 2) { return "The file needs both a <cert> and a <key> part, or neither." }
+
+    // servers
+    let force = read_i64(c + OF_FORCE)
+    let n = read_i64(c + OF_REMOTES)
+    let mut kept = 0
+    i = 0
+    while i < n {
+        let e = c + OF_REMOTE + i * OE_SIZE
+        if read_i64(e + OE_PORT) == 0 { write_i64(e + OE_PORT, read_i64(c + OF_PORT)) }
+        if read_i64(e + OE_TCP) < 0 { write_i64(e + OE_TCP, read_i64(c + OF_TCP)) }
+        if force < 0 or read_i64(e + OE_TCP) == force {
+            kryos_mem_copy(c + OF_REMOTE + kept * OE_SIZE, e, OE_SIZE)
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    if kept == 0 { return "The file allows only one of UDP and TCP, and none of its servers has it." }
+    write_i64(c + OF_REMOTES, kept)
+    if read_i64(c + OF_RANDOM) == 1 { ov_shuffle(c, kept) }
+
+    // ciphers
+    let said = read_i64(c + OF_CIPHER)
+    let auth = read_i64(c + OG_AUTH)
+    if read_i64(c + OF_NCP_OFF) == 1 { write_i64(c + OG_CIPHERS_N, 0) }
+    elif read_i64(c + OF_LISTED) == 0 { ov_offer_usual(c) }
+    ov_offer(c, said)
+    let mut fallback = read_i64(c + OF_FALLBACK)
+    if fallback == 0 { fallback = said }
+    if auth < 1 {
+        // CBC needs the digest
+        let total = read_i64(c + OG_CIPHERS_N)
+        let mut left = 0
+        i = 0
+        while i < total {
+            let one = read_i64(c + OG_CIPHERS + i * 8)
+            if one < 5 {
+                write_i64(c + OG_CIPHERS + left * 8, one)
+                left = left + 1
+            }
+            i = i + 1
+        }
+        write_i64(c + OG_CIPHERS_N, left)
+        if fallback > 4 { fallback = -1 }
+    }
+    write_i64(c + OG_CIPHER, if fallback > 0 { fallback } else { 0 })
+    if read_i64(c + OG_CIPHERS_N) == 0 and fallback < 1 {
+        let odd = text_get(c + OF_ODD)
+        if odd == "" { return "The file turns off every encryption that knet has." }
+        return "The file asks for an encryption knet does not have (" + odd + "). Get a newer file from the provider."
+    }
+    if read_i64(c + OG_WRAP) == 1 and auth < 1 { return "The file uses tls-auth with a kind of signature that knet does not have. Get a newer file from the provider." }
+
+    let h = ov_tls_conf(c)
+    if h < 1 { return ov_sentence(OV_S_TLS - h) }
+    kryos_tlsmem_free(h)
+    return ""
+}
+
+fn ov_file_name(i: i64) -> str {
+    if i == 0 { return "ca" }
+    if i == 1 { return "cert" }
+    if i == 2 { return "key" }
+    if i == 3 { return "extra-certs" }
+    if i == 4 { return "crl-verify" }
+    if i == 5 { return "tls-auth" }
+    if i == 6 { return "tls-crypt" }
+    return "tls-crypt-v2"
+}
+
+// remote-random. Without random numbers the order stays.
+@capabilities(ffi, crypto)
+fn ov_shuffle(c: i64, n: i64) {
+    let r = mem_new(OV_REMOTES_MAX * 4)
+    kryos_random_bytes(r, OV_REMOTES_MAX * 4)
+    let spare = c + OF_REMOTE + OV_REMOTES_MAX * OE_SIZE
+    let mut i = n - 1
+    while i > 0 {
+        let a = c + OF_REMOTE + i * OE_SIZE
+        let b = c + OF_REMOTE + (get32(r + i * 4) % (i + 1)) * OE_SIZE
+        kryos_mem_copy(spare, a, OE_SIZE)
+        kryos_mem_copy(a, b, OE_SIZE)
+        kryos_mem_copy(b, spare, OE_SIZE)
+        i = i - 1
+    }
+    free_bytes(r, OV_REMOTES_MAX * 4)
+}
+
+// --- what the screen says ----------------------------------------------------
+
+let OV_S_LOGIN = 1
+let OV_S_REFUSED = 2
+let OV_S_HALT = 3
+let OV_S_CODE = 4
+let OV_S_NO_ADDRESS = 5
+let OV_S_CIPHER = 6
+let OV_S_COMPRESSED = 7
+let OV_S_UNKNOWN = 8
+let OV_S_RANDOM = 9
+let OV_S_NO_ANSWER = 10
+let OV_S_NO_SETTINGS = 11
+let OV_S_SILENT = 12
+let OV_S_RESTART = 13
+let OV_S_BUSY = 14
+let OV_S_LEFT = 15
+let OV_S_FORBIDDEN = 16
+let OV_S_NO_FILE = 17
+let OV_S_WANTS_LOGIN = 18
+let OV_S_LONG_LOGIN = 19
+let OV_S_SLOW = 20
+let OV_S_TOKEN = 21
+// plus the reason of runtime/src/ovpn.rs
+let OV_S_TLS = 30
+
+fn ov_sentence(i: i64) -> str {
+    if i == OV_S_LOGIN { return "The server refused the user name or password. Check both, then choose the same file again on the Servers page." }
+    if i == OV_S_REFUSED { return "The server does not let this file in. It may be full, or want a user name and password." }
+    if i == OV_S_HALT { return "The server told knet to stop. Try another server." }
+    if i == OV_S_CODE { return "The server asks for a one-time code, and knet cannot give one. Ask the provider for a login without it." }
+    if i == OV_S_NO_ADDRESS { return "The server gave no address to use inside the connection. Try another server." }
+    if i == OV_S_CIPHER { return "The server wants an encryption that knet does not have. Try another server." }
+    if i == OV_S_COMPRESSED { return "The server compresses the traffic, and knet does not do that. Try another server." }
+    if i == OV_S_UNKNOWN { return "The server wants something that knet cannot do. Try another server." }
+    if i == OV_S_RANDOM { return "This computer gives no random numbers, so there can be no safe key. Start it again." }
+    if i == OV_S_NO_ANSWER { return "The server has not answered yet." }
+    if i == OV_S_NO_SETTINGS { return "The server let knet in but does not say which address to use." }
+    if i == OV_S_SILENT { return "The server stopped answering." }
+    if i == OV_S_RESTART { return "The server is starting again." }
+    if i == OV_S_BUSY { return "The server is busy and asks to wait." }
+    if i == OV_S_LEFT { return "The server ended the connection." }
+    if i == OV_S_FORBIDDEN { return "The server sent a setting that the file refuses (pull-filter)." }
+    if i == OV_S_NO_FILE { return "There is no usable OpenVPN file." }
+    if i == OV_S_WANTS_LOGIN { return "This server wants a user name and a password." }
+    if i == OV_S_LONG_LOGIN { return "The user name or the password is too long." }
+    if i == OV_S_SLOW { return "The server answers too slowly." }
+    if i == OV_S_TOKEN { return "The server wants the password again." }
+    // reading the file
+    if i == OV_S_TLS + 1 { return "The <ca> part of the file is not a certificate knet can read. Get the file again from the provider." }
+    if i == OV_S_TLS + 2 { return "The <cert> part of the file is not a certificate knet can read. Get the file again from the provider." }
+    if i == OV_S_TLS + 3 { return "The <key> part of the file is not a private key knet can use. Get the file again from the provider." }
+    if i == OV_S_TLS + 4 { return "The private key in the file is locked with a password, and knet cannot open it. Ask the provider for a file without one." }
+    if i == OV_S_TLS + 5 { return "The <cert> and <key> parts of the file do not belong together. Get the file again from the provider." }
+    if i == OV_S_TLS + 18 { return "The <crl-verify> part of the file is not a list knet can read. Get the file again from the provider." }
+    // who is at the other end
+    if i == OV_S_TLS + 6 { return "This is not the server the file is for: its certificate comes from somebody else. knet did not connect." }
+    if i == OV_S_TLS + 7 { return "The server's certificate is past its date. If the clock of this computer is right, get a new file from the provider." }
+    if i == OV_S_TLS + 8 { return "The server's certificate is for a later date. Check the clock of this computer." }
+    if i == OV_S_TLS + 9 { return "The other end shows a certificate that is not one for servers. knet did not connect." }
+    if i == OV_S_TLS + 10 { return "The server has another name than the file says. knet did not connect." }
+    if i == OV_S_TLS + 11 { return "The provider has withdrawn this server's certificate. Try another server." }
+    if i == OV_S_TLS + 12 { return "The server's certificate cannot be checked. knet did not connect." }
+    if i == OV_S_TLS + 13 { return "The server refuses the certificate in the file. It may be past its date: get a new file from the provider." }
+    if i == OV_S_TLS + 14 { return "The server only speaks versions of TLS that are no longer safe. Try another server." }
+    if i == OV_S_TLS + 15 { return "The server ended the connection while it was starting." }
+    if i == OV_S_TLS + 16 { return "The server's answers arrive damaged." }
+    if i == OV_S_TLS + 17 { return "The server's certificate uses a kind of signature that is no longer safe. Try another server." }
+    if i > OV_S_TLS { return "knet has no room for another connection. Close one and try again." }
+    return ""
+}
+
+// --- the state ---------------------------------------------------------------
+
+// Why the last ovpn_new of the program gave 0.
+let OV_WHY: i64 = mem_new(8)
+
+@capabilities(ffi)
+fn ovpn_why() -> str { return ov_sentence(read_i64(OV_WHY)) }
+
+@capabilities(ffi)
+fn ov_refuse(o: i64, why: i64) -> i64 {
+    write_i64(OV_WHY, why)
+    ovpn_free(o)
+    return 0
+}
+
+// A state for the servers of this file, or 0: ovpn_why() says it. The conf may
+// be freed afterwards. A user name given here counts before one in the file.
+@capabilities(ffi)
+fn ovpn_new(conf: OvpnConf, user: str, pass: str) -> i64 {
+    let c = conf.mem
+    if c == 0 { return ov_refuse(0, OV_S_NO_FILE) }
+    if len(user) > OV_LOGIN_MAX or len(pass) > OV_LOGIN_MAX { return ov_refuse(0, OV_S_LONG_LOGIN) }
+    if user == "" and read_i64(c + OF_LOGIN) == 1 { return ov_refuse(0, OV_S_WANTS_LOGIN) }
+    let o = mem_new(OO_SIZE)
+    kryos_mem_copy(o, c, OG_SIZE)
+    kryos_mem_copy(o + OO_BASE, c, OG_LIVE)
+    if user != "" {
+        text_put(o + OG_USER, 648, user)
+        text_put(o + OG_PASS, 648, pass)
+    }
+    let h = ov_tls_conf(c)
+    if h < 1 { return ov_refuse(o, OV_S_TLS - h) }
+    write_i64(o + OO_CONF, h)
+
+    // the key that wraps the control packets: two keys of 64 bytes cipher and
+    // 64 bytes digest each; a client uses the second one to send
+    let s = c + OF_STATIC
+    let wrap = read_i64(c + OG_WRAP)
+    let mut good = true
+    write_i64(o + OO_BODY, 9)
+    if wrap == 1 {
+        let kind = read_i64(c + OG_AUTH)
+        let n = ov_digest_len(kind)
+        let mut to = 64
+        let mut from = 64
+        if read_i64(c + OG_DIR) == 1 { to = 192 }
+        if read_i64(c + OG_DIR) == 0 { from = 192 }
+        write_i64(o + OO_MAC_OUT, kryos_mac_key(kind, s + to, n))
+        write_i64(o + OO_MAC_IN, kryos_mac_key(kind, s + from, n))
+        write_i64(o + OO_TAG, n)
+        write_i64(o + OO_BODY, 17 + n)
+        good = read_i64(o + OO_MAC_OUT) > 0 and read_i64(o + OO_MAC_IN) > 0
+    } elif wrap > 1 {
+        write_i64(o + OO_CTR_OUT, kryos_ctr_key(s + 128, 32))
+        write_i64(o + OO_CTR_IN, kryos_ctr_key(s, 32))
+        write_i64(o + OO_MAC_OUT, kryos_mac_key(2, s + 192, 32))
+        write_i64(o + OO_MAC_IN, kryos_mac_key(2, s + 64, 32))
+        write_i64(o + OO_TAG, 32)
+        write_i64(o + OO_BODY, 49)
+        good = read_i64(o + OO_CTR_OUT) > 0 and read_i64(o + OO_CTR_IN) > 0 and read_i64(o + OO_MAC_OUT) > 0 and read_i64(o + OO_MAC_IN) > 0
+    }
+    if not good { return ov_refuse(o, OV_S_TLS + 99) }
+    write_i64(o + OO_AGAIN, -1)
+    write_i64(o + OO_STATE, 1)
+    return o
+}
+
+@capabilities(ffi)
+fn ovpn_free(o: i64) {
+    if o == 0 { return }
+    ov_key_drop(o + OO_KEYS)
+    ov_key_drop(o + OO_KEYS + OK_SIZE)
+    kryos_tlsmem_free(read_i64(o + OO_CONF))
+    kryos_key_free(read_i64(o + OO_MAC_OUT))
+    kryos_key_free(read_i64(o + OO_MAC_IN))
+    kryos_key_free(read_i64(o + OO_CTR_OUT))
+    kryos_key_free(read_i64(o + OO_CTR_IN))
+    ov_drop(o, OO_SIZE)
+}
+
+// A new session, from the first packet on. Over TCP call it right after
+// connecting.
+@capabilities(ffi, crypto)
+fn ovpn_start(o: i64, tcp: bool, now: i64) {
+    write_i64(o + OO_TCP, if tcp { 1 } else { 0 })
+    write_i64(o + OO_TRIES, 0)
+    write_i64(o + OO_SAYS, 0)
+    ov_begin(o, now)
+}
+
+// 1 starting, 2 up, 4 failed for good: only ovpn_start helps then.
+@capabilities(ffi)
+fn ovpn_state(o: i64) -> i64 { return read_i64(o + OO_STATE) }
+
+// A sentence for state 4, and for what holds up state 1; "" when nothing does.
+@capabilities(ffi)
+fn ovpn_says(o: i64) -> str { return ov_sentence(read_i64(o + OO_SAYS)) }
+
+// When the last packet that was truly the server's came; 0 never.
+@capabilities(ffi)
+fn ovpn_heard(o: i64) -> i64 { return read_i64(o + OO_HEARD) }
+
+// The addresses this end has in state 2, 16 bytes each; all zero: none.
+@capabilities(ffi)
+fn ovpn_net(o: i64, v4: i64, v6: i64) {
+    addr_copy(v4, o + OG_V4)
+    addr_copy(v6, o + OG_V6)
+}
+
+// Name server i, from 0: the server's first, then the ones in the file.
+@capabilities(ffi)
+fn ovpn_dns(o: i64, i: i64, out: i64) -> bool {
+    let n = read_i64(o + OO_DNS_N)
+    if i < 0 or i >= n + read_i64(o + OG_DNS_N) { return false }
+    addr_copy(out, if i < n { o + OO_DNS + i * 16 } else { o + OG_DNS + (i - n) * 16 })
+    return true
+}
+
+// The largest inner packet whose outer one stays within 1492 bytes, also when it
+// travels over IPv6. Known in state 2.
+@capabilities(ffi)
+fn ovpn_mtu(o: i64) -> i64 {
+    // IPv6 40, then UDP 8, or TCP 32 and the length 2
+    let mut most = if read_i64(o + OO_TCP) == 1 { 1418 } else { 1444 }
+    let link = read_i64(o + OG_LINK_MTU)
+    let mss = read_i64(o + OG_MSSFIX)
+    if link > 0 { most = min(most, link) }
+    if mss > 0 { most = min(most, mss) }
+    let head = if read_i64(o + OO_PEER_ID) >= 0 { 4 } else { 1 }
+    let framing = read_i64(o + OG_COMP)
+    let extra = if framing == 1 or framing == 2 { 1 } else { 0 }
+    let mut n = most - head - 20 - extra
+    if read_i64(o + OO_USED) > 4 {
+        // packet id and payload fill whole blocks, with at least one byte over
+        n = ((most - head - 16 - ov_digest_len(read_i64(o + OG_AUTH))) & -16) - 1 - 4 - extra
+    }
+    n = min(n, read_i64(o + OG_TUN_MTU))
+    return max(576, min(n, OV_INNER_MAX))
+}
+
+// The key i steps back: 0 the newest, 1 the one before.
+@capabilities(ffi)
+fn ov_key(o: i64, i: i64) -> i64 { return o + OO_KEYS + ((read_i64(o + OO_CUR) + i) & 1) * OK_SIZE }
+
+// Everything a key holds, zeroed.
+@capabilities(ffi)
+fn ov_key_drop(k: i64) {
+    if read_i64(k + OK_PHASE) == 0 { return }
+    kryos_tlsmem_free(read_i64(k + OK_TLS))
+    kryos_key_free(read_i64(k + OK_SEAL))
+    kryos_key_free(read_i64(k + OK_OPEN))
+    kryos_key_free(read_i64(k + OK_MAC_OUT))
+    kryos_key_free(read_i64(k + OK_MAC_IN))
+    kryos_mem_zero(k, OK_SIZE)
+}
+
+@capabilities(ffi)
+fn ov_key_start(o: i64, k: i64, id: i64, kind: i64, now: i64) {
+    write_i64(k + OK_PHASE, 1)
+    write_i64(k + OK_ID, id)
+    write_i64(k + OK_LIMIT, now + read_i64(o + OG_HAND) * 1000)
+    write_i64(k + OK_LAST, -1)
+    ov_queue(k, k + OK_OUT, kind, 0, now)
+}
+
+@capabilities(ffi, crypto)
+fn ov_begin(o: i64, now: i64) {
+    ov_key_drop(ov_key(o, 0))
+    ov_key_drop(ov_key(o, 1))
+    kryos_mem_copy(o, o + OO_BASE, OG_LIVE)
+    let v2 = read_i64(o + OG_WRAP) == 3
+    write_i64(o + OO_STATE, 1)
+    write_i64(o + OO_AGAIN, 0)
+    write_i64(o + OO_QUIET, 0)
+    write_i64(o + OO_SENT, now)
+    // from here on a tls-crypt-v2 server knows that we can send the wrapped key again
+    write_i64(o + OO_WRAP_ID, if v2 { 251658240 } else { 0 })
+    write_i64(o + OO_WRAP_TIME, 0)
+    write_i64(o + OO_WRAP_TIME_IN, 0)
+    write_i64(o + OO_WRAP_LAST, 0)
+    write_i64(o + OO_WRAP_BITS, 0)
+    write_i64(o + OO_WKC_AGAIN, 0)
+    write_i64(o + OO_KNOWN, 0)
+    write_i64(o + OO_USED, 0)
+    write_i64(o + OO_THEIR_CIPHER, 0)
+    write_i64(o + OO_PEER_ID, -1)
+    write_i64(o + OO_EKM, 0)
+    write_i64(o + OO_CC_EXIT, 0)
+    write_i64(o + OO_MORE, 0)
+    write_i64(o + OO_ASK_AT, 0)
+    write_i64(o + OO_RTT, 0)
+    write_i64(o + OO_DNS_N, 0)
+    if kryos_random_bytes(o + OO_SID, 8) != 0 {
+        ov_fail(o, OV_S_RANDOM)
+        return
+    }
+    ov_key_start(o, ov_key(o, 0), 0, if v2 { OV_RESET_CLIENT_V3 } else { OV_RESET_CLIENT }, now)
+}
+
+// This server and this file do not go together. The TLS session stays until
+// ovpn_tick has sent its last words.
+@capabilities(ffi)
+fn ov_fail(o: i64, why: i64) {
+    write_i64(o + OO_STATE, 4)
+    write_i64(o + OO_SAYS, why)
+    write_i64(o + OO_AGAIN, 0)
+    write_i64(o + OO_QUIET, 0)
+    ov_key_drop(ov_key(o, 1))
+}
+
+// The session is over, the next may work. Over UDP it starts after 1, 2, 4 ... 32
+// seconds.
+@capabilities(ffi)
+fn ov_again(o: i64, why: i64, now: i64) {
+    ov_key_drop(ov_key(o, 0))
+    ov_key_drop(ov_key(o, 1))
+    let tries = read_i64(o + OO_TRIES)
+    write_i64(o + OO_TRIES, tries + 1)
+    write_i64(o + OO_STATE, 1)
+    write_i64(o + OO_SAYS, why)
+    write_i64(o + OO_QUIET, 0)
+    write_i64(o + OO_AGAIN, if read_i64(o + OO_TCP) == 1 { -1 } else { now + (1000 << min(tries, 5)) })
+}
+
+// --- control packets going out -----------------------------------------------
+
+// Network order, in one call each.
+@capabilities(ffi)
+fn ov_put32(p: i64, v: i64) { write_i32(p, ((v & 255) << 24) | ((v & 65280) << 8) | ((v >> 8) & 65280) | ((v >> 24) & 255)) }
+@capabilities(ffi)
+fn ov_get32(p: i64) -> i64 {
+    let v = read_i32(p)
+    return ((v & 255) << 24) | ((v & 65280) << 8) | ((v >> 8) & 65280) | ((v >> 24) & 255)
+}
+
+// The packet in slot s, whose n bytes are already there, goes out next.
+@capabilities(ffi)
+fn ov_queue(k: i64, s: i64, kind: i64, n: i64, now: i64) {
+    let id = read_i64(k + OK_NEXT_OUT)
+    write_i64(s + OT_USED, 1)
+    write_i64(s + OT_ID, id)
+    write_i64(s + OT_DUE, now)
+    write_i64(s + OT_TRIES, 0)
+    write_i64(s + OT_LATER, 0)
+    write_i64(s + OT_KIND, kind)
+    write_i64(s + OT_N, n)
+    write_i64(k + OK_NEXT_OUT, id + 1)
+}
+
+// A free slot, or 0 while the oldest packet without an answer is four back: a
+// server keeps only a few that come before it.
+@capabilities(ffi)
+fn ov_slot(k: i64) -> i64 {
+    let next = read_i64(k + OK_NEXT_OUT)
+    let mut free = 0
+    let mut i = 0
+    while i < OV_OUT_SLOTS {
+        let s = k + OK_OUT + i * OT_SIZE
+        if read_i64(s + OT_USED) == 0 { free = s }
+        elif read_i64(s + OT_ID) + OV_OUT_SLOTS <= next { return 0 }
+        i = i + 1
+    }
+    return free
+}
+
+// Has the server answered every packet of this key?
+@capabilities(ffi)
+fn ov_answered(k: i64) -> bool {
+    let mut i = 0
+    while i < OV_OUT_SLOTS {
+        if read_i64(k + OK_OUT + i * OT_SIZE + OT_USED) == 1 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// What TLS has to say goes into packets, as far as there are free slots.
+@capabilities(ffi)
+fn ov_tls_out(o: i64, k: i64, now: i64) {
+    let h = read_i64(k + OK_TLS)
+    if h == 0 { return }
+    let mut i = 0
+    while i < OV_OUT_SLOTS {
+        let s = ov_slot(k)
+        if s == 0 { return }
+        // a server that kept nothing of the first packet wants the wrapped key again
+        let again = read_i64(o + OO_WKC_AGAIN) == 1 and read_i64(k + OK_NEXT_OUT) == 1 and read_i64(k + OK_ID) == 0
+        let room = if again { max(200, OV_PIECE - read_i64(o + OG_WKC_N)) } else { OV_PIECE }
+        let n = kryos_tlsmem_take(h, s + OT_DATA, room)
+        if n < 1 { return }
+        ov_queue(k, s, if again { OV_CONTROL_WKC } else { OV_CONTROL }, n, now)
+        i = i + 1
+    }
+}
+
+// The packet that is due, or 0.
+@capabilities(ffi)
+fn ov_resend(o: i64, k: i64, now: i64, sec: i64, out: i64) -> i64 {
+    let mut s = 0
+    let mut i = 0
+    while i < OV_OUT_SLOTS {
+        let t = k + OK_OUT + i * OT_SIZE
+        if read_i64(t + OT_USED) == 1 and now >= read_i64(t + OT_DUE) {
+            if s == 0 or read_i64(t + OT_ID) < read_i64(s + OT_ID) { s = t }
+        }
+        i = i + 1
+    }
+    if s == 0 { return 0 }
+    let tries = read_i64(s + OT_TRIES) + 1
+    let rtt = read_i64(o + OO_RTT)
+    let mut wait = min(read_i64(s + OT_WAIT) * 2, OV_RESEND_MOST)
+    if tries == 1 { wait = if rtt == 0 { OV_RESEND_FIRST } else { max(400, min(rtt * 2 + 200, 4000)) } }
+    if read_i64(o + OO_TCP) == 1 { wait = OV_RESEND_TCP }
+    write_i64(s + OT_TRIES, tries)
+    write_i64(s + OT_WAIT, wait)
+    write_i64(s + OT_DUE, now + wait)
+    write_i64(s + OT_AT, now)
+    write_i64(s + OT_LATER, 0)
+    if tries == 3 and read_i64(k + OK_PHASE) == 1 and read_i64(o + OO_STATE) == 1 { write_i64(o + OO_SAYS, OV_S_NO_ANSWER) }
+    let n = ov_pack(o, k, read_i64(s + OT_KIND), read_i64(s + OT_ID), s + OT_DATA, read_i64(s + OT_N), sec, out)
+    // last words are said once
+    if read_i64(o + OO_STATE) == 4 { write_i64(s + OT_USED, 0) }
+    return n
+}
+
+// The acknowledgements at p: the ones still owed first, then the latest ones
+// again, in case they were lost. The length.
+@capabilities(ffi)
+fn ov_acks(o: i64, k: i64, p: i64) -> i64 {
+    let owed = read_i64(k + OK_ACKS)
+    let new = min(owed, OV_ACKS_OUT)
+    let mut n = 0
+    while n < new {
+        ov_put32(p + 1 + n * 4, read_i64(k + OK_ACK + n * 8))
+        n = n + 1
+    }
+    let lates = read_i64(k + OK_LATES)
+    let mut i = 0
+    while i < lates and n < OV_ACKS_OUT {
+        let id = read_i64(k + OK_LATE + i * 8)
+        let mut j = 0
+        while j < new and read_i64(k + OK_ACK + j * 8) != id { j = j + 1 }
+        if j == new {
+            ov_put32(p + 1 + n * 4, id)
+            n = n + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        write_i64(k + OK_LATE + i * 8, ov_get32(p + 1 + i * 4))
+        i = i + 1
+    }
+    write_i64(k + OK_LATES, n)
+    write_i64(k + OK_ACKS, owed - new)
+    if owed > new { kryos_mem_copy(k + OK_ACK, k + OK_ACK + new * 8, (owed - new) * 8) }
+    ptr_set_byte(p, 0, n)
+    if n == 0 { return 1 }
+    kryos_mem_copy(p + 1 + n * 4, o + OO_PEER, 8)
+    return 9 + n * 4
+}
+
+// A control packet, wrapped. A bare acknowledgement has no id and no data.
+@capabilities(ffi)
+fn ov_pack(o: i64, k: i64, kind: i64, id: i64, p: i64, n: i64, sec: i64, out: i64) -> i64 {
+    let body = read_i64(o + OO_BODY)
+    ptr_set_byte(out, 0, (kind << 3) | read_i64(k + OK_ID))
+    kryos_mem_copy(out + 1, o + OO_SID, 8)
+    let mut at = body + ov_acks(o, k, out + body)
+    if kind != OV_ACK {
+        ov_put32(out + at, id)
+        kryos_mem_copy(out + at + 4, p, n)
+        at = at + 4 + n
+    }
+    let wrap = read_i64(o + OG_WRAP)
+    if wrap == 0 { return at }
+    // the stamp: a number that grows, and the time this session started
+    let mut time = read_i64(o + OO_WRAP_TIME)
+    if time == 0 {
+        time = max(1, sec & 4294967295)
+        write_i64(o + OO_WRAP_TIME, time)
+    }
+    let stamp = read_i64(o + OO_WRAP_ID) + 1
+    write_i64(o + OO_WRAP_ID, stamp)
+    if wrap == 1 {
+        let tag = read_i64(o + OO_TAG)
+        ov_put32(out + 9 + tag, stamp)
+        ov_put32(out + 13 + tag, time)
+        if kryos_mac_sign(read_i64(o + OO_MAC_OUT), out + 9 + tag, 8, out, 9, out + body, at - body, out + 9) != tag { return 0 }
+        return at
+    }
+    ov_put32(out + 9, stamp)
+    ov_put32(out + 13, time)
+    if kryos_mac_sign(read_i64(o + OO_MAC_OUT), out, 17, out + 49, at - 49, 0, 0, out + 17) != 32 { return 0 }
+    if kryos_ctr_xor(read_i64(o + OO_CTR_OUT), out + 17, out + 49, at - 49) != 1 { return 0 }
+    if kind == OV_RESET_CLIENT_V3 or kind == OV_CONTROL_WKC {
+        let w = read_i64(o + OG_WKC_N)
+        kryos_mem_copy(out + at, o + OG_WKC, w)
+        at = at + w
+    }
+    return at
+}
+
+// --- control packets coming in -----------------------------------------------
+
+// Takes the wrapping off. The plain part, from the acknowledgements on, goes to
+// OO_REST; its length, or -1 when the packet is not the server's.
+@capabilities(ffi)
+fn ov_unwrap(o: i64, p: i64, n: i64) -> i64 {
+    let body = read_i64(o + OO_BODY)
+    let m = n - body
+    if m < 1 or m > 4096 { return -1 }
+    let rest = o + OO_REST
+    let wrap = read_i64(o + OG_WRAP)
+    kryos_mem_copy(rest, p + body, m)
+    if wrap == 0 { return m }
+    let mut stamp = p + 9
+    if wrap == 1 {
+        let tag = read_i64(o + OO_TAG)
+        stamp = p + 9 + tag
+        if kryos_mac_check(read_i64(o + OO_MAC_IN), stamp, 8, p, 9, rest, m, p + 9, tag) != 1 { return -1 }
+    } else {
+        if kryos_ctr_xor(read_i64(o + OO_CTR_IN), p + 17, rest, m) != 1 { return -1 }
+        if kryos_mac_check(read_i64(o + OO_MAC_IN), p, 17, rest, m, 0, 0, p + 17, 32) != 1 { return -1 }
+    }
+    // an old packet sent again by somebody else
+    let id = ov_get32(stamp)
+    let time = ov_get32(stamp + 4)
+    let since = read_i64(o + OO_WRAP_TIME_IN)
+    let last = read_i64(o + OO_WRAP_LAST)
+    let bits = read_i64(o + OO_WRAP_BITS)
+    if id == 0 or time < since { return -1 }
+    if time > since {
+        write_i64(o + OO_WRAP_TIME_IN, time)
+        write_i64(o + OO_WRAP_LAST, id)
+        write_i64(o + OO_WRAP_BITS, 1)
+    } elif id > last {
+        write_i64(o + OO_WRAP_LAST, id)
+        write_i64(o + OO_WRAP_BITS, 1 | if id - last > 63 { 0 } else { bits << (id - last) })
+    } else {
+        if last - id > 63 or ((bits >> (last - id)) & 1) == 1 { return -1 }
+        write_i64(o + OO_WRAP_BITS, bits | (1 << (last - id)))
+    }
+    return m
+}
+
+@capabilities(ffi, crypto)
+fn ov_control_in(o: i64, p: i64, n: i64, now: i64) {
+    let mut k = ov_key(o, 0)
+    if read_i64(o + OO_STATE) == 4 or read_i64(k + OK_PHASE) == 0 or n < 10 { return }
+    let kind = ptr_byte_at(p, 0) >> 3
+    let id = ptr_byte_at(p, 0) & 7
+    let m = ov_unwrap(o, p, n)
+    if m < 1 { return }
+    let rest = o + OO_REST
+    let acks = ptr_byte_at(rest, 0)
+    let mut at = 1
+    if acks > 0 {
+        // they name our session
+        at = 9 + acks * 4
+        if acks > 8 or m < at or not mem_same(rest + at - 8, o + OO_SID, 8) { return }
+    }
+    let mut number = 0
+    if kind != OV_ACK {
+        if m < at + 4 { return }
+        number = ov_get32(rest + at)
+        at = at + 4
+    }
+    let known = read_i64(o + OO_KNOWN) == 1
+    if known {
+        if not mem_same(p + 1, o + OO_PEER, 8) { return }
+    } elif kind != OV_RESET_SERVER or acks == 0 {
+        // only the answer to our first packet can tell us the server's session
+        return
+    }
+    if kind == OV_RESET_SERVER and (id != 0 or number != 0) { return }
+    let ours = read_i64(k + OK_ID)
+    if id != ours {
+        // the server starts the next key
+        if kind != OV_SOFT_RESET or number != 0 or id != ov_next_id(ours) or read_i64(k + OK_PHASE) != 4 or read_i64(o + OO_STATE) != 2 { return }
+        ov_soft_reset(o, now)
+        k = ov_key(o, 0)
+    }
+    if not known {
+        kryos_mem_copy(o + OO_PEER, p + 1, 8)
+        write_i64(o + OO_KNOWN, 1)
+        write_i64(o + OO_SAYS, 0)
+        if read_i64(o + OG_WRAP) == 3 { ov_early_words(o, rest + at, m - at) }
+    }
+    write_i64(o + OO_HEARD, now)
+    write_i64(o + OO_QUIET, 0)
+    let mut i = 0
+    while i < acks {
+        ov_got_ack(o, k, ov_get32(rest + 1 + i * 4), now)
+        i = i + 1
+    }
+    if kind != OV_ACK { ov_arrived(o, k, number, rest + at, m - at, now) }
+}
+
+fn ov_next_id(id: i64) -> i64 { return if id == 7 { 1 } else { id + 1 } }
+
+// What a tls-crypt-v2 server adds to its first packet: type, length, value.
+@capabilities(ffi)
+fn ov_early_words(o: i64, p: i64, n: i64) {
+    let mut at = 0
+    while at + 4 <= n {
+        let len2 = get16(p + at + 2)
+        if get16(p + at) == 1 and len2 == 2 and at + 6 <= n and (get16(p + at + 4) & 1) == 1 { write_i64(o + OO_WKC_AGAIN, 1) }
+        at = at + 4 + len2
+    }
+}
+
+@capabilities(ffi)
+fn ov_got_ack(o: i64, k: i64, id: i64, now: i64) {
+    let mut found = false
+    let mut i = 0
+    while i < OV_OUT_SLOTS {
+        let s = k + OK_OUT + i * OT_SIZE
+        if read_i64(s + OT_USED) == 1 and read_i64(s + OT_ID) == id and read_i64(s + OT_TRIES) > 0 {
+            found = true
+            if read_i64(s + OT_TRIES) == 1 {
+                let took = max(1, now - read_i64(s + OT_AT))
+                let rtt = read_i64(o + OO_RTT)
+                write_i64(o + OO_RTT, if rtt == 0 { took } else { (rtt * 7 + took + 7) / 8 })
+            }
+            kryos_mem_zero(s, OT_SIZE)
+        }
+        i = i + 1
+    }
+    if not found { return }
+    // Three later ones have been acknowledged: this one is lost, do not wait for its
+    // time. It is the rule TCP knows as fast retransmit (RFC 5681).
+    i = 0
+    while i < OV_OUT_SLOTS {
+        let s = k + OK_OUT + i * OT_SIZE
+        if read_i64(s + OT_USED) == 1 and read_i64(s + OT_ID) < id {
+            write_i64(s + OT_LATER, read_i64(s + OT_LATER) + 1)
+            if read_i64(s + OT_LATER) == 3 { write_i64(s + OT_DUE, now) }
+        }
+        i = i + 1
+    }
+}
+
+// Owe an acknowledgement. False: no room, so the packet must count as not seen.
+@capabilities(ffi)
+fn ov_owe(k: i64, id: i64) -> bool {
+    let n = read_i64(k + OK_ACKS)
+    let mut i = 0
+    while i < n {
+        if read_i64(k + OK_ACK + i * 8) == id { return true }
+        i = i + 1
+    }
+    if n >= OV_ACKS_MAX { return false }
+    write_i64(k + OK_ACK + n * 8, id)
+    write_i64(k + OK_ACKS, n + 1)
+    return true
+}
+
+// Control packet `id` of key k. In order they go to TLS, early ones wait.
+@capabilities(ffi, crypto)
+fn ov_arrived(o: i64, k: i64, id: i64, p: i64, n: i64, now: i64) {
+    let next = read_i64(k + OK_NEXT_IN)
+    if n > OV_PIECE_MAX or id >= next + OV_EARLY_SLOTS { return }
+    if id < next {
+        ov_owe(k, id)
+        return
+    }
+    if id > next {
+        let mut free = 0
+        let mut i = 0
+        while i < OV_EARLY_SLOTS {
+            let s = k + OK_EARLY + i * OR_SIZE
+            if read_i64(s + OR_USED) == 0 { free = s }
+            elif read_i64(s + OR_ID) == id {
+                ov_owe(k, id)
+                return
+            }
+            i = i + 1
+        }
+        if free == 0 or not ov_owe(k, id) { return }
+        write_i64(free + OR_USED, 1)
+        write_i64(free + OR_ID, id)
+        write_i64(free + OR_N, n)
+        kryos_mem_copy(free + OR_DATA, p, n)
+        return
+    }
+    if not ov_owe(k, id) { return }
+    write_i64(k + OK_NEXT_IN, next + 1)
+    // number 0 is the reset itself and holds nothing for TLS
+    if next > 0 { ov_tls_in(o, k, p, n, now) }
+    let mut i = 0
+    while i < OV_EARLY_SLOTS {
+        let s = k + OK_EARLY + i * OR_SIZE
+        i = i + 1
+        if read_i64(k + OK_PHASE) == 0 or read_i64(o + OO_STATE) == 4 { return }
+        if read_i64(s + OR_USED) == 1 and read_i64(s + OR_ID) == read_i64(k + OK_NEXT_IN) {
+            write_i64(k + OK_NEXT_IN, read_i64(k + OK_NEXT_IN) + 1)
+            write_i64(s + OR_USED, 0)
+            ov_tls_in(o, k, s + OR_DATA, read_i64(s + OR_N), now)
+            i = 0
+        }
+    }
+}
+
+// --- TLS ---------------------------------------------------------------------
+
+@capabilities(ffi, crypto)
+fn ov_tls_in(o: i64, k: i64, p: i64, n: i64, now: i64) {
+    let h = read_i64(k + OK_TLS)
+    if h == 0 { return }
+    let plain = o + OO_PLAIN
+    let mut at = 0
+    let mut idle = false
+    while at < n and not idle {
+        let took = kryos_tlsmem_feed(h, p + at, n - at)
+        if took < 0 { break }
+        at = at + took
+        idle = took == 0
+        let mut got = kryos_tlsmem_read(h, plain, OV_PLAIN_MAX)
+        while got > 0 {
+            idle = false
+            ov_plain(o, k, plain, got, now)
+            // what the server said ended this key, or everything
+            if read_i64(k + OK_TLS) != h or read_i64(o + OO_STATE) == 4 { return }
+            got = kryos_tlsmem_read(h, plain, OV_PLAIN_MAX)
+        }
+    }
+    let state = kryos_tlsmem_state(h)
+    if state >= 0 and at == n { return }
+    // a certificate, a refusal or a TLS version will not be better next time
+    let why = 0 - state
+    if (why >= 6 and why <= 14) or why == 17 { ov_fail(o, OV_S_TLS + why) }
+    else { ov_again(o, OV_S_TLS + if why == 15 { 15 } else { 16 }, now) }
+}
+
+// One TLS record from the server.
+@capabilities(ffi, crypto)
+fn ov_plain(o: i64, k: i64, p: i64, n: i64, now: i64) {
+    if read_i64(k + OK_GOT) == 0 {
+        ov_their_message(o, k, p, n, now)
+        return
+    }
+    // messages that end with a zero byte each
+    let h = read_i64(k + OK_TLS)
+    let mut a = 0
+    while a < n {
+        let mut e = a
+        while e < n and ptr_byte_at(p + e, 0) != 0 { e = e + 1 }
+        if e == n { return }
+        if e > a { ov_message(o, k, p + a, e - a, now) }
+        if read_i64(k + OK_TLS) != h or read_i64(o + OO_STATE) == 4 { return }
+        a = e + 1
+    }
+}
+
+// Keys and settings move on when what they wait for is there.
+@capabilities(ffi, crypto)
+fn ov_step(o: i64, k: i64, now: i64) {
+    if read_i64(k + OK_PHASE) == 1 and read_i64(o + OO_KNOWN) == 1 and ov_answered(k) {
+        let h = kryos_tlsmem_open(read_i64(o + OO_CONF))
+        if h < 1 {
+            ov_again(o, OV_S_TLS + 99, now)
+            return
+        }
+        write_i64(k + OK_TLS, h)
+        write_i64(k + OK_PHASE, 2)
+    }
+    if read_i64(k + OK_PHASE) == 2 and kryos_tlsmem_state(read_i64(k + OK_TLS)) == 1 {
+        if not ov_our_message(o, k) {
+            ov_fail(o, OV_S_RANDOM)
+            return
+        }
+        write_i64(k + OK_PHASE, 3)
+    }
+    if read_i64(k + OK_PHASE) == 3 and read_i64(k + OK_GOT) == 1 {
+        if read_i64(o + OO_STATE) == 2 {
+            ov_key_ready(o, k, now)
+        } elif now >= read_i64(o + OO_ASK_AT) and read_i64(o + OO_MORE) == 0 {
+            ov_tls_say(read_i64(k + OK_TLS), "PUSH_REQUEST")
+            write_i64(o + OO_ASK_AT, now + OV_ASK_EVERY)
+        }
+    }
+    ov_tls_out(o, k, now)
+}
+
+// A message with its zero byte.
+@capabilities(ffi)
+fn ov_tls_say(h: i64, text: str) -> bool {
+    let n = len(text) + 1
+    let b = mem_new(n)
+    kryos_mem_copy(b, str_to_ptr(text), n - 1)
+    let done = kryos_tlsmem_write(h, b, n) == n
+    free_bytes(b, n)
+    return done
+}
+
+// The next key: a new handshake inside the same session. The key in use goes on
+// until the new one is ready and for tran-window after that.
+@capabilities(ffi)
+fn ov_soft_reset(o: i64, now: i64) {
+    let k = ov_key(o, 0)
+    let new = ov_key(o, 1)
+    ov_key_drop(new)
+    kryos_tlsmem_free(read_i64(k + OK_TLS))
+    write_i64(k + OK_TLS, 0)
+    write_i64(k + OK_ACKS, 0)
+    kryos_mem_zero(k + OK_OUT, OK_SIZE - OK_OUT)
+    write_i64(k + OK_DIE, now + read_i64(o + OG_TRAN) * 1000)
+    write_i64(o + OO_CUR, read_i64(o + OO_CUR) ^ 1)
+    ov_key_start(o, new, ov_next_id(read_i64(k + OK_ID)), OV_SOFT_RESET, now)
+}
+
+// --- the key messages --------------------------------------------------------
+
+// The options text both ends compare. A difference is only a warning, but an
+// old server takes our cipher from it.
+@capabilities(ffi)
+fn ov_options(o: i64) -> str {
+    let mut cipher = read_i64(o + OG_CIPHER)
+    if cipher == 0 { cipher = read_i64(o + OG_CIPHERS) }
+    let tcp = read_i64(o + OO_TCP) == 1
+    let auth = read_i64(o + OG_AUTH)
+    let mut link = 1549
+    if cipher > 4 { link = 1537 + ov_digest_len(auth) }
+    if tcp { link = link + 2 }
+    let bits = if cipher == 4 { 256 } else { 64 + 64 * (if cipher > 4 { cipher - 4 } else { cipher }) }
+    let mut s = "V4,dev-type tun,link-mtu " + to_string(link) + ",tun-mtu " + to_string(read_i64(o + OG_TUN_MTU)) + ",proto " + if tcp { "TCPv4_CLIENT" } else { "UDPv4" }
+    if read_i64(o + OG_COMP) != 0 { s = s + ",comp-lzo" }
+    if read_i64(o + OG_WRAP) == 1 and read_i64(o + OG_DIR) >= 0 { s = s + ",keydir " + to_string(read_i64(o + OG_DIR)) }
+    s = s + ",cipher " + ov_cipher_name(cipher) + ",auth " + if cipher > 4 { ov_digest_name(auth) } else { "[null-digest]" }
+    s = s + ",keysize " + to_string(bits)
+    if read_i64(o + OG_WRAP) == 1 { s = s + ",tls-auth" }
+    return s + ",key-method 2,tls-client"
+}
+
+fn ov_digest_name(i: i64) -> str {
+    if i == 1 { return "SHA1" }
+    if i == 2 { return "SHA256" }
+    if i == 3 { return "SHA384" }
+    return "SHA512"
+}
+
+// What this client can do. Nothing about the computer or its user.
+@capabilities(ffi)
+fn ov_about(o: i64) -> str {
+    let n = read_i64(o + OG_CIPHERS_N)
+    let mut list = ""
+    let mut i = 0
+    while i < n {
+        if i > 0 { list = list + ":" }
+        list = list + ov_cipher_name(read_i64(o + OG_CIPHERS + i * 8))
+        i = i + 1
+    }
+    // A server reads these lines by their names. First what this side can do, then
+    // what it is: it speaks as a 2.6 client does.
+    let mut s = OV_PROTO + "\n"
+    if n > 0 { s = s + "IV_CIPHERS=" + list + "\n" }
+    // for servers from before IV_CIPHERS: "2" stands for both AES-GCM ciphers
+    let both_gcm = ov_offered(o, 1) and ov_offered(o, 3)
+    if both_gcm { s = s + "IV_NCP=2\n" }
+    s = s + "IV_MTU=1600\nIV_TCPNL=1\nIV_COMP_STUBv2=1\nIV_COMP_STUB=1\nIV_LZO_STUB=1\n"
+    return s + "IV_PLAT=win\nIV_VER=2.6.14\n"
+}
+
+// Length in two bytes, the text, a zero byte. The place after it.
+@capabilities(ffi)
+fn ov_text16(to: i64, p: i64, n: i64) -> i64 {
+    put16(to, n + 1)
+    kryos_mem_copy(to + 2, p, n)
+    ptr_set_byte(to, n + 2, 0)
+    return to + n + 3
+}
+
+@capabilities(ffi)
+fn ov_str16(to: i64, s: str) -> i64 { return ov_text16(to, str_to_ptr(s), len(s)) }
+
+// Our half of the key, options, login and abilities, handed to TLS.
+@capabilities(ffi, crypto)
+fn ov_our_message(o: i64, k: i64) -> bool {
+    if kryos_random_bytes(k + OK_SOURCE, 112) != 0 { return false }
+    let m = o + OO_SCRATCH
+    put32(m, 0)
+    put8(m + 4, 2)
+    kryos_mem_copy(m + 5, k + OK_SOURCE, 112)
+    let mut p = ov_str16(m + 117, ov_options(o))
+    let user = o + OG_USER
+    if read_i64(user) > 0 {
+        // a token from the server stands for the password
+        let token = o + OO_TOKEN
+        let as_user = o + OO_TOKEN_USER
+        let name = if read_i64(token) > 0 and read_i64(as_user) > 0 { as_user } else { user }
+        let word = if read_i64(token) > 0 { token } else { o + OG_PASS }
+        p = ov_text16(p, name + 8, read_i64(name))
+        p = ov_text16(p, word + 8, read_i64(word))
+    } else {
+        put32(p, 0)
+        p = p + 4
+    }
+    p = ov_str16(p, ov_about(o))
+    let n = p - m
+    let done = kryos_tlsmem_write(read_i64(k + OK_TLS), m, n) == n
+    kryos_mem_zero(m, n)
+    return done
+}
+
+// The server's: 0, the 2 of key method 2, two random numbers, its options. What
+// is left of the record after that does not matter.
+@capabilities(ffi)
+fn ov_their_message(o: i64, k: i64, p: i64, n: i64, now: i64) {
+    let m = k + OK_MESSAGE
+    let have = read_i64(k + OK_MESSAGE_N)
+    let more = min(n, OV_MESSAGE_MAX - have)
+    kryos_mem_copy(m + have, p, more)
+    let all = have + more
+    write_i64(k + OK_MESSAGE_N, all)
+    if all < 71 { return }
+    let size = get16(m + 69)
+    if get32(m) != 0 or get8(m + 4) != 2 or 71 + size > OV_MESSAGE_MAX {
+        ov_again(o, OV_S_TLS + 16, now)
+        return
+    }
+    if all < 71 + size { return }
+    kryos_mem_copy(k + OK_THEIRS, m + 5, 64)
+    let text = m + 71
+    let mut at = 0
+    while at < size {
+        let mut e = at
+        while e < size and ptr_byte_at(text + e, 0) != 44 and ptr_byte_at(text + e, 0) != 0 { e = e + 1 }
+        if ov_starts(text + at, e - at, "cipher ") {
+            let c = ov_cipher_no(ov_print(text + at + 7, e - at - 7, 40))
+            write_i64(o + OO_THEIR_CIPHER, if c == 0 { -1 } else { c })
+        }
+        at = e + 1
+    }
+    kryos_mem_zero(m, OV_MESSAGE_MAX)
+    write_i64(k + OK_GOT, 1)
+}
+
+// --- what the server says ----------------------------------------------------
+
+// One message, of any bytes but zero.
+@capabilities(ffi, crypto)
+fn ov_message(o: i64, k: i64, p: i64, n: i64, now: i64) {
+    let mut m = n
+    while m > 0 and (ptr_byte_at(p + m - 1, 0) == 10 or ptr_byte_at(p + m - 1, 0) == 13) { m = m - 1 }
+    if ov_starts(p, m, "PUSH_REPLY") {
+        ov_push(o, k, p + 10, m - 10, now)
+    } elif ov_starts(p, m, "AUTH_FAILED") {
+        ov_refused(o, p + 11, m - 11, now)
+    } elif ov_starts(p, m, "RESTART") {
+        ov_again(o, OV_S_RESTART, now)
+    } elif ov_starts(p, m, "HALT") {
+        ov_fail(o, OV_S_HALT)
+    } elif ov_starts(p, m, "EXIT") {
+        ov_again(o, OV_S_LEFT, now)
+    } elif ov_starts(p, m, "AUTH_PENDING") and read_i64(k + OK_PHASE) == 3 {
+        // it asks somebody else first
+        let at = ov_find(p, m, "timeout ")
+        let secs = if at < 0 { 0 } else { ov_leading(p + at + 8, m - at - 8) }
+        write_i64(k + OK_LIMIT, max(read_i64(k + OK_LIMIT), now + min(secs, 300) * 1000))
+    }
+}
+
+// The number at the start of a text, 0 when there is none. Up to 9 digits.
+@capabilities(ffi)
+fn ov_leading(p: i64, n: i64) -> i64 {
+    let mut k = 0
+    while k < n and k < 9 and ptr_byte_at(p + k, 0) >= 48 and ptr_byte_at(p + k, 0) <= 57 { k = k + 1 }
+    return max(0, ov_digits(p, k))
+}
+
+// AUTH_FAILED, with what follows it.
+@capabilities(ffi)
+fn ov_refused(o: i64, p: i64, n: i64, now: i64) {
+    if ov_starts(p, n, ",TEMP") {
+        let at = ov_find(p, n, "backoff ")
+        let secs = if at < 0 { 0 } else { min(ov_leading(p + at + 8, n - at - 8), 300) }
+        ov_again(o, OV_S_BUSY, now)
+        if read_i64(o + OO_AGAIN) > 0 { write_i64(o + OO_AGAIN, max(read_i64(o + OO_AGAIN), now + secs * 1000)) }
+        return
+    }
+    // "Data channel cipher negotiation failed": nothing is wrong with the login
+    if ov_find(p, n, "cipher") >= 0 {
+        ov_fail(o, OV_S_CIPHER)
+        return
+    }
+    if read_i64(o + OO_TOKEN) > 0 {
+        // the token is too old: the password itself is still good
+        kryos_mem_zero(o + OO_TOKEN, 528)
+        ov_again(o, OV_S_TOKEN, now)
+        if read_i64(o + OO_AGAIN) > 0 { write_i64(o + OO_AGAIN, now) }
+        return
+    }
+    if ov_starts(p, n, ",CRV1:") { ov_fail(o, OV_S_CODE) }
+    elif read_i64(o + OG_USER) > 0 { ov_fail(o, OV_S_LOGIN) }
+    else { ov_fail(o, OV_S_REFUSED) }
+}
+
+// PUSH_REPLY: the settings for this session, options with commas between them.
+@capabilities(ffi)
+fn ov_push(o: i64, k: i64, p: i64, n: i64, now: i64) {
+    // only the first complete one counts
+    if read_i64(k + OK_PHASE) != 3 or read_i64(o + OO_STATE) == 2 or (n > 0 and ptr_byte_at(p, 0) != 44) { return }
+    write_i64(o + OO_MORE, 0)
+    let mut at = 1
+    while at < n {
+        let mut e = at
+        while e < n and ptr_byte_at(p + e, 0) != 44 { e = e + 1 }
+        while at < e and ptr_byte_at(p + at, 0) == 32 { at = at + 1 }
+        if e > at and e - at <= OV_OPTION_MAX {
+            let why = ov_pushed(o, p + at, e - at)
+            if why != 0 {
+                ov_fail(o, why)
+                return
+            }
+        }
+        at = e + 1
+    }
+    if read_i64(o + OO_MORE) == 1 { return }
+
+    // the cipher: what the server chose, else what its options text says, else
+    // what the file has for such a server
+    let mut cipher = read_i64(o + OO_USED)
+    let theirs = read_i64(o + OO_THEIR_CIPHER)
+    let fallback = read_i64(o + OG_CIPHER)
+    if cipher == 0 { cipher = if theirs > 0 and ov_offered(o, theirs) { theirs } else { fallback } }
+    if cipher < 1 or not (cipher == fallback or ov_offered(o, cipher)) {
+        ov_fail(o, OV_S_CIPHER)
+        return
+    }
+    if addr_none(o + OG_V4) and addr_none(o + OG_V6) {
+        ov_fail(o, OV_S_NO_ADDRESS)
+        return
+    }
+    write_i64(o + OO_USED, cipher)
+    ov_key_ready(o, k, now)
+}
+
+// pull-filter: the first line whose text the option starts with decides.
+@capabilities(ffi)
+fn ov_filter(o: i64, p: i64, n: i64) -> i64 {
+    let count = read_i64(o + OG_FILTERS)
+    let mut i = 0
+    while i < count {
+        let f = o + OG_FILTER + i * 136
+        let k = read_i64(f + 8)
+        if n >= k and mem_same(p, f + 16, k) { return read_i64(f) }
+        i = i + 1
+    }
+    return 1
+}
+
+// One pushed option. 0, or the sentence why it ends everything.
+@capabilities(ffi)
+fn ov_pushed(o: i64, p: i64, n: i64) -> i64 {
+    let verdict = ov_filter(o, p, n)
+    if verdict == 2 { return 0 }
+    if verdict == 3 { return OV_S_FORBIDDEN }
+    if ov_words(o, p, n) < 1 { return 0 }
+    let name = ov_word(o, 0, 32)
+    let v = ov_number(o, 1)
+    if name == "ifconfig" or name == "ifconfig-ipv6" { ov_own_address(o, 1, name == "ifconfig") }
+    elif name == "dhcp-option" or name == "dns" { ov_dns_words(o, 1, o + OO_DNS, o + OO_DNS_N) }
+    elif name == "ping" and v >= 0 { write_i64(o + OG_PING, v) }
+    elif (name == "ping-restart" or name == "ping-exit") and v >= 0 { write_i64(o + OG_RESTART, v) }
+    elif name == "peer-id" { write_i64(o + OO_PEER_ID, if v > 16777215 { -1 } else { v }) }
+    elif name == "tun-mtu" and v > 0 { write_i64(o + OG_TUN_MTU, v) }
+    elif name == "link-mtu" and v > 0 { write_i64(o + OG_LINK_MTU, v) }
+    elif name == "cipher" {
+        let c = ov_cipher_no(ov_word(o, 1, 40))
+        write_i64(o + OO_USED, if c == 0 or (c > 4 and read_i64(o + OG_AUTH) < 1) { -1 } else { c })
+    }
+    elif name == "auth-token" { ov_keep_word(o, 1, o + OO_TOKEN) }
+    elif name == "auth-token-user" {
+        let e = o + OG_WORDS + 16
+        let slot = o + OO_TOKEN_USER
+        let k = if read_i64(o + OG_WORDS_N) > 1 { ov_base64(read_i64(e), read_i64(e + 8), slot + 8, 256) } else { 0 }
+        write_i64(slot, max(0, k))
+    }
+    elif name == "comp-lzo" or name == "compress" {
+        if not ov_framing(o, name == "comp-lzo", ov_word(o, 1, 16)) { return OV_S_COMPRESSED }
+    }
+    elif name == "fragment" and v != 0 { return OV_S_UNKNOWN }
+    elif name == "key-derivation" { write_i64(o + OO_EKM, if ov_word(o, 1, 16) == "tls-ekm" { 1 } else { 0 }) }
+    elif name == "protocol-flags" {
+        let mut i = 1
+        while i < read_i64(o + OG_WORDS_N) {
+            let flag = ov_word(o, i, 32)
+            if flag == "cc-exit" { write_i64(o + OO_CC_EXIT, 1) }
+            if flag == "tls-ekm" { write_i64(o + OO_EKM, 1) }
+            // wrapping keys that change with every key: we never offered it
+            if flag == "dyn-tls-crypt" { return OV_S_UNKNOWN }
+            i = i + 1
+        }
+    }
+    elif name == "push-continuation" { write_i64(o + OO_MORE, if v == 2 { 1 } else { 0 }) }
+    return 0
+}
+
+@capabilities(ffi)
+fn ov_keep_word(o: i64, i: i64, slot: i64) {
+    if i >= read_i64(o + OG_WORDS_N) { return }
+    let e = o + OG_WORDS + i * 16
+    let n = read_i64(e + 8)
+    if n > 256 { return }
+    kryos_mem_copy(slot + 8, read_i64(e), n)
+    write_i64(slot, n)
+}
+
+// --- data keys ---------------------------------------------------------------
+
+@capabilities(ffi)
+fn ov_key_ready(o: i64, k: i64, now: i64) {
+    if not ov_derive(o, k) {
+        ov_again(o, OV_S_TLS + 99, now)
+        return
+    }
+    write_i64(k + OK_PHASE, 4)
+    write_i64(k + OK_UP, now)
+    write_i64(o + OO_STATE, 2)
+    write_i64(o + OO_SAYS, 0)
+    write_i64(o + OO_TRIES, 0)
+    write_i64(o + OO_HEARD, now)
+}
+
+@capabilities(ffi)
+fn ov_put_text(p: i64, s: str) { kryos_mem_copy(p, str_to_ptr(s), len(s)) }
+
+@capabilities(ffi)
+fn ov_export(h: i64, label: str, out: i64, n: i64) -> bool { return kryos_tlsmem_export(h, str_to_ptr(label), len(label), out, n) == 1 }
+
+// 256 bytes for this key, by the TLS exporter or the way of OpenVPN 2.0: for
+// each direction 64 bytes cipher and 64 bytes digest, the client's first.
+@capabilities(ffi)
+fn ov_key_block(o: i64, k: i64, keys: i64) -> bool {
+    if read_i64(o + OO_EKM) == 1 { return ov_export(read_i64(k + OK_TLS), "EXPORTER-OpenVPN-datakeys", keys, 256) }
+    let master = keys + 256
+    let seed = keys + 304
+    let ours = k + OK_SOURCE
+    let theirs = k + OK_THEIRS
+    ov_put_text(seed, "OpenVPN master secret")
+    kryos_mem_copy(seed + 21, ours + 48, 32)
+    kryos_mem_copy(seed + 53, theirs, 32)
+    if kryos_prf_tls1(ours, 48, seed, 85, master, 48) != 1 { return false }
+    ov_put_text(seed, "OpenVPN key expansion")
+    kryos_mem_copy(seed + 21, ours + 80, 32)
+    kryos_mem_copy(seed + 53, theirs + 32, 32)
+    kryos_mem_copy(seed + 85, o + OO_SID, 8)
+    kryos_mem_copy(seed + 93, o + OO_PEER, 8)
+    return kryos_prf_tls1(master, 48, seed, 101, keys, 256) == 1
+}
+
+@capabilities(ffi)
+fn ov_derive(o: i64, k: i64) -> bool {
+    let keys = o + OO_SCRATCH
+    let cipher = read_i64(o + OO_USED)
+    let mut good = ov_key_block(o, k, keys)
+    if good and cipher < 5 {
+        let kind = if cipher == 4 { 2 } else { 1 }
+        let n = if cipher == 4 { 32 } else { 8 + cipher * 8 }
+        write_i64(k + OK_SEAL, kryos_aead_key(kind, keys, n))
+        write_i64(k + OK_OPEN, kryos_aead_key(kind, keys + 128, n))
+        kryos_mem_copy(k + OK_NONCE_OUT + 4, keys + 64, 8)
+        kryos_mem_copy(k + OK_NONCE_IN + 4, keys + 192, 8)
+    } elif good {
+        let n = cipher * 8 - 24
+        let auth = read_i64(o + OG_AUTH)
+        write_i64(k + OK_SEAL, kryos_cbc_key(keys, n, 0))
+        write_i64(k + OK_OPEN, kryos_cbc_key(keys + 128, n, 1))
+        write_i64(k + OK_MAC_OUT, kryos_mac_key(auth, keys + 64, ov_digest_len(auth)))
+        write_i64(k + OK_MAC_IN, kryos_mac_key(auth, keys + 192, ov_digest_len(auth)))
+        good = read_i64(k + OK_MAC_OUT) > 0 and read_i64(k + OK_MAC_IN) > 0
+    }
+    kryos_mem_zero(keys, 416)
+    kryos_mem_zero(k + OK_SOURCE, 176)
+    return good and read_i64(k + OK_SEAL) > 0 and read_i64(k + OK_OPEN) > 0
+}
+
+// --- data packets ------------------------------------------------------------
+
+// The key to send with, or 0. A new key can be ours a moment before the server
+// counts it as ready, so the old one goes on serving until the server has sent
+// something under the new one, or the new one is half a minute old. The old one
+// ends by itself when its time is over.
+@capabilities(ffi)
+fn ov_send_key(o: i64, now: i64) -> i64 {
+    let k = ov_key(o, 0)
+    let old = ov_key(o, 1)
+    if read_i64(old + OK_PHASE) != 4 or read_i64(old + OK_PACKET) >= OV_LAST_PACKET { return if read_i64(k + OK_PHASE) == 4 { k } else { 0 } }
+    if read_i64(k + OK_PHASE) != 4 { return old }
+    if read_i64(k + OK_HEARD) == 1 { return k }
+    return if now - read_i64(k + OK_UP) >= 30000 { k } else { old }
+}
+
+// 16 bytes nobody can guess, for one CBC packet.
+@capabilities(ffi, crypto)
+fn ov_iv(o: i64, to: i64) -> bool {
+    let mut at = read_i64(o + OO_POOL_AT)
+    if at == 0 {
+        if kryos_random_bytes(o + OO_POOL, 512) != 0 { return false }
+        at = 512
+    }
+    at = at - 16
+    kryos_mem_copy(to, o + OO_POOL + at, 16)
+    write_i64(o + OO_POOL_AT, at)
+    return true
+}
+
+// The n bytes at p as a data packet under key k.
+@capabilities(ffi, crypto)
+fn ov_seal(o: i64, k: i64, p: i64, n: i64, out: i64) -> i64 {
+    let number = read_i64(k + OK_PACKET) + 1
+    if number > OV_LAST_PACKET { return 0 }
+    let peer = read_i64(o + OO_PEER_ID)
+    let mut head = 1
+    if peer < 0 {
+        ptr_set_byte(out, 0, (OV_DATA_V1 << 3) | read_i64(k + OK_ID))
+    } else {
+        ov_put32(out, (((OV_DATA_V2 << 3) | read_i64(k + OK_ID)) << 24) | peer)
+        head = 4
+    }
+    let mac = read_i64(k + OK_MAC_OUT)
+    let tag = if mac == 0 { 16 } else { ov_digest_len(read_i64(o + OG_AUTH)) }
+    // AEAD: head, number, tag, text. CBC: head, tag, 16 random bytes, number, text
+    let text = out + head + 20 + if mac == 0 { 0 } else { tag }
+    let framing = read_i64(o + OG_COMP)
+    let mut m = n
+    if framing == 0 or (framing == 3 and ptr_byte_at(p, 0) != 80) {
+        kryos_mem_copy(text, p, n)
+    } elif framing == 2 {
+        // the first byte goes to the end, the head byte takes its place
+        kryos_mem_copy(text, p, n)
+        ptr_set_byte(text, n, ptr_byte_at(p, 0))
+        ptr_set_byte(text, 0, 251)
+        m = n + 1
+    } elif framing == 1 {
+        ptr_set_byte(text, 0, 250)
+        kryos_mem_copy(text + 1, p, n)
+        m = n + 1
+    } else {
+        ptr_set_byte(text, 0, 80)
+        ptr_set_byte(text, 1, 0)
+        kryos_mem_copy(text + 2, p, n)
+        m = n + 2
+    }
+    let mut size = 0
+    if mac == 0 {
+        let nonce = k + OK_NONCE_OUT
+        ov_put32(nonce, number)
+        ov_put32(out + head, number)
+        // what is signed but not hidden: the number, and a head of 4 bytes
+        let ad = if head == 4 { out } else { out + 1 }
+        if kryos_aead_seal(read_i64(k + OK_SEAL), nonce, ad, if head == 4 { 8 } else { 4 }, text, m, out + head + 4) != 1 { return 0 }
+        size = head + 20 + m
+    } else {
+        let iv = text - 20
+        if not ov_iv(o, iv) { return 0 }
+        ov_put32(text - 4, number)
+        let total = kryos_cbc_seal(read_i64(k + OK_SEAL), iv, text - 4, m + 4, m + 20)
+        if total < 0 { return 0 }
+        if kryos_mac_sign(mac, iv, 16 + total, 0, 0, 0, 0, out + head) != tag { return 0 }
+        size = head + tag + 16 + total
+    }
+    write_i64(k + OK_PACKET, number)
+    write_i64(k + OK_PACKETS, read_i64(k + OK_PACKETS) + 1)
+    write_i64(k + OK_BYTES, read_i64(k + OK_BYTES) + size)
+    return size
+}
+
+// One IP packet for the other side. The packet to send, or 0: not possible now.
+@capabilities(ffi, crypto)
+fn ovpn_from_inner(o: i64, p: i64, n: i64, out: i64, now: i64) -> i64 {
+    if n < 20 or n > OV_INNER_MAX or read_i64(o + OO_STATE) != 2 { return 0 }
+    let k = ov_send_key(o, now)
+    if k == 0 { return 0 }
+    let made = ov_seal(o, k, p, n, out)
+    if made > 0 { write_i64(o + OO_SENT, now) }
+    return made
+}
+
+// May this number still be taken? Changes nothing.
+@capabilities(ffi)
+fn ov_fresh(k: i64, number: i64) -> bool {
+    let last = read_i64(k + OK_LAST)
+    if number < 1 or last - number >= OV_WINDOW { return false }
+    if number > last { return true }
+    let word = read_i64(k + OK_BITS + ((number >> 6) & (OV_WORDS - 1)) * 8)
+    return ((word >> (number & 63)) & 1) == 0
+}
+
+// Call only for a number ov_fresh allowed, after the packet proved true.
+@capabilities(ffi)
+fn ov_mark(k: i64, number: i64) {
+    let last = read_i64(k + OK_LAST)
+    if number > last {
+        let from = if last < 0 { 0 } else { last >> 6 }
+        let mut steps = (number >> 6) - from
+        if steps > OV_WORDS { steps = OV_WORDS }
+        let mut i = 1
+        while i <= steps {
+            write_i64(k + OK_BITS + ((from + i) & (OV_WORDS - 1)) * 8, 0)
+            i = i + 1
+        }
+        write_i64(k + OK_LAST, number)
+    }
+    let at = k + OK_BITS + ((number >> 6) & (OV_WORDS - 1)) * 8
+    write_i64(at, read_i64(at) | (1 << (number & 63)))
+}
+
+// The length the IP header at p claims, or 0 when p, n bytes, is no whole IPv4
+// or IPv6 packet.
+@capabilities(ffi)
+fn ov_ip_len(p: i64, n: i64) -> i64 {
+    if n < 20 { return 0 }
+    let v = ptr_byte_at(p, 0)
+    if (v >> 4) == 4 {
+        let head = (v & 15) * 4
+        let total = get16(p + 2)
+        if head < 20 or total < head or total > n { return 0 }
+        return total
+    }
+    if (v >> 4) == 6 and n >= 40 {
+        let total = 40 + get16(p + 4)
+        if total > n { return 0 }
+        return total
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn ov_data(o: i64, p: i64, n: i64, out: i64, now: i64) -> i64 {
+    let first = ptr_byte_at(p, 0)
+    let id = first & 7
+    let mut k = ov_key(o, 0)
+    if read_i64(k + OK_PHASE) != 4 or read_i64(k + OK_ID) != id {
+        k = ov_key(o, 1)
+        if read_i64(k + OK_PHASE) != 4 or read_i64(k + OK_ID) != id { return 0 }
+    }
+    let head = if (first >> 3) == OV_DATA_V2 { 4 } else { 1 }
+    let mac = read_i64(k + OK_MAC_IN)
+    let mut number = 0
+    let mut at = 0
+    let mut m = 0
+    if mac == 0 {
+        m = n - head - 20
+        if m < 1 { return 0 }
+        number = ov_get32(p + head)
+        if not ov_fresh(k, number) { return 0 }
+        let nonce = k + OK_NONCE_IN
+        ov_put32(nonce, number)
+        kryos_mem_copy(out, p + head + 20, m)
+        let ad = if head == 4 { p } else { p + 1 }
+        if kryos_aead_open(read_i64(k + OK_OPEN), nonce, ad, if head == 4 { 8 } else { 4 }, out, m, p + head + 4) != 1 { return 0 }
+    } else {
+        let tag = ov_digest_len(read_i64(o + OG_AUTH))
+        m = n - head - tag - 16
+        if m < 16 or (m & 15) != 0 { return 0 }
+        if kryos_mac_check(mac, p + head + tag, m + 16, 0, 0, 0, 0, p + head, tag) != 1 { return 0 }
+        kryos_mem_copy(out, p + head + tag + 16, m)
+        m = kryos_cbc_open(read_i64(k + OK_OPEN), p + head + tag, out, m) - 4
+        if m < 1 { return 0 }
+        number = ov_get32(out)
+        if not ov_fresh(k, number) { return 0 }
+        at = 4
+    }
+    ov_mark(k, number)
+    write_i64(k + OK_HEARD, 1)
+    write_i64(k + OK_BYTES, read_i64(k + OK_BYTES) + n)
+    write_i64(k + OK_PACKETS, read_i64(k + OK_PACKETS) + 1)
+    write_i64(o + OO_HEARD, now)
+
+    // the framing of compression, without any compression
+    let framing = read_i64(o + OG_COMP)
+    if framing == 1 or framing == 2 {
+        let c = ptr_byte_at(out + at, 0)
+        if c != 250 and c != 251 {
+            ov_fail(o, OV_S_COMPRESSED)
+            return 0
+        }
+        m = m - 1
+        if m < 1 { return 0 }
+        // 251: the byte that was here is at the end
+        if c == 251 { ptr_set_byte(out + at, 0, ptr_byte_at(out + at, m)) }
+        else { at = at + 1 }
+    } elif framing == 3 and ptr_byte_at(out + at, 0) == 80 {
+        if m < 3 { return 0 }
+        if ptr_byte_at(out + at, 1) != 0 {
+            ov_fail(o, OV_S_COMPRESSED)
+            return 0
+        }
+        at = at + 2
+        m = m - 2
+    }
+    let text = out + at
+    let size = ov_ip_len(text, m)
+    if size == 0 {
+        // a ping needs no answer; 6 after the other mark: the server leaves
+        if m > 16 and ptr_byte_at(text, 16) == 6 and ov_is_mark(text, 679425131, 3572464257, 760658131, 2948941212) { ov_again(o, OV_S_LEFT, now) }
+        return 0
+    }
+    if at > 0 { kryos_mem_copy(out, text, size) }
+    return size
+}
+
+// The 16 bytes at p are these four numbers.
+@capabilities(ffi)
+fn ov_is_mark(p: i64, a: i64, b: i64, c: i64, d: i64) -> bool { return ov_get32(p) == a and ov_get32(p + 4) == b and ov_get32(p + 8) == c and ov_get32(p + 12) == d }
+
+@capabilities(ffi)
+fn ov_put_mark(p: i64, a: i64, b: i64, c: i64, d: i64) {
+    ov_put32(p, a)
+    ov_put32(p + 4, b)
+    ov_put32(p + 8, c)
+    ov_put32(p + 12, d)
+}
+
+// --- the two ends of it ------------------------------------------------------
+
+// One packet from the server's address. The length of the IP packet now at out,
+// or 0. Anything may be in the packet; the IP packet is only known to be whole
+// and to come from the server, its addresses are not looked at.
+@capabilities(ffi, crypto)
+fn ovpn_from_network(o: i64, p: i64, n: i64, out: i64, now: i64) -> i64 {
+    if n < 10 or n > OV_PACKET_MAX { return 0 }
+    let kind = ptr_byte_at(p, 0) >> 3
+    if kind == OV_DATA_V2 or kind == OV_DATA_V1 { return if read_i64(o + OO_STATE) == 2 { ov_data(o, p, n, out, now) } else { 0 } }
+    if kind == OV_CONTROL or kind == OV_ACK or kind == OV_RESET_SERVER or kind == OV_SOFT_RESET { ov_control_in(o, p, n, now) }
+    return 0
+}
+
+// What is due: the next packet to send, or 0.
+@capabilities(ffi, crypto)
+fn ovpn_tick(o: i64, now: i64, sec: i64, out: i64) -> i64 {
+    if now < read_i64(o + OO_QUIET) { return 0 }
+    write_i64(o + OO_SEC, sec)
+    let n = ov_due(o, now, sec, out)
+    if n > 0 { write_i64(o + OO_SENT, now) }
+    else { write_i64(o + OO_QUIET, now + 50) }
+    return n
+}
+
+@capabilities(ffi, crypto)
+fn ov_due(o: i64, now: i64, sec: i64, out: i64) -> i64 {
+    let again = read_i64(o + OO_AGAIN)
+    if again != 0 {
+        if again < 0 or now < again { return 0 }
+        ov_begin(o, now)
+    }
+    if read_i64(o + OO_STATE) != 4 { ov_watch(o, now) }
+    let k = ov_key(o, 0)
+    if read_i64(o + OO_STATE) != 4 { ov_step(o, k, now) }
+    if read_i64(k + OK_PHASE) == 0 { return 0 }
+    let last = read_i64(o + OO_STATE) == 4
+    if last { ov_tls_out(o, k, now) }
+    let n = ov_resend(o, k, now, sec, out)
+    if n > 0 { return n }
+    if read_i64(k + OK_ACKS) > 0 { return ov_pack(o, k, OV_ACK, 0, 0, 0, sec, out) }
+    if last { ov_key_drop(k) }
+    if read_i64(o + OO_STATE) != 2 { return 0 }
+    let said = read_i64(o + OG_PING)
+    let every = if said < 0 { OV_PING_OWN } else { said }
+    if every > 0 and now - read_i64(o + OO_SENT) >= every * 1000 {
+        let s = ov_send_key(o, now)
+        let mark = o + OO_SCRATCH
+        ov_put_mark(mark, 706247667, 1679733963, 132984074, 2552219464)
+        if s != 0 { return ov_seal(o, s, mark, 16, out) }
+    }
+    return 0
+}
+
+// Limits of time.
+@capabilities(ffi)
+fn ov_watch(o: i64, now: i64) {
+    let k = ov_key(o, 0)
+    let old = ov_key(o, 1)
+    let up = read_i64(k + OK_PHASE) == 4
+    if not up and now >= read_i64(k + OK_LIMIT) {
+        ov_again(o, if read_i64(k + OK_GOT) == 1 { OV_S_NO_SETTINGS } elif read_i64(o + OO_KNOWN) == 1 { OV_S_SLOW } else { OV_S_NO_ANSWER }, now)
+        return
+    }
+    if read_i64(old + OK_PHASE) == 4 and now >= read_i64(old + OK_DIE) { ov_key_drop(old) }
+    if read_i64(o + OO_STATE) != 2 { return }
+    let silent = read_i64(o + OG_RESTART)
+    if silent > 0 and now - read_i64(o + OO_HEARD) >= silent * 1000 {
+        ov_again(o, OV_S_SILENT, now)
+        return
+    }
+    if not up { return }
+    let age = now - read_i64(k + OK_UP)
+    let every = read_i64(o + OG_RENEG)
+    let bytes = read_i64(o + OG_RENEG_BYTES)
+    let packets = read_i64(o + OG_RENEG_PKTS)
+    let mut due = (every > 0 and age >= every * 1000) or read_i64(k + OK_PACKET) >= OV_REKEY_PACKET
+    // a limit in the file that is far too low must not make a loop
+    if age >= 10000 and ((bytes > 0 and read_i64(k + OK_BYTES) >= bytes) or (packets > 0 and read_i64(k + OK_PACKETS) >= packets)) { due = true }
+    if due { ov_soft_reset(o, now) }
+}
+
+// The packet that tells the server we leave, or 0 when it needs none. The caller
+// frees the state afterwards.
+@capabilities(ffi, crypto)
+fn ovpn_bye(o: i64, out: i64) -> i64 {
+    if read_i64(o + OO_STATE) != 2 { return 0 }
+    let k = ov_key(o, 0)
+    let now = read_i64(o + OO_SENT)
+    if read_i64(o + OO_CC_EXIT) == 1 and read_i64(k + OK_PHASE) == 4 and ov_slot(k) != 0 {
+        if ov_tls_say(read_i64(k + OK_TLS), "EXIT") {
+            let number = read_i64(k + OK_NEXT_OUT)
+            ov_tls_out(o, k, now)
+            let mut i = 0
+            while i < OV_OUT_SLOTS {
+                let t = k + OK_OUT + i * OT_SIZE
+                if read_i64(t + OT_USED) == 1 and read_i64(t + OT_ID) == number { return ov_pack(o, k, OV_CONTROL, number, t + OT_DATA, read_i64(t + OT_N), read_i64(o + OO_SEC), out) }
+                i = i + 1
+            }
+        }
+    }
+    let s = ov_send_key(o, now)
+    if read_i64(o + OO_TCP) == 1 or s == 0 { return 0 }
+    let mark = o + OO_SCRATCH
+    ov_put_mark(mark, 679425131, 3572464257, 760658131, 2948941212)
+    ptr_set_byte(mark, 16, 6)
+    return ov_seal(o, s, mark, 17, out)
+}
+
+// --- measuring ---------------------------------------------------------------
+
+// The first packet of a session that never goes on, to see how fast a server
+// answers. 14 bytes at out. No use for servers with tls-auth or tls-crypt: they
+// do not answer it.
+@capabilities(ffi, crypto)
+fn ovpn_hello(out: i64) -> i64 {
+    kryos_mem_zero(out, 14)
+    ptr_set_byte(out, 0, OV_RESET_CLIENT << 3)
+    if kryos_random_bytes(out + 1, 8) != 0 { return 0 }
+    return 14
+}
+
+// Is this packet the server's answer to that hello?
+@capabilities(ffi)
+fn ovpn_hello_reply(hello: i64, p: i64, n: i64) -> bool {
+    if n < 26 or (ptr_byte_at(p, 0) >> 3) != OV_RESET_SERVER { return false }
+    let acks = ptr_byte_at(p, 9)
+    if acks < 1 or acks > 8 or n < 22 + acks * 4 { return false }
+    return mem_same(p + 10 + acks * 4, hello + 1, 8)
+}

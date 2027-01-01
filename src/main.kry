@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// knet: commands and start-up.
+//
+// KNET_TEST=<folder> is for tests: the data is in that folder, the proxy,
+// startup and RunOnce entries go under HKCU\Software\knet-test, the single
+// instance name is its own, no window (but with KNET_TEST_WINDOW) and no tray
+// icon appear, and where knet listens, with the code or key to talk to it, is
+// written to <folder>\url.txt. Only with it, KNET_HELPER
+// =<program> starts that instead of the helper, without asking Windows, and
+// KNET_TUNNEL=<program and arguments> that instead of `knet tunnel`; the lists
+// of free servers come from <folder>\free when it is there.
+// KNET_LIVE=1 beside KNET_TEST is for trying the real helper: Windows is asked
+// for real, the rest stays as in a test.
+use mem
+use win
+use addr
+use config
+use core
+use api
+use http
+use json
+use stats
+use rules
+use exit
+use link
+use server
+use helper
+use service
+use pump
+use tunnel
+use way
+use far
+use ovpn
+use inner
+use nslook
+use free
+use around
+use comfort
+use nets
+use frame
+use std::ffi::{open, sym, call0, call1, call2, read_i64}
+
+extern {
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_msgwin_open(title: i64, len: i64) -> i64
+    fn kryos_msgwin_next(hwnd: i64, out: i64, ms: i64) -> i64
+}
+
+// Shared slots 90..99: 90 quit asked, 93 open the window (another knet.exe was started),
+// the window's process: 92 its handle, 94 its number, 95 since when, 96 its faults in a row,
+// 97 when it was brought to the front
+
+// The value after name on the command line, or "".
+@capabilities(all)
+fn app_option(argv: [str], name: str) -> str {
+    let mut i = 0
+    while i + 1 < len(argv) {
+        if argv[i] == name { return argv[i + 1] }
+        i = i + 1
+    }
+    return ""
+}
+
+@capabilities(all)
+fn app_has(argv: [str], name: str) -> bool {
+    for a in argv {
+        if a == name { return true }
+    }
+    return false
+}
+
+// 1 to 65535, else 0.
+@capabilities(all)
+fn app_port(s: str) -> i64 {
+    let n = api_number(s)
+    return if n > 0 and n < 65536 { n } else { 0 }
+}
+
+@capabilities(all)
+fn app_usage() -> i64 {
+    println("Usage: knet [--background | restore | watch <pid>]")
+    println("       knet setup --dir <folder> --host <name or address> --port <n> [--prefix <address/len>]")
+    println("       knet server --dir <folder> [--port <n>] [--practice] [--direct]")
+    return 2
+}
+
+@capabilities(all)
+fn app_server(argv: [str]) -> i64 {
+    let practice = app_has(argv, "--practice")
+    let mut dir = app_option(argv, "--dir")
+    if dir == "" and practice and env_get("LOCALAPPDATA") != "" { dir = env_get("LOCALAPPDATA") + "\\knet\\practice" }
+    if dir == "" { return app_usage() }
+    if env_get("OS") == "Windows_NT" { pump_full_speed() }
+    let parent = app_option(argv, "--parent")
+    let way = app_option(argv, "--way")
+    if way != "" {
+        if not app_way(way) { return app_usage() }
+        spawn app_around_watch(2)
+    } elif app_has(argv, "--direct") {
+        app_around(1)
+        spawn app_around_watch(1)
+    } elif practice {
+        app_around(0)
+        spawn app_around_watch(0)
+    }
+    return server_main(dir, practice, app_port(app_option(argv, "--port")), if parent == "" { 0 } else { api_number(parent) })
+}
+
+// The practice server in front of a tunnel to another VPN, which `knet tunnel`
+// holds: tunnel-<port> or tls-<port> (way_words), with the names asked at the
+// tunnel's own name servers or over TLS. What opens the inner link comes on
+// standard input (way_feed). False: it does not, and there is no way out at all.
+@capabilities(all)
+fn app_way(text: str) -> bool {
+    let how = if text.starts_with("tunnel-") { 1 } elif text.starts_with("tls-") { 2 } else { 0 }
+    let b = mem_new(40)
+    let good = how != 0 and tun_input(call1(sym(open("kernel32.dll"), "GetStdHandle"), -10), b, 34)
+    if good {
+        inner_set(get16(b + 32), b)
+        app_around(2)
+        nslook_way(how)
+    }
+    mem_zero(b, 40)
+    free_bytes(b, 40)
+    return good
+}
+
+// The practice server as the way out for the whole PC: its connections must
+// leave on the real adapter, or they would come back into knet's own (direct 1).
+// Any practice server is told the home's IPv6 range, which it must not reach.
+@capabilities(all)
+fn app_around(direct: i64) {
+    let dest = mem_new(16)
+    let src4 = mem_new(16)
+    let src6 = mem_new(16)
+    let dns = mem_new(128)
+    addr_read("1.1.1.1", dest)
+    if not around_source(dest, src4) { mem_zero(src4, 16) }
+    addr_read("2606:4700:4700::1111", dest)
+    if not around_source(dest, src6) { mem_zero(src6, 16) }
+    server_direct_set(direct, src4, src6, dns, if direct == 1 { around_dns(dns, 8) } else { 0 })
+    free_bytes(dns, 128)
+    free_bytes(src6, 16)
+    free_bytes(src4, 16)
+    free_bytes(dest, 16)
+}
+
+@capabilities(all)
+fn app_around_watch(direct: i64) {
+    while true {
+        sleep(1000)
+        app_around(direct)
+    }
+}
+
+@capabilities(all)
+fn app_setup(argv: [str]) -> i64 {
+    let dir = app_option(argv, "--dir")
+    let host = app_option(argv, "--host")
+    let port = app_port(app_option(argv, "--port"))
+    if dir == "" or host == "" or port == 0 { return app_usage() }
+    let code = server_setup(dir, host, port, app_option(argv, "--prefix"))
+    if code.starts_with("! ") {
+        println(substr(code, 2, len(code)))
+        return 2
+    }
+    println(code)
+    return 0
+}
+
+// The data folder, the program folder, and the test folder when there is one.
+@capabilities(all)
+fn app_folders() {
+    let test = env_get("KNET_TEST")
+    let dir = if test != "" { test } else { win_data_dir() }
+    let exe = core_exe()
+    let mut cut = len(exe) - 1
+    while cut > 0 and byte_at_raw(exe, cut) != 92 { cut = cut - 1 }
+    cfg_init(dir, substr(exe, 0, cut), test)
+}
+
+// byte_at counts characters; a folder name may hold letters of two bytes.
+@capabilities(all)
+fn byte_at_raw(s: str, i: i64) -> i64 { return get8(str_to_ptr(s) + i) }
+
+// The lock name; every test folder has its own.
+@capabilities(all)
+fn app_name(test: str) -> str {
+    if test == "" { return "knet" }
+    let mut h = 7
+    for i in 0..len(test) {
+        h = (h * 31 + byte_at(test, i)) & 1099511627775
+    }
+    return "knet-test-" + to_string(h)
+}
+
+// --- the window --------------------------------------------------------------
+// It is this program once more, `knet window <port> <code>`, in a process of its own: nothing
+// that goes wrong in it can touch the tunnel. There is one. For the main thread only.
+
+// Shows the window that is there, or opens it.
+@capabilities(all)
+fn app_open_window(srv: i64) {
+    let process = g_get(92)
+    if process != 0 and not win_wait(process, 0) {
+        let there = win_window_of(g_get(94), "knet-window")
+        if there != 0 {
+            win_window_front(there)
+            if g_get(97) == 0 { g_set(97, mem_ms()) }
+            return
+        }
+        // on its way: a double click asks three times
+        if mem_ms() - g_get(95) < 20000 { return }
+        win_end(process)
+    }
+    g_set(96, 0)
+    app_new_window(srv)
+}
+
+@capabilities(all)
+fn app_new_window(srv: i64) {
+    g_set(97, 0)
+    let mut program = core_exe()
+    if cfg_testing() {
+        // 1: the window too. Else a program that is started in its place, or none
+        let other = env_get("KNET_TEST_WINDOW")
+        cfg_write_file(cfg_dir() + "\\url.txt", if other == "" { http_url(srv) } else { http_key_url(srv) })
+        if other == "" { return }
+        if other != "1" { program = other }
+    }
+    // it is the user who asked for it, so it may come to the front
+    win_window_let()
+    let window = win_start_as(program, ["window", to_string(http_port(srv)), http_new_code(srv)], 1)
+    win_close(g_get(92))
+    g_set(92, window.handle)
+    g_set(94, window.pid)
+    g_set(95, mem_ms())
+    if window.handle == 0 { app_no_window("Windows did not start it.") }
+}
+
+@capabilities(all)
+fn app_no_window(why: str) {
+    event_add(3, "The window could not be opened. " + why)
+    if not cfg_testing() { spawn win_say("knet", "The window of knet could not be opened. " + why + "\n\nWhat knet does goes on. You can turn it off with its icon at the clock.") }
+}
+
+// Once a second. True: it was there and is closed.
+@capabilities(all)
+fn app_window_closed(srv: i64) -> bool {
+    let process = g_get(92)
+    // One that works asks for the state every second. It was brought to the front and asks
+    // for nothing: it hangs.
+    let front = g_get(97)
+    if process != 0 and front != 0 and mem_ms() - front > 4000 {
+        g_set(97, 0)
+        if g_get(23) < front {
+            win_end(process)
+            app_new_window(srv)
+            return false
+        }
+    }
+    if process == 0 or not win_wait(process, 0) { return false }
+    let code = win_exit_code(process)
+    win_close(process)
+    g_set(92, 0)
+    // 1: ended in the Task Manager
+    if code == 0 or code == 1 { return true }
+    if code == 2 {
+        app_no_window("Its files are damaged. Install knet again.")
+        return true
+    }
+    if code == 3 {
+        app_no_window("Windows has no room for it now. Close some programs and open knet again.")
+        return true
+    }
+    // a fault in it: opened again, but not for ever
+    if mem_ms() - g_get(95) > 60000 { g_set(96, 0) }
+    if g_get(96) >= 2 {
+        app_no_window("It stopped three times. Restart the PC and open knet again.")
+        return true
+    }
+    g_add(96, 1)
+    event_add(2, "The window had a fault and was opened again.")
+    app_new_window(srv)
+    return false
+}
+
+@capabilities(all)
+fn app_close_window() {
+    let process = g_get(92)
+    if process == 0 { return }
+    let there = win_window_of(g_get(94), "knet-window")
+    if there != 0 { win_window_close(there) }
+    if not win_wait(process, 5000) { win_end(process) }
+    win_close(process)
+    g_set(92, 0)
+}
+
+// Asks the knet that is running to open its window. No key comes back, so
+// whoever can read run.json gets nothing with it. -1: it was just quitting, and
+// now this one is the only knet.
+@capabilities(all)
+fn app_second(name: str) -> i64 {
+    let lo = mem_new(16)
+    addr_read("127.0.0.1", lo)
+    let buf = mem_new(512)
+    // to quit takes it up to half a minute
+    let until = mem_ms() + 40000
+    let mut done = false
+    let mut free = false
+    // it may only just have started and not have written run.json yet
+    while not done and mem_ms() < until {
+        free = win_only_one(name)
+        if free { break }
+        let d = json_read(cfg_read_file(cfg_dir() + "\\run.json"))
+        if d != 0 {
+            let port = api_int(d, "port")
+            let wake = api_text(d, "wake", 128)
+            let fd = if port > 0 and port < 65536 { kryos_tcp_connect_addr(lo, port, 0, 2000) } else { -1 }
+            if fd >= 0 {
+                win_window_let()
+                let host = "127.0.0.1:" + to_string(port)
+                app_send(fd, "POST /api/wake HTTP/1.1\r\nHost: " + host + "\r\nX-Knet-Wake: " + wake + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                let mut have = 0
+                while have < 12 {
+                    let n = kryos_tcp_recv_within(fd, buf + have, 511 - have, 3000)
+                    if n <= 0 { break }
+                    have = have + n
+                }
+                tcp_close(fd)
+                done = have >= 12 and buf_to_str(buf, 12) == "HTTP/1.1 200"
+            }
+            json_done(d)
+        }
+        if not done { sleep(100) }
+    }
+    free_bytes(buf, 512)
+    free_bytes(lo, 16)
+    if free { return -1 }
+    if done { return 0 }
+    println("knet is already running but does not answer. Close it in the tray or restart the PC.")
+    return 1
+}
+
+@capabilities(all)
+fn app_send(fd: i64, text: str) {
+    kryos_tcp_send(fd, str_to_ptr(text), len(text))
+}
+
+// --- the program -------------------------------------------------------------
+
+@capabilities(all)
+fn app_trackers() {
+    let fresh = cfg_dir() + "\\trackers.txt"
+    let path = if file_exists(fresh) == 1 { fresh } else { cfg_program() + "\\trackers.txt" }
+    if file_exists(path) == 1 and trackers_load(path) < 0 { event_add(3, "The tracker list could not be read.") }
+    trackers_on(cfg_num(28) != 0)
+}
+
+// Without a console of our own there is nothing to show; give up the one
+// Windows made for us when the program was started by a click.
+@capabilities(all)
+fn app_hide_console() {
+    let list = mem_new(16)
+    if (call2(win_fn(113, "kernel32.dll", "GetConsoleProcessList"), list, 4) & 4294967295) == 1 { call0(win_fn(114, "kernel32.dll", "FreeConsole")) }
+    free_bytes(list, 16)
+}
+
+@capabilities(all)
+fn app_tray_words() -> [str] {
+    let on = core_switched_on()
+    let free = cfg_free(core_row())
+    let new = if free { "New address" } else { "New addresses" }
+    let can = if free { core_can_move() } else { core_status() == 2 }
+    return ["Open knet", if on { "Turn off" } else { "Turn on" }, if can { new } else { "!" + new }, "-", "Quit"]
+}
+
+@capabilities(all)
+fn app_tray_tip() -> str {
+    let status = core_status()
+    let left = link_trial()
+    let paused = comfort_pause_left()
+    let mut tip = "knet: " + if paused > 0 { "paused, on again in " + to_string((paused + 59) / 60) + " min" } else { core_status_word(status) }
+    if status == 2 and cfg_free(core_row()) { tip = tip + ", " + core_name(core_row()) }
+    if left > 0 {
+        tip = tip + ", goes off again in " + to_string(left) + " s unless you choose Keep"
+    } elif core_wanted() and status >= 3 and g_get(25) == 0 {
+        tip = tip + ", still trying"
+    }
+    return tip
+}
+
+// It may take a moment, and the tray must not wait.
+@capabilities(all)
+fn app_new_address() {
+    let says = core_new_address()
+    if says != "" { event_add(3, says) }
+}
+
+@capabilities(all)
+fn app_run(background: bool) -> i64 {
+    app_folders()
+    let test = env_get("KNET_TEST")
+    if not win_only_one(app_name(test)) {
+        if background { return 0 }
+        let r = app_second(app_name(test))
+        if r >= 0 { return r }
+    }
+    if test == "" { app_hide_console() }
+    win_sharp()
+    pump_full_speed()
+    // left by a run that was ended hard
+    core_proxy_back()
+    comfort_sweep()
+    cfg_load()
+    free_open(cfg_dir())
+    free_allow(cfg_num(22) != 0)
+    // "the fastest" is to be somewhere else than at home
+    free_home(win_region())
+    app_trackers()
+    core_apply_live()
+    api_startup()
+    let fake = env_get("KNET_HELPER")
+    if test != "" and fake != "" { link_dry(fake) }
+    if test != "" { link_patience(api_number(env_get("KNET_PATIENCE"))) }
+    // tests: the service's loop, dry, instead of a helper
+    if test != "" and env_get("KNET_SERVICE_DRY") == "1" { link_dry_service(service_own_sid(), cfg_test_key("Service")) }
+
+    let srv = http_open()
+    if srv == 0 {
+        println("knet could not start: Windows gives it no place to listen for its own window.")
+        return 1
+    }
+    let wake = http_secret(32)
+    http_set_wake(srv, wake)
+    let w = json_new()
+    json_obj(w)
+    json_knum(w, "port", http_port(srv))
+    json_kstr(w, "wake", wake)
+    json_obj_end(w)
+    cfg_write_file(cfg_dir() + "\\run.json", json_take(w))
+    event_add(1, "knet started.")
+    let paused = comfort_was_paused()
+    core_start()
+    spawn comfort_run()
+    spawn nets_run(paused)
+    spawn http_run(srv, api_handle)
+    // not after a trial that ran out: then only the user's click turns it on
+    if cfg_num(12) != 0 and cfg_num(30) == 0 and not paused { core_want(true) }
+    if cfg_testing() or not background { app_open_window(srv) }
+
+    let title = "knet " + app_name(test)
+    let hwnd = kryos_msgwin_open(str_to_ptr(title), len(title))
+    let icon = cfg_program() + "\\knet.ico"
+    let mut tray = 0
+    let message = mem_new(24)
+    let mut looked = 0
+    let mut shown = ""
+    let mut told = -100000
+    let mut unseen = false
+    while g_get(90) == 0 {
+        let got = if hwnd > 0 { kryos_msgwin_next(hwnd, message, 200) } else { 0 }
+        if hwnd <= 0 { sleep(200) }
+        if got == -1 { break }
+        if got == 1 {
+            let what = read_i64(message)
+            let value = read_i64(message + 8)
+            // WM_ENDSESSION: sign-out or shutdown. The question before it (17) may
+            // still be answered no, so it changes nothing. When Windows ends us before
+            // the proxy is back, the watch process or the next sign-in does it.
+            if what == 22 and value != 0 {
+                core_sign_out()
+                comfort_close()
+            }
+            // WM_POWERBROADCAST: awake again
+            if what == 536 and (value == 7 or value == 18) {
+                free_nudge()
+                g_add(7, 1)
+            }
+            let event = win_tray_event(what, read_i64(message + 16))
+            if event == 1 { app_open_window(srv) }
+            if event == 2 {
+                let chosen = win_tray_menu(hwnd, app_tray_words())
+                if chosen == 0 { app_open_window(srv) }
+                if chosen == 1 {
+                    // The first time the window asks whose servers may be used: knet says what is
+                    // missing (it uses nobody's servers for that), and the window comes to the front.
+                    let on = core_switched_on()
+                    let unasked = not on and core_unasked_now() != ""
+                    if on { core_want(false) } else { core_turn_on() }
+                    if unasked { app_open_window(srv) }
+                }
+                if chosen == 2 { spawn app_new_address() }
+                if chosen == 4 { break }
+            }
+        }
+        // another knet.exe was started
+        if g_get(93) == 1 {
+            g_set(93, 0)
+            app_open_window(srv)
+        }
+        if mem_ms() - looked < 1000 { continue }
+        looked = mem_ms()
+        if hwnd > 0 and not cfg_testing() {
+            let tip = app_tray_tip()
+            let again = mem_ms() - told > 10000
+            if tip != shown or again {
+                told = mem_ms()
+                // an Explorer that has not begun yet takes none
+                if tray == 0 { tray = win_tray_new(hwnd, tip, if file_exists(icon) == 1 { icon } else { "" }) }
+                elif tip != shown or not win_tray_there(tray) { win_tray_tip(tray, tip) }
+                shown = tip
+            }
+        }
+        if app_window_closed(srv) { unseen = true }
+        // one that was opened again counts anew
+        if g_get(92) != 0 { unseen = false }
+        if unseen and not core_wanted() and g_get(57) == 0 and cfg_num(13) == 0 { break }
+        if core_wanted() { unseen = false }
+    }
+
+    // whoever asks for the window from now on is told no (http_wake) and waits
+    g_set(90, 1)
+    core_end(20000)
+    comfort_close()
+    // the answer to "quit" leaves before the server stops
+    sleep(200)
+    http_stop(srv)
+    win_tray_remove(tray)
+    cfg_delete(cfg_dir() + "\\run.json")
+    // nothing in it works any more
+    app_close_window()
+    return 0
+}
+
+@capabilities(all)
+fn app_main(argv: [str]) -> i64 {
+    let command = if len(argv) > 0 { argv[0] } else { "" }
+    if command == "server" { return app_server(argv) }
+    if command == "setup" { return app_setup(argv) }
+    if env_get("OS") != "Windows_NT" { return app_usage() }
+    if command == "helper" {
+        if len(argv) != 3 { return app_usage() }
+        return helper_main(argv[1], argv[2])
+    }
+    // the helper as a Windows service (service.kry)
+    if command == "service" {
+        if len(argv) != 2 { return app_usage() }
+        return service_main(argv[1])
+    }
+    if command == "service-dry" {
+        if len(argv) != 4 { return app_usage() }
+        return service_dry_main(argv[1], argv[2], argv[3], cfg_test_key("Service"))
+    }
+    if command == "service-install" {
+        if len(argv) != 2 { return app_usage() }
+        return service_install_main(argv[1])
+    }
+    if command == "service-remove" {
+        if len(argv) != 1 { return app_usage() }
+        return service_remove_main()
+    }
+    if command == "part" {
+        if len(argv) != 3 { return app_usage() }
+        return helper_part_main(argv[1], argv[2])
+    }
+    if command == "pump" {
+        let mut rest = [""]
+        pop(rest)
+        let mut i = 1
+        while i < len(argv) {
+            rest = push(rest, argv[i])
+            i = i + 1
+        }
+        return pump_main(rest)
+    }
+    if command == "tunnel" {
+        let mut rest = [""]
+        pop(rest)
+        let mut i = 1
+        while i < len(argv) {
+            rest = push(rest, argv[i])
+            i = i + 1
+        }
+        return tunnel_main(rest)
+    }
+    // the window of a knet that runs, started by that
+    if command == "window" {
+        let port = if len(argv) == 3 { app_port(argv[1]) } else { 0 }
+        if port == 0 { return app_usage() }
+        app_folders()
+        if not cfg_testing() { app_hide_console() }
+        win_sharp()
+        return wd_run(port, argv[2])
+    }
+    if command == "watch" {
+        let pid = if len(argv) == 2 { api_number(argv[1]) } else { -1 }
+        if pid <= 0 { return app_usage() }
+        app_folders()
+        core_watch(pid)
+        return 0
+    }
+    if command == "restore" {
+        app_folders()
+        comfort_sweep()
+        return if core_proxy_back() < 0 { 1 } else { 0 }
+    }
+    if command != "" and command != "--background" { return app_usage() }
+    return app_run(command == "--background")
+}
+
+@capabilities(all)
+fn main() {
+    // the first word is the program itself
+    let all = args()
+    let mut words = [""]
+    pop(words)
+    let mut i = 1
+    while i < len(all) {
+        words = push(words, all[i])
+        i = i + 1
+    }
+    let code = app_main(words)
+    exit(code)
+}

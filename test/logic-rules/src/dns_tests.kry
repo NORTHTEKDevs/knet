@@ -1,0 +1,665 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use dns
+use check
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_time_now_millis() -> i64
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+}
+
+// --- building messages -------------------------------------------------------------
+
+@capabilities(ffi)
+fn put_hex(buf: i64, hex: str) -> i64 {
+    let t = hex.replace(" ", "")
+    let n = len(t) / 2
+    if not hex_to(t, buf, n) { return -1 }
+    return n
+}
+
+// A name in wire form, without the final zero. Returns the new offset.
+@capabilities(ffi)
+fn put_labels(buf: i64, at: i64, name: str) -> i64 {
+    let mut o = at
+    for label in name.split(".") {
+        put8(buf + o, len(label))
+        let mut i = 0
+        while i < len(label) {
+            put8(buf + o + 1 + i, byte_at(label, i))
+            i = i + 1
+        }
+        o = o + 1 + len(label)
+    }
+    return o
+}
+
+@capabilities(ffi)
+fn put_header(buf: i64, id: i64, flags: i64, qd: i64, an: i64, ns: i64, ar: i64) -> i64 {
+    put16(buf, id)
+    put16(buf + 2, flags)
+    put16(buf + 4, qd)
+    put16(buf + 6, an)
+    put16(buf + 8, ns)
+    put16(buf + 10, ar)
+    return 12
+}
+
+@capabilities(ffi)
+fn put_question(buf: i64, at: i64, name: str, kind: i64) -> i64 {
+    let mut o = put_labels(buf, at, name)
+    put8(buf + o, 0)
+    put16(buf + o + 1, kind)
+    put16(buf + o + 3, 1)
+    return o + 5
+}
+
+@capabilities(ffi)
+fn put_record(buf: i64, at: i64, owner: str, kind: i64, ttl: i64, rdlen: i64) -> i64 {
+    let o = put_labels(buf, at, owner)
+    put8(buf + o, 0)
+    put16(buf + o + 1, kind)
+    put16(buf + o + 3, 1)
+    put32(buf + o + 5, ttl)
+    put16(buf + o + 9, rdlen)
+    return o + 11
+}
+
+@capabilities(ffi)
+fn put_cname(buf: i64, at: i64, owner: str, target: str, ttl: i64) -> i64 {
+    let o = put_record(buf, at, owner, 5, ttl, len(target) + 2)
+    let end = put_labels(buf, o, target)
+    put8(buf + end, 0)
+    return end + 1
+}
+
+@capabilities(ffi)
+fn put_a(buf: i64, at: i64, owner: str, ip: i64, ttl: i64) -> i64 {
+    let o = put_record(buf, at, owner, 1, ttl, 4)
+    put32(buf + o, ip)
+    return o + 4
+}
+
+@capabilities(ffi)
+fn mapped(a: i64, ip: i64) -> i64 {
+    mem_zero(a, 16)
+    put16(a + 10, 65535)
+    put32(a + 12, ip)
+    return a
+}
+
+fn kind_of(q: i64, n: i64) -> i64 {
+    let (name, kind) = dns_question(q, n)
+    return kind
+}
+
+fn name_of_q(q: i64, n: i64) -> str {
+    let (name, kind) = dns_question(q, n)
+    return name
+}
+
+// --- real answers --------------------------------------------------------------------
+
+@capabilities(ffi, fs:read)
+fn test_real() {
+    let lines = file_read("data/answers.txt").split("\n")
+    let q = alloc(4096)
+    let a = alloc(4096)
+    let out = alloc(4096)
+    let ip = alloc(16)
+    let mut seen = 0
+    let mut learned = 0
+    let mut cached = 0
+    for line in lines {
+        let parts = line.trim().split(" ")
+        if len(parts) == 3 {
+            seen = seen + 1
+            let n = put_hex(q, parts[0])
+            let m = put_hex(a, parts[1])
+            let (name, kind) = dns_question(q, n)
+            check("real question {seen}", kind > 0 and len(name) > 0 and name == to_lower(name))
+            if parts[2] != "-" {
+                dns_learn(a, m, false)
+                for h in parts[2].split(",") {
+                    hex_to(h, ip, 16)
+                    check("learned {name}", dns_name_of(ip) == name)
+                    learned = learned + 1
+                }
+                check("has6 of {name} {kind}", dns_has6(a, m) == (kind == 28))
+            }
+            dns_cache_put(q, n, a, m, 1000)
+            let got = dns_cache_get(q, n, out, 4096, 1000)
+            let truncated = (get8(a + 2) & 2) != 0
+            if truncated {
+                check("a cut answer is not kept", got == 0)
+            } else {
+                cached = cached + 1
+                check("cached {name} {kind}", got == m)
+                // other id, other spelling
+                put16(q, 48879)
+                let mut i = 13
+                while i < n and get8(q + i) != 0 {
+                    let c = get8(q + i)
+                    if c >= 97 and c <= 122 and i % 2 == 0 { put8(q + i, c - 32) }
+                    i = i + 1
+                }
+                let again = dns_cache_get(q, n, out, 4096, 1002)
+                check("hit for another spelling of {name}", again == m)
+                check("its id", get16(out) == 48879)
+                let mut same = true
+                let mut k = 12
+                while get8(q + k) != 0 {
+                    if get8(out + k) != get8(q + k) { same = false }
+                    k = k + 1
+                }
+                check("its spelling", same)
+                check("too little room", dns_cache_get(q, n, out, m - 1, 1002) == 0)
+                check("gone after an hour", dns_cache_get(q, n, out, 4096, 4601) == 0)
+            }
+        }
+    }
+    println("{seen} real answers, {learned} addresses learned, {cached} kept")
+    check("fixtures read", seen >= 12 and learned >= 10 and cached >= 10)
+}
+
+// --- cache rules ---------------------------------------------------------------------
+
+@capabilities(ffi)
+fn ask(q: i64, id: i64, name: str, kind: i64) -> i64 {
+    put_header(q, id, 256, 1, 0, 0, 0)
+    return put_question(q, 12, name, kind)
+}
+
+@capabilities(ffi)
+fn reply_a(a: i64, id: i64, name: str, ttl1: i64, ttl2: i64) -> i64 {
+    put_header(a, id, 33152, 1, 2, 0, 0)
+    let mut o = put_question(a, 12, name, 1)
+    o = put_a(a, o, name, 167772161, ttl1)
+    return put_a(a, o, name, 167772162, ttl2)
+}
+
+// The TTL of the first record of an answer made by reply_a.
+@capabilities(ffi)
+fn first_ttl(out: i64, name: str) -> i64 {
+    let q_end = 12 + len(name) + 2 + 4
+    return get32(out + q_end + len(name) + 2 + 4)
+}
+
+@capabilities(ffi)
+fn test_cache() {
+    let q = alloc(512)
+    let q2 = alloc(512)
+    let a = alloc(512)
+    let out = alloc(512)
+    let n = ask(q, 7, "ttl.test", 1)
+    let m = reply_a(a, 7, "ttl.test", 300, 40)
+    dns_cache_put(q, n, a, m, 100)
+    check("kept", dns_cache_get(q, n, out, 512, 100) == m)
+    check("ttl is never more than what is left", first_ttl(out, "ttl.test") == 40)
+    check("ttl counts down", dns_cache_get(q, n, out, 512, 130) == m and first_ttl(out, "ttl.test") == 10)
+    check("smallest ttl ends it", dns_cache_get(q, n, out, 512, 139) == m and dns_cache_get(q, n, out, 512, 140) == 0)
+
+    let n3 = ask(q, 7, "short.test", 1)
+    let m3 = reply_a(a, 7, "short.test", 0, 1)
+    dns_cache_put(q, n3, a, m3, 100)
+    check("at least 5 seconds", dns_cache_get(q, n3, out, 512, 104) == m3 and dns_cache_get(q, n3, out, 512, 105) == 0)
+    let n4 = ask(q, 7, "long.test", 1)
+    let m4 = reply_a(a, 7, "long.test", 86400, 86400)
+    dns_cache_put(q, n4, a, m4, 100)
+    check("at most an hour", dns_cache_get(q, n4, out, 512, 3699) == m4 and dns_cache_get(q, n4, out, 512, 3700) == 0)
+
+    let n5 = ask(q, 9, "mix.test", 1)
+    let m5 = reply_a(a, 9, "mix.test", 60, 60)
+    dns_cache_put(q, n5, a, m5, 100)
+    let n6 = ask(q2, 9, "mix.test", 28)
+    check("another type", dns_cache_get(q2, n6, out, 512, 100) == 0)
+    let n7 = ask(q2, 9, "mix.tesu", 1)
+    check("another name", dns_cache_get(q2, n7, out, 512, 100) == 0)
+    let n8 = ask(q2, 9, "mi.xtest", 1)
+    check("same letters, other labels", dns_cache_get(q2, n8, out, 512, 100) == 0)
+    let n9 = ask(q2, 9, "mix.test", 1)
+    put16(q2 + 2, 0)
+    check("other flags", dns_cache_get(q2, n9, out, 512, 100) == 0)
+    // types 65 and 97 differ only as upper and lower case letters do
+    let n10 = ask(q, 1, "type.test", 65)
+    put_header(a, 1, 33152, 1, 1, 0, 0)
+    let mut o = put_question(a, 12, "type.test", 65)
+    o = put_record(a, o, "type.test", 65, 60, 0)
+    dns_cache_put(q, n10, a, o, 100)
+    check("type 65 kept", dns_cache_get(q, n10, out, 512, 100) == o)
+    let n11 = ask(q2, 1, "type.test", 97)
+    check("type 97 is not type 65", dns_cache_get(q2, n11, out, 512, 100) == 0)
+
+    let n12 = ask(q, 3, "bad.test", 1)
+    let m12 = reply_a(a, 4, "bad.test", 60, 60)
+    dns_cache_put(q, n12, a, m12, 100)
+    check("wrong id is not kept", dns_cache_get(q, n12, out, 512, 100) == 0)
+    let m13 = reply_a(a, 3, "bae.test", 60, 60)
+    dns_cache_put(q, n12, a, m13, 100)
+    check("answer to another question is not kept", dns_cache_get(q, n12, out, 512, 100) == 0)
+    let m14 = reply_a(a, 3, "bad.test", 60, 60)
+    put16(a + 2, 33154)
+    dns_cache_put(q, n12, a, m14, 100)
+    check("a failure is not kept", dns_cache_get(q, n12, out, 512, 100) == 0)
+
+    // "there is none" needs an SOA to be kept
+    let n15 = ask(q, 5, "none.test", 1)
+    put_header(a, 5, 33155, 1, 0, 0, 0)
+    let o15 = put_question(a, 12, "none.test", 1)
+    dns_cache_put(q, n15, a, o15, 100)
+    check("no SOA, not kept", dns_cache_get(q, n15, out, 512, 100) == 0)
+    put_header(a, 5, 33155, 1, 0, 1, 0)
+    let mut s = put_question(a, 12, "none.test", 1)
+    s = put_record(a, s, "test", 6, 900, 22)
+    mem_zero(a + s, 22)
+    put32(a + s + 18, 30)
+    dns_cache_put(q, n15, a, s + 22, 100)
+    check("kept as long as the SOA says", dns_cache_get(q, n15, out, 512, 129) == s + 22 and dns_cache_get(q, n15, out, 512, 130) == 0)
+
+    // a query with a cookie is never answered from the cache
+    let n16 = ask(q, 6, "cookie.test", 1)
+    put16(q + 10, 1)
+    put8(q + n16, 0)
+    put16(q + n16 + 1, 41)
+    put16(q + n16 + 3, 1232)
+    put32(q + n16 + 5, 0)
+    put16(q + n16 + 9, 12)
+    put16(q + n16 + 11, 10)
+    put16(q + n16 + 13, 8)
+    mem_zero(q + n16 + 15, 8)
+    let m16 = reply_a(a, 6, "cookie.test", 60, 60)
+    dns_cache_put(q, n16 + 23, a, m16, 100)
+    check("cookie query not cached", dns_cache_get(q, n16 + 23, out, 512, 100) == 0 and kind_of(q, n16 + 23) == 1)
+
+    // many names: bounded, the newest still there
+    let mut i = 0
+    while i < 3000 {
+        let nn = ask(q, 2, "n{i}.many.test", 1)
+        let mm = reply_a(a, 2, "n{i}.many.test", 300, 300)
+        dns_cache_put(q, nn, a, mm, 200)
+        i = i + 1
+    }
+    let last = ask(q, 2, "n2999.many.test", 1)
+    check("the newest of 3000 is kept", dns_cache_get(q, last, out, 512, 200) > 0)
+    let mut held = 0
+    i = 0
+    while i < 3000 {
+        let nn = ask(q, 2, "n{i}.many.test", 1)
+        let got = dns_cache_get(q, nn, out, 512, 200)
+        if got > 0 {
+            held = held + 1
+            if get8(out + 13) != 110 { check("an entry of another name", false) }
+        }
+        i = i + 1
+    }
+    check("at most 1024 held ({held})", held <= 1024 and held > 700)
+}
+
+// --- small answers and queries ------------------------------------------------------
+
+@capabilities(ffi)
+fn test_make() {
+    let q = alloc(512)
+    let out = alloc(512)
+    let n = dns_query(q, "WWW.Example.com.", 1)
+    let (name, kind) = dns_question(q, n)
+    check("query reads back", n == 33 and name == "www.example.com" and kind == 1)
+    let first = get16(q)
+    dns_query(q, "a.b", 28)
+    check("ids differ", get16(q) != first)
+    let mut label63 = ""
+    while len(label63) < 63 { label63 = label63 + "a" }
+    let long = label63 + "." + label63 + "." + label63 + "." + substr(label63, 0, 61)
+    check("253 bytes fit", len(long) == 253 and dns_query(q, long, 1) == 271 and name_of_q(q, 271) == long)
+    check("254 do not", dns_query(q, long + "a", 1) == -1)
+    check("bad names refused", dns_query(q, "", 1) == -1 and dns_query(q, "a..b", 1) == -1 and dns_query(q, ".a", 1) == -1 and dns_query(q, label63 + "a.com", 1) == -1 and dns_query(q, "a b.com", 1) == -1 and dns_query(q, "a.com", 0) == -1 and dns_query(q, "a.com", 65536) == -1)
+
+    let n2 = dns_query(q, "ads.test", 1)
+    let b = dns_blocked(q, n2, out)
+    check("blocked A", b == n2 + 16 and get16(out) == get16(q) and get16(out + 2) == 33152 and get16(out + 6) == 1 and get16(out + n2 + 2) == 1 and get32(out + n2 + 6) == 60 and get16(out + n2 + 10) == 4 and get32(out + n2 + 12) == 0)
+    let ip = alloc(16)
+    mapped(ip, 0)
+    dns_learn(out, b, false)
+    check("0.0.0.0 is not learned", dns_name_of(ip) == "")
+    let n3 = dns_query(q, "ads.test", 28)
+    let b3 = dns_blocked(q, n3, out)
+    check("blocked AAAA", b3 == n3 + 28 and get16(out + n3 + 2) == 28 and get16(out + n3 + 10) == 16 and read_i64(out + n3 + 12) == 0 and read_i64(out + n3 + 20) == 0 and not dns_has6(out, b3))
+    let n4 = dns_query(q, "ads.test", 15)
+    check("blocked other type: empty", dns_blocked(q, n4, out) == n4 and get16(out + 6) == 0)
+    let f = dns_failed(q, n4, out)
+    check("failed", f == n4 and (get16(out + 2) & 32783) == 32770 and get16(out + 4) == 1)
+    check("no failure reply to a response", dns_failed(out, f, q) == 0 and dns_blocked(out, f, q) == 0)
+    let n5 = dns_query(q, "ads.test", 1)
+    put16(q + 4, 2)
+    check("two questions: header only", dns_question_is_none(q, n5) and dns_failed(q, n5, out) == 12 and get16(out + 4) == 0 and (get16(out + 2) & 15) == 2)
+    check("under 12 bytes: nothing", dns_failed(q, 11, out) == 0)
+    let n6 = dns_query(q, "v.test", 1)
+    let mut o = put_a(q, n6, "v.test", 167772161, 60)
+    put16(q + 2, 33152)
+    put16(q + 6, 1)
+    let e = dns_only6(q, o, out)
+    check("only6", e == n6 and get16(out + 2) == 33152 and get16(out + 4) == 1 and get16(out + 6) == 0 and get16(out + 10) == 0 and get16(out) == get16(q))
+}
+
+fn dns_question_is_none(q: i64, n: i64) -> bool {
+    let (name, kind) = dns_question(q, n)
+    return name == "" and kind == 0
+}
+
+// --- broken messages ------------------------------------------------------------------
+
+@capabilities(ffi)
+fn bad(label: str, q: i64, hex: str) {
+    let n = put_hex(q, hex)
+    check("refused: {label}", n > 0 and dns_question_is_none(q, n))
+}
+
+@capabilities(ffi)
+fn test_broken() {
+    let q = alloc(1024)
+    // id 0001, RD, one question
+    let h = "000101000001000000000000"
+    check("the good one is good", kind_of(q, put_hex(q, h + "01610000010001")) == 1)
+    bad("pointer to itself", q, h + "c00c00010001")
+    bad("pointer forward", q, h + "c01000010001016100")
+    bad("pointer into the header", q, h + "c00000010001")
+    bad("pointer outside", q, h + "ffff00010001")
+    bad("pointer cut in half", q, h + "0161c0")
+    bad("label back into itself", q, h + "0161c00c00010001")
+    bad("label 64", q, h + "40610000010001")
+    bad("reserved label type", q, h + "80610000010001")
+    bad("name runs off", q, h + "3f6100")
+    bad("no type", q, h + "01610000")
+    bad("class 3", q, h + "01610000010003")
+    bad("type 0", q, h + "01610000000001")
+    bad("dot inside a label", q, h + "03612e620000010001")
+    bad("zero byte inside a label", q, h + "01000000010001")
+    bad("no questions", q, "000101000000000000000000")
+    bad("two questions", q, "000101000002000000000000" + "0161000001000101610000010001")
+    bad("answers promised, none there", q, "000101000001006400000000" + "01610000010001")
+    bad("additional promised, none there", q, "00010100000100000000ffff" + "01610000010001")
+    bad("record longer than the message", q, "000101000001000000000001" + "01610000010001" + "0000290200000000000fff00")
+    bad("a response is not a question", q, "000181800001000000000000" + "01610000010001")
+    bad("opcode 2", q, "000111000001000000000000" + "01610000010001")
+    check("shorter than a header", dns_question_is_none(q, 11) and dns_question_is_none(q, 0) and dns_question_is_none(q, -1) and dns_question_is_none(q, 70000))
+
+    // a name of 255 wire bytes is the longest; 256 is refused
+    let mut o = put_hex(q, h)
+    let mut i = 0
+    while i < 127 {
+        put8(q + o, 1)
+        put8(q + o + 1, 97)
+        o = o + 2
+        i = i + 1
+    }
+    put_hex(q + o, "0000010001")
+    let (name, kind) = dns_question(q, o + 5)
+    check("127 labels fit", kind == 1 and len(name) == 253)
+    put_hex(q + o, "0161" + "0000010001")
+    check("128 labels do not", dns_question_is_none(q, o + 7))
+}
+
+// --- learning ------------------------------------------------------------------------
+
+// One answer: this name has this address.
+@capabilities(ffi)
+fn learn_one(a: i64, name: str, v4: i64, home: bool) {
+    put_header(a, 1, 33152, 1, 1, 0, 0)
+    let o = put_question(a, 12, name, 1)
+    dns_learn(a, put_a(a, o, name, v4, 60), home)
+}
+
+@capabilities(ffi)
+fn test_learn() {
+    let a = alloc(2048)
+    let ip = alloc(16)
+    // the chain is listed backwards, plus records that are not part of it
+    put_header(a, 1, 33152, 1, 4, 0, 1)
+    let mut o = put_question(a, 12, "Shop.Test", 1)
+    o = put_a(a, o, "edge.cdn.test", 3232235777, 60)
+    o = put_cname(a, o, "Mid.cdn.test", "Edge.CDN.test", 60)
+    o = put_cname(a, o, "shop.test", "mid.cdn.test", 60)
+    o = put_a(a, o, "other.test", 3232235778, 60)
+    o = put_a(a, o, "shop.test", 3232235779, 60)
+    dns_learn(a, o, false)
+    check("through the chain", dns_name_of(mapped(ip, 3232235777)) == "shop.test")
+    check("an unrelated owner is not learned", dns_name_of(mapped(ip, 3232235778)) == "")
+    check("additional records are not learned", dns_name_of(mapped(ip, 3232235779)) == "")
+    check("never seen", dns_name_of(mapped(ip, 1)) == "")
+
+    // two CNAMEs pointing at each other end
+    put_header(a, 1, 33152, 1, 3, 0, 0)
+    o = put_question(a, 12, "x.test", 1)
+    o = put_cname(a, o, "x.test", "y.test", 60)
+    o = put_cname(a, o, "y.test", "x.test", 60)
+    o = put_a(a, o, "y.test", 3232235780, 60)
+    dns_learn(a, o, false)
+    check("a CNAME circle ends", dns_name_of(mapped(ip, 3232235780)) == "x.test")
+
+    put_header(a, 1, 33152, 1, 1, 0, 0)
+    o = put_question(a, 12, "newer.test", 1)
+    o = put_a(a, o, "newer.test", 3232235777, 60)
+    dns_learn(a, o, false)
+    check("the last one asked wins", dns_name_of(mapped(ip, 3232235777)) == "newer.test")
+
+    // sites that share an address: all of them are known, the newest first
+    check("and the others are not forgotten", dns_names_of(mapped(ip, 3232235777)).join(" ") == "newer.test shop.test")
+    learn_one(a, "shop.test", 3232235777, true)
+    check("asked again it is the newest, once", dns_names_of(mapped(ip, 3232235777)).join(" ") == "shop.test newer.test")
+    for name in ["h1.test", "h2.test", "h3.test", "h4.test", "h5.test"] { learn_one(a, name, 3232235777, true) }
+    let left = dns_names_of(mapped(ip, 3232235777))
+    check("four at most, and one asked through the tunnel outlives those asked at home", len(left) == 4 and left[0] == "h5.test" and left[3] == "newer.test")
+    for name in ["t1.test", "t2.test", "t3.test", "t4.test", "h6.test"] { learn_one(a, name, 3232235777, name == "h6.test") }
+    check("the oldest goes when all were asked there", dns_names_of(mapped(ip, 3232235777)).join(" ") == "h6.test t4.test t3.test t2.test")
+    check("none for one never seen", len(dns_names_of(mapped(ip, 1))) == 0)
+
+    put_header(a, 1, 256, 1, 1, 0, 0)
+    o = put_question(a, 12, "query.test", 1)
+    o = put_a(a, o, "query.test", 3232235781, 60)
+    dns_learn(a, o, false)
+    check("a query teaches nothing", dns_name_of(mapped(ip, 3232235781)) == "")
+    put_header(a, 1, 33152, 1, 2, 0, 0)
+    o = put_question(a, 12, "cut.test", 1)
+    o = put_a(a, o, "cut.test", 3232235782, 60)
+    dns_learn(a, o, false)
+    check("a lying count teaches nothing", dns_name_of(mapped(ip, 3232235782)) == "")
+
+    // 30,000 addresses: the table stays its size and the newest are there
+    put_header(a, 1, 33152, 1, 1, 0, 0)
+    o = put_question(a, 12, "many.test", 1)
+    o = put_a(a, o, "many.test", 0, 60)
+    let mut i = 0
+    while i < 30000 {
+        put32(a + o - 4, 184549376 + i)
+        dns_learn(a, o, false)
+        i = i + 1
+    }
+    let mut held = 0
+    let mut recent = 0
+    i = 0
+    while i < 30000 {
+        if dns_name_of(mapped(ip, 184549376 + i)) == "many.test" {
+            held = held + 1
+            if i >= 29000 { recent = recent + 1 }
+        }
+        i = i + 1
+    }
+    check("bounded ({held} held)", held <= 8192 and held > 7000)
+    check("the newest 1000 are there ({recent})", recent == 1000)
+}
+
+// --- many threads ---------------------------------------------------------------------
+
+// Shared numbers 320..: finished threads, wrong answers.
+@capabilities(ffi)
+fn user(t: i64) {
+    let q = alloc(512)
+    let a = alloc(512)
+    let out = alloc(512)
+    let mut wrong = 0
+    let mut i = 0
+    while i < 3000 {
+        // all threads share these names; thread t owns the id
+        let k = (i * 7 + t) % 40
+        let n = ask(q, t + 1, "s{k}.threads.test", 1)
+        let m = reply_a(a, t + 1, "s{k}.threads.test", 300, 300)
+        dns_cache_put(q, n, a, m, 100)
+        let got = dns_cache_get(q, n, out, 512, 100)
+        if got != m or get16(out) != t + 1 or not mem_same(out + 12, q + 12, n - 12) { wrong = wrong + 1 }
+        dns_learn(a, m, false)
+        let ip = mapped(out, 167772161)
+        if not ends_with(dns_name_of(ip), ".threads.test") { wrong = wrong + 1 }
+        i = i + 1
+    }
+    g_add(321, wrong)
+    g_add(320, 1)
+}
+
+@capabilities(ffi)
+fn test_dns_threads() {
+    let mut t = 0
+    while t < 4 {
+        spawn user(t)
+        t = t + 1
+    }
+    while g_get(320) < 4 { sleep(5) }
+    check("4 threads, never another's answer ({g_get(321)} wrong)", g_get(321) == 0)
+}
+
+// --- random and mutated messages ----------------------------------------------------
+
+@capabilities(ffi)
+fn roll(state: i64, below: i64) -> i64 {
+    let mut x = read_i64(state)
+    x = x ^ (x << 13)
+    x = x ^ ((x >> 7) & 144115188075855871)
+    x = x ^ (x << 17)
+    write_i64(state, x)
+    return ((x >> 16) & 1099511627775) % below
+}
+
+// What the reading functions say about a message, as one text.
+@capabilities(ffi)
+fn says(m: i64, n: i64, out: i64) -> str {
+    let (name, kind) = dns_question(m, n)
+    let b = dns_blocked(m, n, out)
+    let h1 = if b > 0 { hex_of(out, b) } else { "" }
+    let f = dns_failed(m, n, out)
+    let h2 = if f > 0 { hex_of(out, f) } else { "" }
+    let e = dns_only6(m, n, out)
+    let h3 = if e > 0 { hex_of(out, e) } else { "" }
+    let six = dns_has6(m, n)
+    return "{name}/{kind}/{h1}/{h2}/{h3}/{six}"
+}
+
+@capabilities(ffi, fs:read)
+fn test_fuzz(total: i64) {
+    let lines = file_read("data/answers.txt").split("\n")
+    let pool = alloc(64 * 600)
+    let mut sizes: [i64] = []
+    let mut count = 0
+    for line in lines {
+        let parts = line.trim().split(" ")
+        if len(parts) == 3 {
+            let mut k = 0
+            while k < 2 {
+                sizes = push(sizes, put_hex(pool + count * 600, parts[k]))
+                count = count + 1
+                k = k + 1
+            }
+        }
+    }
+    let state = alloc(8)
+    write_i64(state, 88172645463325252)
+    let room = 4096
+    let m = alloc(room + 64)
+    let q = alloc(room + 64)
+    let out = alloc(room + 64)
+    let start = kryos_time_now_millis()
+    let mut normal = 0
+    let mut answers = 0
+    let mut kept = 0
+    let mut differ = 0
+    let mut i = 0
+    while i < total {
+        let pick = roll(state, count)
+        let mut n = sizes[pick]
+        kryos_mem_copy(m, pool + pick * 600, n)
+        // the query that goes with it, for the cache
+        let pair = pick - pick % 2
+        let qn = sizes[pair]
+        kryos_mem_copy(q, pool + pair * 600, qn)
+        let style = roll(state, 10)
+        if style == 0 {
+            n = roll(state, 80)
+            let mut j = 0
+            while j < n {
+                put8(m + j, roll(state, 256))
+                j = j + 1
+            }
+        } elif style == 1 {
+            // random body behind a believable header
+            n = 12 + roll(state, 120)
+            let mut j = 12
+            while j < n {
+                put8(m + j, if roll(state, 4) == 0 { 192 + roll(state, 2) } else { roll(state, 70) })
+                j = j + 1
+            }
+            put_header(m, get16(q), if roll(state, 2) == 0 { 256 } else { 33152 }, 1, roll(state, 4), roll(state, 2), roll(state, 2))
+        } else {
+            let changes = 1 + roll(state, 4)
+            let mut c = 0
+            while c < changes {
+                let what = roll(state, 6)
+                let at = roll(state, n + 1)
+                if what == 0 and at < n {
+                    put8(m + at, get8(m + at) ^ (1 << roll(state, 8)))
+                } elif what == 1 and at < n {
+                    put8(m + at, roll(state, 256))
+                } elif what == 2 and at + 1 < n {
+                    put16(m + at, 49152 + roll(state, n + 8))
+                } elif what == 3 {
+                    n = at
+                } elif what == 4 and n >= 12 {
+                    put16(m + 4 + roll(state, 4) * 2, if roll(state, 2) == 0 { roll(state, 6) } else { 65535 })
+                } elif what == 5 and at < n and n + 40 <= room {
+                    // repeat a stretch of the message
+                    let size = 1 + roll(state, 40)
+                    let size2 = if at + size > n { n - at } else { size }
+                    kryos_mem_copy(m + n, m + at, size2)
+                    n = n + size2
+                }
+                c = c + 1
+            }
+        }
+        // the bytes after the message must not matter
+        let mut j = 0
+        while j < 32 {
+            put8(m + n + j, 0)
+            j = j + 1
+        }
+        let one = says(m, n, out)
+        j = 0
+        while j < 32 {
+            put8(m + n + j, if j % 2 == 0 { 192 } else { 12 })
+            j = j + 1
+        }
+        let two = says(m, n, out)
+        if one != two { differ = differ + 1 }
+        if kind_of(m, n) > 0 { normal = normal + 1 }
+        dns_learn(m, n, false)
+        if dns_has6(m, n) { answers = answers + 1 }
+        dns_cache_put(q, qn, m, n, 100 + i)
+        let got = dns_cache_get(q, qn, out, room, 100 + i)
+        if got > 0 { kept = kept + 1 }
+        // and the changed message as a query
+        dns_cache_put(m, n, pool + (pair + 1) * 600, sizes[pair + 1], 100 + i)
+        dns_cache_get(m, n, out, room, 101 + i)
+        i = i + 1
+    }
+    println("{total} random and mutated messages in {kryos_time_now_millis() - start} ms: {normal} still normal questions, {answers} with IPv6 answers, {kept} times a kept answer")
+    check("bytes past the end never matter ({differ} differed)", differ == 0)
+    check("the changes left enough to read", normal > total / 50 and answers > total / 100 and kept > total / 20)
+}

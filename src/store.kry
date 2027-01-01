@@ -1,0 +1,690 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// What the window knows: knet's answers as JSON, and its own small state (which
+// page, which menu, what is typed). One thread only: the window's.
+//
+// A value inside an answer is a number, 0 for "nothing there". It is good until
+// that answer is replaced, which never happens while a page is being drawn.
+use mem
+use doc
+use std::ffi::{read_i64, write_i64}
+
+// --- reading JSON of any size ---------------------------------------------------
+// A value: kind (1 null, 2 false, 3 true, 4 number, 5 text, 6 list, 7 object), name
+// address and length, then for a number its whole part and what comes after it in
+// billionths (a program built here cannot take a float back from the runtime), for
+// text address and length, for a list or an object first and count; next; last.
+let J_NAME = 8
+let J_NAME_N = 16
+let J_A = 24
+let J_B = 32
+let J_NEXT = 40
+let J_LAST = 48
+let J_SIZE = 56
+
+// A reader: address, length, place, room, trouble (1).
+@capabilities(ffi)
+fn jp_space(r: i64) {
+    let p = read_i64(r)
+    let n = read_i64(r + 8)
+    let mut i = read_i64(r + 16)
+    while i < n {
+        let c = ptr_byte_at(p, i) & 255
+        if c != 32 and c != 10 and c != 13 and c != 9 { break }
+        i = i + 1
+    }
+    write_i64(r + 16, i)
+}
+
+@capabilities(ffi)
+fn jp_hex(p: i64, i: i64) -> i64 {
+    let mut v = 0
+    let mut k = 0
+    while k < 4 {
+        let d = hex_digit(ptr_byte_at(p, i + k) & 255)
+        if d < 0 { return 0 - 1 }
+        v = v * 16 + d
+        k = k + 1
+    }
+    return v
+}
+
+@capabilities(ffi)
+fn jp_utf8(to: i64, at: i64, c: i64) -> i64 {
+    if c < 128 {
+        ptr_set_byte(to, at, c)
+        return at + 1
+    }
+    if c < 2048 {
+        ptr_set_byte(to, at, 192 | (c >> 6))
+        ptr_set_byte(to, at + 1, 128 | (c & 63))
+        return at + 2
+    }
+    if c < 65536 {
+        ptr_set_byte(to, at, 224 | (c >> 12))
+        ptr_set_byte(to, at + 1, 128 | ((c >> 6) & 63))
+        ptr_set_byte(to, at + 2, 128 | (c & 63))
+        return at + 3
+    }
+    ptr_set_byte(to, at, 240 | (c >> 18))
+    ptr_set_byte(to, at + 1, 128 | ((c >> 12) & 63))
+    ptr_set_byte(to, at + 2, 128 | ((c >> 6) & 63))
+    ptr_set_byte(to, at + 3, 128 | (c & 63))
+    return at + 4
+}
+
+// Text after its opening quote; address and length go to out and out + 8.
+@capabilities(ffi)
+fn jp_text(r: i64, out: i64) {
+    let p = read_i64(r)
+    let n = read_i64(r + 8)
+    let from = read_i64(r + 16)
+    let mut end = from
+    while end < n and (ptr_byte_at(p, end) & 255) != 34 {
+        end = end + (if (ptr_byte_at(p, end) & 255) == 92 { 2 } else { 1 })
+    }
+    if end >= n {
+        write_i64(r + 32, 1)
+        return
+    }
+    let to = ar_take(read_i64(r + 24), end - from + 1)
+    let mut o = 0
+    let mut i = from
+    while i < end {
+        let c = ptr_byte_at(p, i) & 255
+        if c != 92 {
+            ptr_set_byte(to, o, c)
+            o = o + 1
+            i = i + 1
+            continue
+        }
+        let e = ptr_byte_at(p, i + 1) & 255
+        i = i + 2
+        if e != 117 {
+            let v = if e == 110 { 10 } elif e == 116 { 9 } elif e == 114 { 13 } elif e == 98 { 8 } elif e == 102 { 12 } else { e }
+            ptr_set_byte(to, o, v)
+            o = o + 1
+            continue
+        }
+        let mut v = if i + 4 <= end { jp_hex(p, i) } else { 0 - 1 }
+        if v < 0 {
+            write_i64(r + 32, 1)
+            return
+        }
+        i = i + 4
+        if v >= 55296 and v < 56320 and i + 6 <= end and ptr_byte_at(p, i) == 92 and ptr_byte_at(p, i + 1) == 117 {
+            let low = jp_hex(p, i + 2)
+            if low >= 56320 and low < 57344 {
+                v = 65536 + ((v - 55296) << 10) + (low - 56320)
+                i = i + 6
+            }
+        }
+        if v >= 55296 and v < 57344 { v = 65533 }
+        o = jp_utf8(to, o, v)
+    }
+    write_i64(out, to)
+    write_i64(out + 8, o)
+    write_i64(r + 16, end + 1)
+}
+
+@capabilities(ffi)
+fn jp_number(r: i64, v: i64) {
+    let p = read_i64(r)
+    let n = read_i64(r + 8)
+    let mut i = read_i64(r + 16)
+    let below = i < n and ptr_byte_at(p, i) == 45
+    if below { i = i + 1 }
+    let from = i
+    let mut whole = 0
+    let mut exact = 0.0
+    let mut digits = 0
+    let mut parts = false
+    while i < n and ptr_byte_at(p, i) >= 48 and ptr_byte_at(p, i) <= 57 {
+        let d = ptr_byte_at(p, i) - 48
+        if digits < 17 { whole = whole * 10 + d }
+        exact = exact * 10.0 + (d as f64)
+        digits = digits + 1
+        i = i + 1
+    }
+    if i == from {
+        write_i64(r + 32, 1)
+        return
+    }
+    if i < n and ptr_byte_at(p, i) == 46 {
+        i = i + 1
+        let mut part = 0.0
+        let mut under = 1.0
+        while i < n and ptr_byte_at(p, i) >= 48 and ptr_byte_at(p, i) <= 57 {
+            if under < 1000000000000000.0 {
+                part = part * 10.0 + ((ptr_byte_at(p, i) - 48) as f64)
+                under = under * 10.0
+            }
+            i = i + 1
+        }
+        exact = exact + part / under
+        parts = true
+    }
+    if i < n and (ptr_byte_at(p, i) == 101 or ptr_byte_at(p, i) == 69) {
+        i = i + 1
+        let mut down = false
+        if i < n and (ptr_byte_at(p, i) == 43 or ptr_byte_at(p, i) == 45) {
+            down = ptr_byte_at(p, i) == 45
+            i = i + 1
+        }
+        let mut e = 0
+        while i < n and ptr_byte_at(p, i) >= 48 and ptr_byte_at(p, i) <= 57 {
+            if e < 400 { e = e * 10 + ptr_byte_at(p, i) - 48 }
+            i = i + 1
+        }
+        while e > 0 {
+            exact = if down { exact / 10.0 } else { exact * 10.0 }
+            e = e - 1
+        }
+        whole = if exact < 9000000000000000.0 { exact as i64 } else { 9000000000000000 }
+        parts = exact < 9000000000000000.0
+    }
+    let rest = if parts { ((exact - (whole as f64)) * 1000000000.0 + 0.5) as i64 } else { 0 }
+    write_i64(v + J_A, if below { 0 - whole } else { whole })
+    write_i64(v + J_B, if below { 0 - rest } else { rest })
+    write_i64(r + 16, i)
+}
+
+@capabilities(ffi)
+fn jp_word(r: i64, word: str) {
+    let n = len(word)
+    let i = read_i64(r + 16)
+    if i + n <= read_i64(r + 8) and mem_same(read_i64(r) + i, str_to_ptr(word), n) { write_i64(r + 16, i + n) }
+    else { write_i64(r + 32, 1) }
+}
+
+@capabilities(ffi)
+fn jp_value(r: i64, depth: i64) -> i64 {
+    let v = ar_take(read_i64(r + 24), J_SIZE)
+    jp_space(r)
+    let p = read_i64(r)
+    let n = read_i64(r + 8)
+    if read_i64(r + 16) >= n or depth > 40 {
+        write_i64(r + 32, 1)
+        return v
+    }
+    let c = ptr_byte_at(p, read_i64(r + 16)) & 255
+    if c == 34 {
+        write_i64(v, 5)
+        write_i64(r + 16, read_i64(r + 16) + 1)
+        jp_text(r, v + J_A)
+    }
+    elif c == 110 {
+        write_i64(v, 1)
+        jp_word(r, "null")
+    }
+    elif c == 116 {
+        write_i64(v, 3)
+        jp_word(r, "true")
+    }
+    elif c == 102 {
+        write_i64(v, 2)
+        jp_word(r, "false")
+    }
+    elif c != 123 and c != 91 {
+        write_i64(v, 4)
+        jp_number(r, v)
+    }
+    else {
+        let object = c == 123
+        let close = if object { 125 } else { 93 }
+        write_i64(v, if object { 7 } else { 6 })
+        write_i64(r + 16, read_i64(r + 16) + 1)
+        let name = ar_take(read_i64(r + 24), 16)
+        jp_space(r)
+        if read_i64(r + 16) < n and (ptr_byte_at(p, read_i64(r + 16)) & 255) == close {
+            write_i64(r + 16, read_i64(r + 16) + 1)
+            return v
+        }
+        while read_i64(r + 32) == 0 {
+            if object {
+                jp_space(r)
+                if read_i64(r + 16) >= n or ptr_byte_at(p, read_i64(r + 16)) != 34 {
+                    write_i64(r + 32, 1)
+                    break
+                }
+                write_i64(r + 16, read_i64(r + 16) + 1)
+                jp_text(r, name)
+                jp_space(r)
+                if read_i64(r + 16) >= n or ptr_byte_at(p, read_i64(r + 16)) != 58 {
+                    write_i64(r + 32, 1)
+                    break
+                }
+                write_i64(r + 16, read_i64(r + 16) + 1)
+            }
+            let kid = jp_value(r, depth + 1)
+            if object {
+                write_i64(kid + J_NAME, read_i64(name))
+                write_i64(kid + J_NAME_N, read_i64(name + 8))
+            }
+            if read_i64(v + J_LAST) == 0 { write_i64(v + J_A, kid) } else { write_i64(read_i64(v + J_LAST) + J_NEXT, kid) }
+            write_i64(v + J_LAST, kid)
+            write_i64(v + J_B, read_i64(v + J_B) + 1)
+            jp_space(r)
+            let e = if read_i64(r + 16) < n { ptr_byte_at(p, read_i64(r + 16)) & 255 } else { 0 }
+            write_i64(r + 16, read_i64(r + 16) + 1)
+            if e == close { break }
+            if e != 44 { write_i64(r + 32, 1) }
+        }
+    }
+    return v
+}
+
+// The whole text as one value in this room; 0 when it is not JSON.
+@capabilities(ffi)
+fn j_read(room: i64, p: i64, n: i64) -> i64 {
+    let r = mem_new(40)
+    write_i64(r, p)
+    write_i64(r + 8, n)
+    write_i64(r + 24, room)
+    let v = jp_value(r, 0)
+    jp_space(r)
+    let ok = read_i64(r + 32) == 0 and read_i64(r + 16) == n
+    free_bytes(r, 40)
+    return if ok { v } else { 0 }
+}
+
+// --- making a value -------------------------------------------------------------------
+@capabilities(ffi)
+fn j_link(parent: i64, kid: i64) {
+    if read_i64(parent + J_LAST) == 0 { write_i64(parent + J_A, kid) } else { write_i64(read_i64(parent + J_LAST) + J_NEXT, kid) }
+    write_i64(parent + J_LAST, kid)
+    write_i64(parent + J_B, read_i64(parent + J_B) + 1)
+}
+
+// The same value in another room.
+@capabilities(ffi)
+fn j_copy(room: i64, v: i64) -> i64 {
+    let c = ar_take(room, J_SIZE)
+    let k = read_i64(v)
+    write_i64(c, k)
+    if read_i64(v + J_NAME) != 0 {
+        write_i64(c + J_NAME, ar_text(room, read_i64(v + J_NAME), read_i64(v + J_NAME_N)))
+        write_i64(c + J_NAME_N, read_i64(v + J_NAME_N))
+    }
+    if k >= 6 {
+        let mut x = read_i64(v + J_A)
+        while x != 0 {
+            j_link(c, j_copy(room, x))
+            x = read_i64(x + J_NEXT)
+        }
+        return c
+    }
+    write_i64(c + J_A, if k == 5 { ar_text(room, read_i64(v + J_A), read_i64(v + J_B)) } else { read_i64(v + J_A) })
+    write_i64(c + J_B, read_i64(v + J_B))
+    return c
+}
+
+// A text for the object `parent`.
+@capabilities(ffi)
+fn j_say(room: i64, parent: i64, name: str, text: str) {
+    let c = ar_take(room, J_SIZE)
+    write_i64(c, 5)
+    write_i64(c + J_NAME, ar_text(room, str_to_ptr(name), len(name)))
+    write_i64(c + J_NAME_N, len(name))
+    write_i64(c + J_A, ar_text(room, str_to_ptr(text), len(text)))
+    write_i64(c + J_B, len(text))
+    j_link(parent, c)
+}
+
+// --- asking a value -----------------------------------------------------------------
+@capabilities(ffi)
+fn jg_part(j: i64, p: i64, n: i64) -> i64 {
+    if j == 0 or read_i64(j) != 7 { return 0 }
+    let mut c = read_i64(j + J_A)
+    while c != 0 {
+        if read_i64(c + J_NAME_N) == n and mem_same(read_i64(c + J_NAME), p, n) { return c }
+        c = read_i64(c + J_NEXT)
+    }
+    return 0
+}
+
+// jg(state, "seen.tunnel4.ip"): the value, 0 when there is none. "" is j itself.
+@capabilities(ffi)
+fn jg(j: i64, path: str) -> i64 {
+    let n = len(path)
+    let p = str_to_ptr(path)
+    let mut at = j
+    let mut from = 0
+    let mut i = 0
+    while i <= n and n > 0 and at != 0 {
+        if i == n or ptr_byte_at(p, i) == 46 {
+            at = jg_part(at, p + from, i - from)
+            from = i + 1
+        }
+        i = i + 1
+    }
+    return at
+}
+
+// A member whose name may have a dot in it.
+@capabilities(ffi)
+fn jm(j: i64, name: str) -> i64 { return jg_part(j, str_to_ptr(name), len(name)) }
+
+// 0 nothing, 1 null, 2 false, 3 true, 4 number, 5 text, 6 list, 7 object
+@capabilities(ffi)
+fn jkind(j: i64) -> i64 { return if j == 0 { 0 } else { read_i64(j) } }
+
+// There and not null.
+@capabilities(ffi)
+fn jis(j: i64, path: str) -> bool { return jkind(jg(j, path)) > 1 }
+
+// What JavaScript takes for true: not null, false, 0 or "".
+@capabilities(ffi)
+fn jok(j: i64, path: str) -> bool {
+    let v = jg(j, path)
+    let k = jkind(v)
+    if k < 3 { return false }
+    if k == 4 { return read_i64(v + J_A) != 0 or read_i64(v + J_B) != 0 }
+    if k == 5 { return read_i64(v + J_B) != 0 }
+    return true
+}
+
+// "" for everything that is no text.
+@capabilities(ffi)
+fn js(j: i64, path: str) -> str {
+    let v = jg(j, path)
+    return if jkind(v) == 5 { buf_to_str(read_i64(v + J_A), read_i64(v + J_B)) } else { "" }
+}
+
+// The whole part; 0 for everything that is no number.
+@capabilities(ffi)
+fn ji(j: i64, path: str) -> i64 {
+    let v = jg(j, path)
+    return if jkind(v) == 4 { read_i64(v + J_A) } else { 0 }
+}
+
+@capabilities(ffi)
+fn jf(j: i64, path: str) -> f64 {
+    let v = jg(j, path)
+    return if jkind(v) == 4 { (read_i64(v + J_A) as f64) + (read_i64(v + J_B) as f64) / 1000000000.0 } else { 0.0 }
+}
+
+@capabilities(ffi)
+fn jb(j: i64, path: str) -> bool { return jkind(jg(j, path)) == 3 }
+
+// How many a list or an object holds.
+@capabilities(ffi)
+fn jn(j: i64) -> i64 { return if jkind(j) >= 6 { read_i64(j + J_B) } else { 0 } }
+
+// Walk a list or an object: let mut x = jfirst(list)  while x != 0 { ...  x = jnext(x) }
+@capabilities(ffi)
+fn jfirst(j: i64) -> i64 { return if jkind(j) >= 6 { read_i64(j + J_A) } else { 0 } }
+@capabilities(ffi)
+fn jnext(j: i64) -> i64 { return if j == 0 { 0 } else { read_i64(j + J_NEXT) } }
+
+@capabilities(ffi)
+fn jat(j: i64, i: i64) -> i64 {
+    let mut c = jfirst(j)
+    let mut left = i
+    while c != 0 and left > 0 {
+        c = read_i64(c + J_NEXT)
+        left = left - 1
+    }
+    return if i < 0 { 0 } else { c }
+}
+
+// Its name in the object around it.
+@capabilities(ffi)
+fn jname(j: i64) -> str { return if j == 0 or read_i64(j + J_NAME) == 0 { "" } else { buf_to_str(read_i64(j + J_NAME), read_i64(j + J_NAME_N)) } }
+
+// The first in a list of objects with this text (or number) under that name.
+@capabilities(ffi)
+fn jwith(list: i64, name: str, value: str) -> i64 {
+    let mut c = jfirst(list)
+    while c != 0 {
+        let v = jm(c, name)
+        if (jkind(v) == 5 and js(v, "") == value) or (jkind(v) == 4 and to_string(ji(v, "")) == value) { return c }
+        c = jnext(c)
+    }
+    return 0
+}
+
+// --- a small table: name to text --------------------------------------------------------
+// 256 chains. An entry: next, name address, length, value address, length.
+let ST: i64 = mem_new(2048)
+
+@capabilities(ffi)
+fn st_slot(p: i64, n: i64) -> i64 { return ST + (d_hash(p, n) & 255) * 8 }
+
+@capabilities(ffi)
+fn st_find(name: str) -> i64 {
+    let p = str_to_ptr(name)
+    let n = len(name)
+    let mut e = read_i64(st_slot(p, n))
+    while e != 0 {
+        if read_i64(e + 16) == n and mem_same(read_i64(e + 8), p, n) { return e }
+        e = read_i64(e)
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn st_keep(p: i64, n: i64) -> i64 {
+    let to = alloc(n + 1)
+    mem_copy(to, p, n)
+    return to
+}
+
+// The window's own state. A name that was never set is "not there" (what JavaScript
+// calls null); one set to "" is there. Names with parts are written "form.code",
+// "tested.<id>", "undo.site|example.com".
+@capabilities(ffi)
+fn uset(name: str, value: str) {
+    let mut e = st_find(name)
+    if e == 0 {
+        let slot = st_slot(str_to_ptr(name), len(name))
+        e = alloc(40)
+        write_i64(e, read_i64(slot))
+        write_i64(e + 8, st_keep(str_to_ptr(name), len(name)))
+        write_i64(e + 16, len(name))
+        write_i64(slot, e)
+    }
+    else { free_bytes(read_i64(e + 24), read_i64(e + 32) + 1) }
+    write_i64(e + 24, st_keep(str_to_ptr(value), len(value)))
+    write_i64(e + 32, len(value))
+}
+
+@capabilities(ffi)
+fn udel(name: str) {
+    let slot = st_slot(str_to_ptr(name), len(name))
+    let e = st_find(name)
+    if e == 0 { return }
+    let mut at = slot
+    while read_i64(at) != e { at = read_i64(at) }
+    write_i64(at, read_i64(e))
+    free_bytes(read_i64(e + 8), read_i64(e + 16) + 1)
+    free_bytes(read_i64(e + 24), read_i64(e + 32) + 1)
+    free_bytes(e, 40)
+}
+
+@capabilities(ffi)
+fn uhas(name: str) -> bool { return st_find(name) != 0 }
+
+@capabilities(ffi)
+fn us(name: str) -> str {
+    let e = st_find(name)
+    return if e == 0 { "" } else { buf_to_str(read_i64(e + 24), read_i64(e + 32)) }
+}
+
+// A whole number kept as text; `or` when there is none.
+@capabilities(ffi)
+fn un(name: str, other: i64) -> i64 {
+    let e = st_find(name)
+    if e == 0 or read_i64(e + 32) == 0 { return other }
+    let p = read_i64(e + 24)
+    let n = read_i64(e + 32)
+    let below = ptr_byte_at(p, 0) == 45
+    let mut i = if below { 1 } else { 0 }
+    let mut v = 0
+    while i < n {
+        let c = ptr_byte_at(p, i)
+        if c < 48 or c > 57 or i > 18 { return other }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    return if below { 0 - v } else { v }
+}
+
+@capabilities(ffi)
+fn uset_n(name: str, v: i64) { uset(name, to_string(v)) }
+
+// On or off: "1" or not there.
+@capabilities(ffi)
+fn uon(name: str) -> bool { return st_find(name) != 0 }
+@capabilities(ffi)
+fn uturn(name: str, on: bool) { if on { uset(name, "1") } else { udel(name) } }
+
+// Everything whose name starts so goes.
+@capabilities(ffi)
+fn udel_all(start: str) {
+    let p = str_to_ptr(start)
+    let n = len(start)
+    let mut i = 0
+    while i < 256 {
+        let mut e = read_i64(ST + i * 8)
+        while e != 0 {
+            let next = read_i64(e)
+            if read_i64(e + 16) >= n and mem_same(read_i64(e + 8), p, n) { udel(buf_to_str(read_i64(e + 8), read_i64(e + 16))) }
+            e = next
+        }
+        i = i + 1
+    }
+}
+
+// --- knet's answers ------------------------------------------------------------------------
+// By name: "state", "conns", "job.leaks". Kept in the same kind of chains: next,
+// name address, length, room, value.
+let DJ: i64 = mem_new(2048)
+
+@capabilities(ffi)
+fn dj_find(name: str) -> i64 {
+    let p = str_to_ptr(name)
+    let n = len(name)
+    let mut e = read_i64(DJ + (d_hash(p, n) & 255) * 8)
+    while e != 0 {
+        if read_i64(e + 16) == n and mem_same(read_i64(e + 8), p, n) { return e }
+        e = read_i64(e)
+    }
+    return 0
+}
+
+// The answer called so; 0 when it has not come (null in the old page).
+@capabilities(ffi)
+fn dj(name: str) -> i64 {
+    let e = dj_find(name)
+    return if e == 0 { 0 } else { read_i64(e + 32) }
+}
+
+// Keeps an answer. False: it is no JSON, and what was there stays.
+@capabilities(ffi)
+fn dj_set(name: str, p: i64, n: i64) -> bool {
+    let room = ar_new()
+    let v = j_read(room, p, n)
+    if v == 0 {
+        ar_free(room)
+        return false
+    }
+    dj_give(name, room, v)
+    return true
+}
+
+// Keeps a value that was made in this room, and the room.
+@capabilities(ffi)
+fn dj_give(name: str, room: i64, v: i64) {
+    let mut e = dj_find(name)
+    if e == 0 {
+        let slot = DJ + (d_hash(str_to_ptr(name), len(name)) & 255) * 8
+        e = alloc(40)
+        write_i64(e, read_i64(slot))
+        write_i64(e + 8, st_keep(str_to_ptr(name), len(name)))
+        write_i64(e + 16, len(name))
+        write_i64(slot, e)
+    }
+    elif read_i64(e + 24) != 0 { ar_free(read_i64(e + 24)) }
+    write_i64(e + 24, room)
+    write_i64(e + 32, v)
+}
+
+// The answer `from` takes the place of `to`.
+@capabilities(ffi)
+fn dj_move(from: str, to: str) {
+    let e = dj_find(from)
+    if e == 0 or read_i64(e + 24) == 0 { return }
+    let room = read_i64(e + 24)
+    let v = read_i64(e + 32)
+    write_i64(e + 24, 0)
+    write_i64(e + 32, 0)
+    dj_give(to, room, v)
+}
+
+// What the list `more` holds goes behind what `name` holds; the last `most` stay.
+@capabilities(ffi)
+fn dj_join(name: str, more: str, most: i64) {
+    let room = ar_new()
+    let list = ar_take(room, J_SIZE)
+    write_i64(list, 6)
+    let mut skip = jn(dj(name)) + jn(dj(more)) - most
+    for half in 0..2 {
+        let mut x = jfirst(dj(if half == 0 { name } else { more }))
+        while x != 0 {
+            if skip <= 0 { j_link(list, j_copy(room, x)) }
+            skip = skip - 1
+            x = jnext(x)
+        }
+    }
+    dj_give(name, room, list)
+}
+
+@capabilities(ffi)
+fn dj_text(name: str, text: str) -> bool { return dj_set(name, str_to_ptr(text), len(text)) }
+
+@capabilities(ffi)
+fn dj_drop(name: str) {
+    let e = dj_find(name)
+    if e == 0 or read_i64(e + 24) == 0 { return }
+    ar_free(read_i64(e + 24))
+    write_i64(e + 24, 0)
+    write_i64(e + 32, 0)
+}
+
+// Numbers by a connection's id. 4096 places: id, number.
+@capabilities(ffi)
+fn tb_set(t: i64, id: i64, v: i64) {
+    let mut at = (id * 7919) & 4095
+    let mut left = 4095
+    while left > 0 and read_i64(t + at * 16) != 0 and read_i64(t + at * 16) != id {
+        at = (at + 1) & 4095
+        left = left - 1
+    }
+    if left == 0 { return }
+    write_i64(t + at * 16, id)
+    write_i64(t + at * 16 + 8, v)
+}
+
+// -1: none for this id.
+@capabilities(ffi)
+fn tb_of(t: i64, id: i64) -> i64 {
+    let mut at = (id * 7919) & 4095
+    let mut left = 4095
+    while left > 0 and read_i64(t + at * 16) != 0 {
+        if read_i64(t + at * 16) == id { return read_i64(t + at * 16 + 8) }
+        at = (at + 1) & 4095
+        left = left - 1
+    }
+    return 0 - 1
+}
+
+// Bytes a second of a connection, -1 while nobody knows.
+let RATES: i64 = mem_new(65536)
+
+@capabilities(ffi)
+fn rate_clear() { mem_zero(RATES, 65536) }
+@capabilities(ffi)
+fn rate_set(id: i64, rate: i64) { tb_set(RATES, id, rate) }
+@capabilities(ffi)
+fn rate_of(id: i64) -> i64 { return tb_of(RATES, id) }

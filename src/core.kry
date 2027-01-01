@@ -1,0 +1,2429 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The switch: on, off, modes, status, and watching over the tunnel.
+//
+// Others only say what is wanted (on or off, settings) and count a change. One
+// worker thread compares that with what is done and moves step by step; between
+// steps it looks at the counter, so "off" during "connecting" counts at once.
+//
+// The pieces of protection are W (the Windows proxy points at knet), P (the
+// local proxy listens, mode apps) and L (the helper carries the PC). Each is
+// put in place by core_up and taken away only by core_down (off, the end, the
+// trial minute), by core_release (the new mode's protection is there and the
+// tunnel works) and by core_let_go (mode everything, no kill switch, 10 seconds
+// without the tunnel).
+use mem
+use win
+use addr
+use wire
+use json
+use config
+use stats
+use exit
+use flow
+use pool
+use proxy
+use rules
+use link
+use service
+use server
+use tools
+use netcfg
+use around
+use helper
+use comfort
+use way
+use free
+use std::ffi::{read_i64, write_i64, write_i32, call0, call1, call2, call3}
+
+extern {
+    fn kryos_net_resolve(host: i64, host_len: i64, out: i64, max: i64) -> i64
+    fn kryos_tcp_listen_addr(addr: i64, port: i64, backlog: i64) -> i64
+    fn kryos_tcp_names(fd: i64, local: i64, peer: i64) -> i64
+    fn kryos_tls_connect_pin(addr: i64, port: i64, pin: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tls_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tls_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tls_close(fd: i64) -> i32
+}
+
+// Shared slots 0..71.
+//   0 wanted on      1 change counter   2 change done     3 status
+//   4 since          5 latency          6 helper          7 try again now
+//   8 quit           9 kept offline by a firewall here    10 port asked of the proxy
+//   11 applied kill  12 applied quic    13 spare asked    14 applied lan
+//   15 practice process                 16 practice port  17 W: port Windows points at
+//   18 pool open     19 L: link up      20 tunnel answers 21 lost (by the pings)
+//   22 look at the addresses again      23 last state asked (ms)
+//   24 watch process 25 gave up         26 addresses held on this PC
+//   27 worker is gone                   28 ping misses    29 when looked
+//   30 helper asked for and not wanted  31 W changed by somebody else
+//   32 mode that is in place, plus 1    33 practice server is --direct
+//   34 the trial that ran out is dealt with               35 adapter left from before
+//   36 restore asked                    37 look after "New address"
+//   38 lan of the Windows proxy         39 address list seen
+//   40 server port L was told           41 L let go (no kill switch)
+//   42 changes       43 last helper state 44 tunnel down since (ms)
+//   45 next try (ms) 46 tries           47 server addresses
+//   48 next change of L (ms)            49 next look at W (ms)
+//   50 sign-in asked 51 sign-in done    52 what it said
+//   53 the user turned on again: what an ended knet left goes once this works
+//   57 paused until (comfort_clock ms, 0 not)   58 turned on by knet itself: Windows is not asked
+//   60 the tunnel out (way.kry): its row plus 1  61 the free server in use, plus 1
+//   62 free servers' list last asked for by the page (ms)
+//   63 this connection is from (comfort_clock ms)
+//   64 the free server to change to, plus 1      65 question to free.kry asked, 66 answered, 67 its answer
+//   68 the tunnel out has no IPv6                69 its last state
+// status: 0 off, 1 connecting, 2 on, 3 blocked, 4 problem
+// helper: 0 off, 1 asking, 2 on, 3 refused
+
+// why 0 (408), prefix 408 (80), dns applied 488 (80), seen 600: 4 times address (72) and country (16),
+// then checked at 960, why the tunnel is down 1000 (408), what L was told 1408 (400),
+// the last sentence written as an event 1808 (408), part 2216 (16), why knet gave up 2232 (408),
+// the exceptions of the Windows proxy as Windows said them back 2640 (600),
+// what the practice server was told about the tunnel out 3300 (400)
+let CORE_T: i64 = mem_new(5144)
+// what the tunnel out was started for: a file and which version of it, or a country (96)
+let CORE_MADE: i64 = 4096
+// on, but in another country than the chosen one: the sentence that says so (408)
+let CORE_NOTE: i64 = 4192
+// the free server in use: country (16), city (80), who runs it (24)
+let CORE_HERE: i64 = 4600
+let CORE_CITY: i64 = 4616
+let CORE_BY: i64 = 4696
+// why the tunnel out did not come up (408)
+let CORE_SAID: i64 = 4720
+// the country of the question to free.kry (16)
+let CORE_ASK: i64 = 5128
+let CORE_LOCK: i64 = lock_new()
+// one change of the service at a time
+let CORE_SERVICE_LOCK: i64 = lock_new()
+let CORE_PROXY_LOCK: i64 = lock_new()
+// 8 bytes prefix, 16 byte pin, token: filled for each connection
+let CORE_WAY: i64 = mem_new(4096)
+// the addresses this PC holds, 64 of 16 bytes
+let CORE_MINE: i64 = mem_new(1024)
+// the addresses of the chosen server, 8 of 16 bytes
+let CORE_ADDRS: i64 = mem_new(128)
+
+@capabilities(all)
+fn core_status() -> i64 { return g_get(3) }
+@capabilities(all)
+fn core_status_word(s: i64) -> str {
+    return ["off", "connecting", "on", "blocked", "problem"][s]
+}
+@capabilities(all)
+fn core_helper_word(s: i64) -> str {
+    return ["off", "asking", "on", "refused"][s]
+}
+
+@capabilities(all)
+fn core_text(at: i64) -> str {
+    let l = CORE_LOCK
+    lock_take(l)
+    let s = text_get(CORE_T + at)
+    lock_give(l)
+    return s
+}
+@capabilities(all)
+fn core_set_text(at: i64, room: i64, s: str) {
+    let l = CORE_LOCK
+    lock_take(l)
+    text_put(CORE_T + at, room, s)
+    lock_give(l)
+}
+@capabilities(all)
+fn core_why() -> str { return core_text(0) }
+
+// Settings, servers or rules are not what a window last saw.
+@capabilities(all)
+fn core_changed() { g_add(42, 1) }
+
+// Words for sentences that stand in more than one place.
+@capabilities(all)
+fn core_leftover_why() -> str { return "knet was ended while it was protecting this PC, so the internet is blocked." }
+
+// --- what is wanted ----------------------------------------------------------
+
+@capabilities(all)
+fn core_set_status(status: i64, why: str) {
+    g_set(3, status)
+    text_put(CORE_T, 408, why)
+    if status == 2 {
+        if g_get(4) == 0 { g_set(4, mem_ms()) }
+    } else {
+        g_set(4, 0)
+        g_set(5, -1)
+    }
+}
+
+// The status, but only while change `seq` is still the last one wanted.
+@capabilities(all)
+fn core_say(seq: i64, status: i64, why: str) -> bool {
+    let l = CORE_LOCK
+    lock_take(l)
+    let fresh = g_get(1) == seq and g_get(0) == 1
+    if fresh { core_set_status(status, why) }
+    lock_give(l)
+    return fresh
+}
+
+// The switch. What is shown changes at once; the worker does the rest.
+@capabilities(all)
+fn core_want(on: bool) {
+    let l = CORE_LOCK
+    lock_take(l)
+    core_want_locked(on, false)
+    lock_give(l)
+    // lets a connect that is waiting for the server come back now
+    pool_stop()
+}
+
+// With CORE_LOCK held. quiet: knet's own idea, so no Windows question. Every
+// wish ends a pause.
+@capabilities(all)
+fn core_want_locked(on: bool, quiet: bool) {
+    comfort_forget_pause()
+    g_set(58, if quiet { 1 } else { 0 })
+    g_set(0, if on { 1 } else { 0 })
+    g_set(1, g_get(1) + 1)
+    g_set(4, 0)
+    if on {
+        core_set_status(1, "")
+    } elif g_get(35) == 1 {
+        core_set_status(3, core_leftover_why())
+    } else {
+        core_set_status(0, "")
+    }
+}
+
+@capabilities(all)
+fn core_wanted() -> bool { return g_get(0) == 1 }
+
+// What the tray offers to turn off: not a knet that gave up and holds nothing.
+@capabilities(all)
+fn core_switched_on() -> bool { return core_wanted() and (g_get(25) == 0 or core_held()) }
+
+// The user's own click. After a trial that ran out only this turns knet on.
+@capabilities(all)
+fn core_turn_on() {
+    if cfg_num(30) != 0 {
+        cfg_put(30, 0)
+        cfg_save()
+    }
+    core_want(true)
+}
+
+// The trial ends and it stays on. "" or a sentence.
+@capabilities(all)
+fn core_keep() -> str {
+    if link_trial() <= 0 { return "" }
+    let says = link_keep()
+    if says != "" { return says }
+    cfg_put(16, 0)
+    cfg_save()
+    core_changed()
+    return ""
+}
+@capabilities(all)
+fn core_stale(seq: i64) -> bool { return g_get(1) != seq or g_get(0) == 0 or g_get(8) == 1 or core_trial_over() }
+
+// The minute ran out (or the helper went away in it) and nobody has acted yet.
+@capabilities(all)
+fn core_trial_over() -> bool {
+    if link_trial() != -1 {
+        g_set(34, 0)
+        return false
+    }
+    return g_get(34) == 0
+}
+
+// Something in place keeps traffic from going around knet.
+@capabilities(all)
+fn core_held() -> bool { return g_get(19) == 1 or g_get(17) != 0 or (g_get(32) == 1 and proxy_port() > 0) }
+
+// The same as the page is told: not W when somebody else changed it, and the
+// adapter left from before.
+@capabilities(all)
+fn core_holding() -> bool {
+    let carried = g_get(19) == 1 and link_helper() == "on"
+    return carried or (g_get(17) != 0 and g_get(31) == 0) or (g_get(32) == 1 and proxy_port() > 0) or g_get(35) == 1
+}
+
+// The status while wanted and not in the middle of connecting, from what is so.
+@capabilities(all)
+fn core_show(seq: i64) {
+    if g_get(31) == 1 {
+        core_say(seq, 4, "Windows no longer sends the browsers through knet. Turn knet off and on again.")
+    } elif g_get(20) == 1 and g_get(25) == 0 {
+        core_say(seq, 2, core_text(CORE_NOTE))
+    } else {
+        core_say(seq, if (g_get(19) == 1 and g_get(11) != 0) or g_get(35) == 1 { 3 } else { 4 }, core_text(1000))
+    }
+}
+
+// --- the Windows proxy -------------------------------------------------------
+
+@capabilities(all)
+fn core_saved_file() -> str { return cfg_dir() + "\\proxy.saved" }
+@capabilities(all)
+fn core_exe() -> str { return win_pid_path(win_own_pid()) }
+
+@capabilities(all)
+fn core_bypass() -> str {
+    // home network "block": only this PC itself goes past knet
+    if cfg_num(7) == 0 { return "localhost;127.*" }
+    let mut s = "<local>;localhost;127.*;10.*;192.168.*;169.254.*"
+    let mut i = 16
+    while i <= 31 {
+        s = s + ";172." + to_string(i) + ".*"
+        i = i + 1
+    }
+    return s
+}
+
+// Undoes our proxy setting. 0 there was nothing to do, 1 put back, 2 somebody
+// else has changed it, so theirs stays, -1 it could not be put back.
+@capabilities(all)
+fn core_proxy_back() -> i64 {
+    let l = CORE_PROXY_LOCK
+    lock_take(l)
+    let mut result = 0
+    let path = core_saved_file()
+    if file_exists(path) == 1 {
+        let content = cfg_read_file(path)
+        let mut cut = 0
+        while cut < len(content) and byte_at(content, cut) != 10 { cut = cut + 1 }
+        let ours = substr(content, 0, cut)
+        let saved = if cut < len(content) { substr(content, cut + 1, len(content)) } else { "" }
+        let key = cfg_inet_key()
+        result = 2
+        if ours != "" and win_proxy_now(key) == ours {
+            result = if win_proxy_put_back(key, saved) { 1 } else { -1 }
+        }
+        // kept when it failed, so the next start can try again
+        if result != -1 {
+            cfg_delete(path)
+            win_startup(cfg_runonce_key(), "knet-restore", "")
+        }
+    }
+    lock_give(l)
+    if result == 2 { event_add(1, "Another program or you changed the Windows proxy, so knet left it as it is.") }
+    if result == -1 { event_add(4, "knet could not put the Windows proxy back. Open Windows Settings, then Network, then Proxy.") }
+    return result
+}
+
+// Saves what is there, points Windows at us, and arranges for it to go back
+// even if knet is ended hard or the PC goes off. Also takes it again after
+// somebody else changed it: theirs is then what goes back.
+@capabilities(all)
+fn core_proxy_take(port: i64) -> bool {
+    let key = cfg_inet_key()
+    let ours = "127.0.0.1:" + to_string(port)
+    let path = core_saved_file()
+    let l = CORE_PROXY_LOCK
+    lock_take(l)
+    let mut saved = win_proxy_read(key)
+    if saved != "" and file_exists(path) == 1 {
+        // still our address, only switched off or so: the first values stay
+        let old = cfg_read_file(path)
+        let mut cut = 0
+        while cut < len(old) and byte_at(old, cut) != 10 { cut = cut + 1 }
+        if cut < len(old) and win_line(saved, "server") == substr(old, 0, cut) { saved = substr(old, cut + 1, len(old)) }
+    }
+    let mut ok = saved != "" and cfg_write_file(path, ours + "\n" + saved)
+    if ok {
+        win_startup(cfg_runonce_key(), "knet-restore", win_quote(core_exe()) + " restore")
+        ok = core_watch_on() and win_proxy_set(key, ours, core_bypass())
+    }
+    lock_give(l)
+    if ok {
+        g_set(17, port)
+        g_set(38, cfg_num(7))
+        core_set_text(2640, 600, win_proxy_around(key))
+    }
+    return ok
+}
+
+// Another port or other exceptions while Windows points at us: in one step, and
+// what goes back stays what it was. Nothing happens when it no longer does.
+@capabilities(all)
+fn core_proxy_point(port: i64) -> bool {
+    let key = cfg_inet_key()
+    let path = core_saved_file()
+    let l = CORE_PROXY_LOCK
+    lock_take(l)
+    let mut ok = true
+    let old = cfg_read_file(path)
+    let mut cut = 0
+    while cut < len(old) and byte_at(old, cut) != 10 { cut = cut + 1 }
+    let mine = win_proxy_now(key) == "127.0.0.1:" + to_string(g_get(17))
+    if mine and cut < len(old) {
+        let ours = "127.0.0.1:" + to_string(port)
+        ok = win_proxy_set(key, ours, core_bypass()) and cfg_write_file(path, ours + substr(old, cut, len(old)))
+        if ok {
+            g_set(17, port)
+            g_set(38, cfg_num(7))
+            core_set_text(2640, 600, win_proxy_around(key))
+        }
+    }
+    lock_give(l)
+    return ok
+}
+
+@capabilities(all)
+fn core_proxy_ours() -> bool {
+    let key = cfg_inet_key()
+    return win_proxy_now(key) == "127.0.0.1:" + to_string(g_get(17)) and win_proxy_around(key) == core_text(2640)
+}
+
+@capabilities(all)
+fn core_proxy_give() {
+    core_proxy_back()
+    g_set(17, 0)
+    g_set(31, 0)
+}
+
+// --- the second process ------------------------------------------------------
+//
+// While knet is on or paused a second process waits for the end of this one. When
+// that comes without a goodbye it puts the Windows proxy back and takes the
+// status file away, which would say "on" for ever.
+
+@capabilities(all)
+fn core_watch_on() -> bool {
+    let mut watch = g_get(24)
+    if watch != 0 and win_wait(watch, 0) {
+        win_close(watch)
+        watch = 0
+    }
+    if watch == 0 { watch = win_start(core_exe(), ["watch", to_string(win_own_pid())]).handle }
+    g_set(24, watch)
+    return watch != 0
+}
+
+// Not while Windows still points at us: it tries once more when we end.
+@capabilities(all)
+fn core_watch_off() {
+    let watch = g_get(24)
+    if watch == 0 or file_exists(core_saved_file()) == 1 { return }
+    core_kill(watch)
+    g_set(24, 0)
+}
+
+// The second process itself.
+@capabilities(all)
+fn core_watch(pid: i64) {
+    while not win_wait_pid(pid, 1000) { sleep(50) }
+    core_proxy_back()
+    comfort_sweep()
+}
+
+// --- the practice server -----------------------------------------------------
+
+@capabilities(all)
+fn core_free_port() -> i64 {
+    let lo = mem_new(16)
+    addr_read("127.0.0.1", lo)
+    let fd = kryos_tcp_listen_addr(lo, 0, 1)
+    let mut port = 0
+    if fd >= 0 {
+        let a = mem_new(32)
+        let names = kryos_tcp_names(fd, a, a + 16)
+        if names >= 0 { port = names / 65536 }
+        free_bytes(a, 32)
+        tcp_close(fd)
+    }
+    free_bytes(lo, 16)
+    return port
+}
+
+@capabilities(all)
+fn core_kill(handle: i64) {
+    if handle == 0 { return }
+    call2(win_fn(112, "kernel32.dll", "TerminateProcess"), handle, 0)
+    win_wait(handle, 3000)
+    win_close(handle)
+}
+
+@capabilities(all)
+fn core_practice_dead() -> bool { return g_get(15) != 0 and win_wait(g_get(15), 0) }
+
+@capabilities(all)
+fn core_practice_stop() {
+    core_kill(g_get(15))
+    g_set(15, 0)
+    g_set(16, 0)
+}
+
+// Reads what a child of ours prints and forgets it, until it ends: a full or
+// closed pipe would stop it.
+@capabilities(all)
+fn core_drain(pipe: i64) {
+    let buf = alloc(4096)
+    let n = mem_new(8)
+    while win_u32(win_calln(win_fn(109, "kernel32.dll", "ReadFile"), [pipe, buf, 4096, n, 0])) != 0 and read_i64(n) != 0 { sleep(0) }
+    win_close(pipe)
+    free_bytes(n, 8)
+    free_bytes(buf, 4096)
+}
+
+// Starts the server on this PC and pairs with it. "" or a sentence. direct:
+// it is the way out while the helper carries the whole PC. way: not "" when
+// it stands in front of the tunnel out (way_words) and reaches nothing else.
+@capabilities(all)
+fn core_practice_start(row: i64, direct: bool, way: str) -> str {
+    let flag = if direct and way == "" { 1 } else { 0 }
+    let same = g_get(33) == flag and core_text(3300) == way
+    if g_get(15) != 0 and not core_practice_dead() and same and cfg_row_num(row, 8) == g_get(16) { return "" }
+    g_set(33, flag)
+    core_set_text(3300, 400, way)
+    // after a crash the same port is taken again, so that the pool can stay as it is
+    let mut port = g_get(16)
+    core_kill(g_get(15))
+    g_set(15, 0)
+    if port == 0 { port = core_free_port() }
+    let dir = cfg_dir() + "\\practice"
+    let code = server_setup(dir, "127.0.0.1", port, "")
+    if code.starts_with("! ") { return substr(code, 2, len(code)) }
+    let keys = mem_new(64)
+    let (host, read_port) = pair_read(code, keys, keys + 32)
+    let mut says = ""
+    if read_port != port {
+        says = "The practice server could not be set up."
+    } else {
+        cfg_row_set(row, 592, 80, hex_of(keys, 32))
+        cfg_row_set(row, 744, 1056, win_protect(hex_of(keys + 32, 32)))
+        cfg_row_put(row, 8, port)
+        let words = ["server", "--dir", dir, "--practice", "--port", to_string(port), "--parent", to_string(win_own_pid())]
+        let mut handle = 0
+        if way != "" {
+            // the secret of the tunnel goes by its standard input, never the command line
+            let feed = mem_new(64)
+            let pipes = mem_new(16)
+            handle = win_start_piped(core_exe(), push(push(words, "--way"), way), feed, way_feed(feed), pipes).handle
+            mem_zero(feed, 64)
+            free_bytes(feed, 64)
+            if handle != 0 {
+                win_close(read_i64(pipes))
+                spawn core_drain(read_i64(pipes + 8))
+            }
+            free_bytes(pipes, 16)
+        } else {
+            handle = win_start(core_exe(), if direct { push(words, "--direct") } else { words }).handle
+        }
+        g_set(15, handle)
+        g_set(16, port)
+        if handle == 0 { says = "The practice server could not be started." }
+    }
+    mem_zero(keys, 64)
+    free_bytes(keys, 64)
+    return says
+}
+
+// --- the tunnel out: free servers and files of other VPN services --------------
+//
+// Both run in a process of their own (way.kry). The practice server stands in
+// front of it and can reach nothing but through it, so without it a connection
+// fails and never goes from home.
+
+@capabilities(all)
+fn core_out(row: i64) -> bool { return cfg_free(row) or cfg_way(row) }
+
+// Is this PC on a network at all? Without one no server is to blame. Tests:
+// the file "offline" says it is not.
+@capabilities(all)
+fn core_online() -> bool {
+    if cfg_testing() { return file_exists(cfg_dir() + "\\offline") != 1 }
+    let dest = mem_new(16)
+    let way = mem_new(NET_WAY_SIZE)
+    let skip = net_luid_of("knet")
+    addr_read("1.1.1.1", dest)
+    let mut ok = net_real_route(dest, skip, way) == 0
+    if not ok {
+        addr_read("2606:4700:4700::1111", dest)
+        ok = net_real_route(dest, skip, way) == 0
+    }
+    free_bytes(way, NET_WAY_SIZE)
+    free_bytes(dest, 16)
+    return ok
+}
+// Why nothing leaves this PC at all, so that no server is to blame, or "".
+@capabilities(all)
+fn core_stuck() -> str {
+    if g_get(9) == 1 { return "A firewall or security program on this PC keeps knet offline. Allow knet there, and it goes on by itself." }
+    return if core_online() { "" } else { "This PC is not on a network. knet goes on as soon as it is." }
+}
+
+// Where the tunnel out leads now. note: on, but not where it should.
+@capabilities(all)
+fn core_place_set(code: str, city: str, by: str, note: str) {
+    core_set_text(CORE_HERE, 16, code)
+    core_set_text(CORE_CITY, 80, city)
+    core_set_text(CORE_BY, 24, by)
+    core_set_text(CORE_NOTE, 408, note)
+}
+
+@capabilities(all)
+fn core_out_stop() {
+    if g_get(60) != 0 {
+        way_stop()
+        core_place_set("", "", "", "")
+        core_set_text(CORE_MADE, 96, "")
+        link_dns_six(true)
+    }
+    g_set(60, 0)
+    g_set(61, 0)
+    g_set(68, 0)
+    g_set(69, 0)
+}
+
+// Starts the tunnel with this file; the one there was has ended then. "" or a
+// sentence. made: what it is for.
+@capabilities(all)
+fn core_out_open(row: i64, made: str, kind: i64, text: str, user: str, pass: str, names: i64) -> str {
+    core_place_set("", "", "", "")
+    g_set(60, row + 1)
+    g_set(61, 0)
+    g_set(69, 0)
+    core_set_text(CORE_MADE, 96, made)
+    return way_start(kind, text, user, pass, names)
+}
+
+// Waits for the tunnel, with the practice server in front of it. 0 it is up, 1 no
+// answer in `limit` ms, 2 the practice server does not start, 3 the wish changed,
+// 4 the server says no, 5 nothing leaves this PC, 6 a free server lets us in and
+// passes nothing on: they are up when somebody behind them has answered. Why, for 2, 4
+// and 5, is in CORE_SAID. Settings are followed meanwhile, and time asleep does not
+// count.
+@capabilities(all)
+fn core_out_wait(seq: i64, row: i64, limit: i64) -> i64 {
+    core_set_text(CORE_SAID, 408, "")
+    let mut waited = 0
+    let mut look = 0
+    let mut last = mem_ms()
+    loop {
+        if core_stale(seq) { return 3 }
+        let words = way_words()
+        if words != "" {
+            let says = core_practice_start(row, false, words)
+            if says != "" {
+                core_set_text(CORE_SAID, 408, says)
+                return 2
+            }
+        }
+        let (state, why) = way_state()
+        if state == 2 and words != "" {
+            let reach = if cfg_free(row) { way_reach() } else { 1 }
+            if reach != 0 { return if reach == 1 { 0 } else { 6 } }
+        }
+        if state == 4 {
+            core_set_text(CORE_SAID, 408, why)
+            return 4
+        }
+        // it is known 4 seconds after it came up
+        if state == 0 or waited >= (if state == 2 { limit + 6000 } else { limit }) { return 1 }
+        if waited >= look {
+            let stuck = core_stuck()
+            if stuck != "" {
+                core_set_text(CORE_SAID, 408, stuck)
+                return 5
+            }
+            look = waited + 250
+        }
+        core_follow(seq)
+        sleep(20)
+        let now = mem_ms()
+        waited = waited + (if now - last > 500 { 500 } else { now - last })
+        last = now
+    }
+    return 1
+}
+
+// The tunnel is up: what it can do, for the names and the leak check.
+@capabilities(all)
+fn core_out_up() {
+    let v4 = mem_new(32)
+    let six = way_net(v4, v4 + 16) and not addr_none(v4 + 16)
+    free_bytes(v4, 32)
+    g_set(68, if six { 0 } else { 1 })
+    g_set(69, 2)
+    link_dns_six(six)
+}
+
+// Where it leads, as part of a sentence: "The free server in Amsterdam".
+@capabilities(all)
+fn core_out_name(row: i64) -> str {
+    if not cfg_free(row) { return cfg_row_text(row, 104) }
+    return "The free server in " + core_in(core_text(CORE_HERE), core_text(CORE_CITY))
+}
+
+// What is going on, on the screen: while connecting, or as the reason why it is down.
+@capabilities(all)
+fn core_tell(seq: i64, why: str) {
+    if g_get(3) == 1 {
+        core_say(seq, 1, why)
+    } else {
+        // after the normal connection came back, that is what the screen must say
+        if g_get(41) == 0 { core_set_text(1000, 408, why) }
+        core_show(seq)
+    }
+}
+
+// It is up, but nothing gets through any more. A free server is changed for another
+// one. An own one stays, and the screen says so; with "another country" on it is the
+// next one's turn. True when the tunnel counts as lost now.
+@capabilities(all)
+fn core_beyond(seq: i64, row: i64) -> bool {
+    let reach = way_reach()
+    if cfg_free(row) {
+        if reach < 0 {
+            let why = core_out_name(row) + " lets nothing through any more."
+            event_add(3, why)
+            core_lost(seq, why + " knet takes another one.")
+            g_set(45, mem_ms())
+        }
+        return reach < 0
+    }
+    let said = core_text(CORE_NOTE) != ""
+    if reach == 0 or (reach < 0) == said { return false }
+    let name = cfg_row_text(row, 104)
+    let why = name + " lets knet in, but nothing gets through it."
+    if said {
+        core_set_text(CORE_NOTE, 408, "")
+        event_add(2, "Sites answer through " + name + " again.")
+    } elif cfg_num(18) != 0 and core_way_next(row) >= 0 {
+        // not here again for 10 minutes, or two like that would take turns for ever
+        cfg_row_put(row, 2232, mem_ms() + 600000)
+        core_way_step(seq, row, why, true)
+        core_lost(seq, why)
+        g_set(45, mem_ms())
+        return true
+    } else {
+        core_set_text(CORE_NOTE, 408, why)
+        event_add(3, why)
+    }
+    core_show(seq)
+    return false
+}
+
+// --- a file of another VPN service ---------------------------------------------
+
+// Brings the tunnel of this file up. (0, ""), (1, why) failed, (2, why) will not
+// work however often it is tried, (3, "") the wish changed, (5, why) not its fault.
+@capabilities(all)
+fn core_way_up(seq: i64, row: i64) -> (i64, str) {
+    let id = cfg_row_text(row, 64)
+    let name = cfg_row_text(row, 104)
+    let made = id + " " + to_string(cfg_row_num(row, 2216))
+    let stuck = core_stuck()
+    if stuck != "" { return (5, stuck) }
+    if core_way_waits(row) { return (1, core_text(1808)) }
+    let (was, was_why) = way_state()
+    // one that is silent already said nothing for 10 seconds
+    let mut limit = if was == 3 { 2000 } else { 12000 }
+    if g_get(60) != row + 1 or core_text(CORE_MADE) != made or was == 0 or was == 4 {
+        limit = 12000
+        let (text, user, pass) = cfg_way_read(id)
+        if text == "" { return (2, "The file for " + name + " cannot be read any more. Remove it and add it again.") }
+        let says = core_out_open(row, made, cfg_row_num(row, 2200), text, user, pass, 0)
+        if says != "" { return (1, says) }
+    }
+    let n = core_out_wait(seq, row, limit)
+    if n == 0 {
+        core_way_clear(row)
+        core_out_up()
+        return (0, "")
+    }
+    if n == 3 { return (3, "") }
+    let said = core_text(CORE_SAID)
+    if n == 2 or n == 5 { return (n, said) }
+    let why = if n == 4 and said != "" { said } else { name + " did not answer." }
+    // Asking again and again with a wrong password may lock the account. One that
+    // never worked waits for the user's next press, one that did for 5 minutes
+    // from the third time on. A tunnel that cannot run at all is no refusal.
+    if n == 4 and not said.starts_with("The tunnel ") {
+        let times = cfg_row_num(row, 2224) + 1
+        cfg_row_put(row, 2224, times)
+        cfg_row_put(row, 2232, if cfg_row_num(row, 40) == 0 { 9223372036854775807 } elif times > 2 { mem_ms() + 300000 } else { 0 })
+    }
+    if n == 4 and cfg_row_num(row, 40) == 0 and (cfg_num(18) == 0 or core_way_next(row) < 0) { return (2, why) }
+    return (1, why)
+}
+
+@capabilities(all)
+fn core_way_waits(row: i64) -> bool { return cfg_row_num(row, 2232) > mem_ms() }
+@capabilities(all)
+fn core_way_clear(row: i64) {
+    cfg_row_put(row, 2224, 0)
+    cfg_row_put(row, 2232, 0)
+}
+
+@capabilities(all)
+fn core_ways() -> i64 {
+    let mut n = 0
+    for r in cfg_order() { if cfg_way(r) { n = n + 1 } }
+    return n
+}
+
+// The next file to try after `row`, or -1: in the order of the list, round and
+// round, so each one gets its turn. One that is left alone has none.
+@capabilities(all)
+fn core_way_next(row: i64) -> i64 {
+    let mut first = -1
+    let mut after = false
+    for r in cfg_order() {
+        if r == row { after = true } elif cfg_way(r) and not core_way_waits(r) {
+            if after { return r }
+            if first < 0 { first = r }
+        }
+    }
+    return first
+}
+
+// This one failed, for this reason: with "another country" on, the next one is
+// chosen, for the next try. True when it was. told: with an event.
+@capabilities(all)
+fn core_way_step(seq: i64, row: i64, why: str, told: bool) -> bool {
+    if cfg_num(18) == 0 or not cfg_way(row) or core_stale(seq) { return false }
+    let next = core_way_next(row)
+    if next < 0 { return false }
+    let l = CORE_LOCK
+    lock_take(l)
+    // the user may have chosen another one just now
+    let mine = g_get(1) == seq and cfg_server_id() == cfg_row_text(row, 64)
+    if mine { cfg_set_text(cfg_at_server(), 72, cfg_row_text(next, 64)) }
+    lock_give(l)
+    if not mine { return false }
+    let name = cfg_row_text(row, 104)
+    if told { event_add(3, why + " knet tries " + cfg_row_text(next, 104) + (if why.starts_with(name) { "" } else { " instead of " + name }) + " now.") }
+    core_server_changed()
+    core_changed()
+    return true
+}
+
+// --- the free servers ----------------------------------------------------------
+
+// What the list says about a country: (its name, who runs the servers there, how
+// many there are, how many Riseup has everywhere). The name is the code when the
+// list does not have it.
+@capabilities(all)
+fn core_land(code: str) -> (str, str, i64, i64) {
+    let w = json_new()
+    free_countries(w)
+    let d = json_read_at(json_buf(w), json_len(w))
+    let mut name = code
+    let mut by = ""
+    let mut servers = 0
+    let mut all = 0
+    let mut i = 0
+    while d != 0 and i < json_count(d, 0) {
+        let one = json_at(d, 0, i)
+        let n = json_int(d, json_get(d, one, "servers"), 0)
+        let who = json_text(d, json_get(d, one, "by"))
+        if who == "riseup" { all = all + n }
+        if code != "" and json_text(d, json_get(d, one, "code")) == code {
+            name = json_text(d, json_get(d, one, "name"))
+            by = who
+            servers = n
+        }
+        i = i + 1
+    }
+    json_done(d)
+    json_free(w)
+    return (name, by, servers, all)
+}
+
+@capabilities(all)
+fn core_the(name: str) -> str {
+    for one in ["Netherlands", "United ", "Philippines", "Czech R", "Dominican R", "Maldives", "Bahamas"] {
+        if name.starts_with(one) { return "the " + name }
+    }
+    return name
+}
+
+// "Amsterdam", or "the Netherlands" when the city is not known.
+@capabilities(all)
+fn core_in(code: str, city: str) -> str {
+    if city != "" { return city }
+    let (name, by, servers, all) = core_land(code)
+    return core_the(name)
+}
+
+// What a server is called on the screen: for the free ones the country they lead
+// to now, or are to lead to.
+@capabilities(all)
+fn core_name(row: i64) -> str {
+    if not cfg_free(row) { return cfg_row_text(row, 104) }
+    let here = if core_status() == 2 { core_text(CORE_HERE) } else { "" }
+    let code = if here != "" { here } else { cfg_country() }
+    if code == "" { return "Fastest free server" }
+    let (name, by, servers, all) = core_land(code)
+    return name
+}
+
+// Nobody's servers are used before the user said yes to those who run them, once for Riseup
+// and once for the volunteers: why this country ("" the fastest, which is always one of
+// Riseup's) cannot be used yet, or "".
+@capabilities(all)
+fn core_unasked(code: str) -> str {
+    if code != "" {
+        let (name, by, servers, all) = core_land(code)
+        // without a list it shows later whose they are
+        if by != "riseup" { return core_strangers(code) }
+    }
+    return if cfg_num(22) != 0 { "" } else { CORE_RISEUP }
+}
+let CORE_RISEUP: str = "The free servers belong to Riseup, a small non-profit. It can see your home address and which sites you visit. Turn knet on in its window and say yes once."
+
+// The same for what the switch would use now.
+@capabilities(all)
+fn core_unasked_now() -> str { return if cfg_free(core_row()) { core_unasked(cfg_country()) } else { "" } }
+
+@capabilities(all)
+fn core_strangers(code: str) -> str {
+    if code == "" or cfg_num(20) != 0 { return "" }
+    let (name, by, servers, all) = core_land(code)
+    return if by == "" or by == "riseup" { "" } else { core_strangers_say(name) }
+}
+@capabilities(all)
+fn core_strangers_say(name: str) -> str {
+    return "The free servers in " + core_the(name) + " belong to volunteers. They can see your home address and which sites you visit, and they keep records. Allow servers of volunteers first."
+}
+
+// The page shows the countries before anything was ever turned on: has the list
+// fetched when it is due, without waiting for it.
+@capabilities(all)
+fn core_free_want() {
+    let now = mem_ms()
+    // without a network it is not asked for with every look
+    if g_get(62) != 0 and now - g_get(62) < 30000 { return }
+    g_set(62, now)
+    free_load(0)
+}
+
+// free.kry waits for the network, so it is asked on a thread of its own: settings
+// and "off" count meanwhile.
+@capabilities(all)
+fn core_free_answer(n: i64, other: i64) {
+    let country = core_text(CORE_ASK)
+    free_load(15000)
+    // the volunteers' list is the big one: their countries wait for it
+    while country != "" and not free_known(country) and free_loading() and g_get(65) == n { sleep(20) }
+    // to choose one, all of them are asked how far they are
+    let i = if core_unasked(country) != "" { -4 } else { free_pick(country, other) }
+    let l = CORE_LOCK
+    lock_take(l)
+    if g_get(65) == n {
+        g_set(67, i)
+        g_set(66, n)
+    }
+    lock_give(l)
+}
+
+// The server to try now, -1 none, -3 the wish changed, -4 the user has not said yes to
+// those who run them. says: what the screen says meanwhile, once the list is there.
+@capabilities(all)
+fn core_free_ask(seq: i64, country: str, other: i64, says: str) -> i64 {
+    core_set_text(CORE_ASK, 16, country)
+    let n = g_add(65, 1)
+    spawn core_free_answer(n, other)
+    let mut told = ""
+    while g_get(66) != n {
+        if core_stale(seq) { return -3 }
+        let there = free_at() != 0 and (country == "" or free_known(country) or not free_loading())
+        let now = if there { says } else { "Getting the list of free servers." }
+        if now != "" and now != told {
+            told = now
+            core_tell(seq, now)
+        }
+        core_follow(seq)
+        sleep(10)
+    }
+    return g_get(67)
+}
+
+// Brings the tunnel to a free server up: the one there is when it still fits and
+// answers, else one after the other. As core_way_up; fresh: the user asked now.
+@capabilities(all)
+fn core_free_up(seq: i64, row: i64, fresh: bool) -> (i64, str) {
+    let chosen = cfg_country()
+    let made = "free " + chosen
+    // the one to change to, -1 none
+    let mut next = g_get(64) - 1
+    let moving = next >= 0
+    let stuck = core_stuck()
+    if stuck != "" { return (5, stuck) }
+
+    let mut failed = ""
+    let mut how = " did not answer."
+    let mut failures = 0
+    // the process tries the same server again by itself
+    let now = g_get(61) - 1
+    let settled = core_text(CORE_MADE) == made and not (fresh and core_text(CORE_NOTE) != "")
+    // one of Riseup's is let go of when the user took the yes back
+    let theirs = core_text(CORE_BY) == "riseup" and cfg_num(22) == 0
+    let fits = g_get(60) == row + 1 and now >= 0 and not moving and not theirs and (settled or (chosen != "" and core_text(CORE_HERE) == chosen))
+    let mut tried = [-1]
+    if fits {
+        let (was, was_why) = way_state()
+        // one that is silent already said nothing for 10 seconds
+        let n = core_out_wait(seq, row, if was == 3 { 2000 } elif fresh { 6000 } else { 11000 })
+        if n == 0 {
+            core_set_text(CORE_MADE, 96, made)
+            if core_text(CORE_HERE) == chosen { core_set_text(CORE_NOTE, 408, "") }
+            core_out_up()
+            return (0, "")
+        }
+        if n == 3 { return (3, "") }
+        if n == 2 or n == 5 { return (n, core_text(CORE_SAID)) }
+        if n == 6 {
+            free_mute(now)
+            how = CORE_MUTE
+        } else {
+            free_mark(now, false)
+            failures = 1
+        }
+        push(tried, now)
+        failed = core_in(core_text(CORE_HERE), core_text(CORE_CITY))
+    }
+
+    // In this order: another one there, the same one again, and with "another
+    // country" on the fastest of all.
+    let skip = if moving { now } else { -1 }
+    let mut again = 0
+    let mut step = 0
+    while step < 4 {
+        let scope = if step < 2 { chosen } else { "" }
+        let other = if step % 2 == 0 { skip } else { -1 }
+        let double = (step % 2 == 0 and skip < 0) or (step > 1 and (chosen == "" or cfg_num(18) == 0 or cfg_num(22) == 0))
+        let mut says = "Looking for the fastest free server."
+        if scope != "" { says = "Looking for a free server in " + core_in(scope, "") + "." }
+        if step > 1 { says = "No free server in " + core_in(chosen, "") + " answers. " + says }
+        while not double and len(tried) <= 12 and core_untried(tried, scope, other) {
+            let i = if next >= 0 { next } else { core_free_ask(seq, scope, other, if failed == "" or step > 1 { says } else { "" }) }
+            next = -1
+            if i == -3 { return (3, "") }
+            if i == -4 { return core_free_no(core_unasked(scope)) }
+            if i < 0 or again > 24 { break }
+            if core_among(tried, i) {
+                // all of them were allowed again meanwhile: this one has had its turn
+                free_mark(i, false)
+                again = again + 1
+                continue
+            }
+            push(tried, i)
+            let (code, city, by) = free_place(i)
+            let (there, whose, there_are, all) = core_land(code)
+            if by == "riseup" and cfg_num(22) == 0 { return core_free_no(CORE_RISEUP) }
+            if by != "riseup" and cfg_num(20) == 0 { return core_free_no(core_strangers_say(there)) }
+            let place = core_in(code, city)
+            let mut trying = "Trying a free server in " + place + "."
+            if failures > 2 {
+                trying = to_string(failures) + " free servers did not answer. This network may not let them through. Trying one in " + place + "."
+            } elif failed != "" {
+                trying = "The free server in " + failed + how + " Trying " + (if failed == place { "another one there." } else { "one in " + place + "." })
+            }
+            core_tell(seq, trying)
+            let (user, pass) = free_login(i)
+            // names over TLS where nobody vouches for the server
+            let no = core_out_open(row, made, 2, free_text(i), user, pass, if by == "riseup" { 0 } else { 1 })
+            if no != "" { return (1, no) }
+            let n = core_out_wait(seq, row, if by == "riseup" { 6000 } else { 9000 })
+            if n == 3 { return (3, "") }
+            if n == 2 or n == 5 { return (n, core_text(CORE_SAID)) }
+            // the tunnel's process itself has a problem: no server is to blame
+            if n == 4 and core_text(CORE_SAID).starts_with("The tunnel ") { return (1, core_text(CORE_SAID)) }
+            if n == 6 { free_mute(i) } else { free_mark(i, n == 0) }
+            // the yes may have been taken back while this one was on its way
+            if n == 0 and by == "riseup" and cfg_num(22) == 0 { return core_free_no(CORE_RISEUP) }
+            if n == 0 and by != "riseup" and cfg_num(20) == 0 { return core_free_no(core_strangers_say(there)) }
+            if n == 0 {
+                let mut note = ""
+                if chosen != "" and code != chosen {
+                    note = "No free server in " + core_in(chosen, "") + " answers right now, so you leave from " + core_the(there) + "."
+                    event_add(3, note)
+                }
+                if moving and i == now { event_add(3, "No other free server answered, so knet stays with the one it had.") }
+                core_place_set(code, city, by, note)
+                g_set(61, i + 1)
+                core_out_up()
+                return (0, "")
+            }
+            failed = place
+            how = if n == 6 { CORE_MUTE } else { " did not answer." }
+            if n != 6 { failures = failures + 1 }
+        }
+        step = step + 1
+    }
+    core_out_stop()
+    if failed == "" and free_says() != "" { return (1, free_says()) }
+    if chosen != "" and cfg_num(18) == 0 { return (1, "No free server in " + core_in(chosen, "") + " answers right now. knet keeps trying.") }
+    return (1, "No free server answered. This network may not let them through. knet keeps trying.")
+}
+
+let CORE_MUTE: str = " lets nothing through."
+
+// Not without the user's yes: the tunnel there may still be ends too.
+@capabilities(all)
+fn core_free_no(says: str) -> (i64, str) {
+    core_out_stop()
+    return (2, says)
+}
+
+// Is there still one that was not tried in this round? When all are marked bad and
+// one more is asked for, free.kry takes the dead ones for good again.
+@capabilities(all)
+fn core_untried(tried: [i64], scope: str, other: i64) -> bool {
+    let (name, whose, servers, all) = core_land(scope)
+    let total = if scope == "" { all } else { servers }
+    let mut left = total
+    let mut k = -1
+    while k < len(tried) {
+        let (code, city, by) = free_place(if k < 0 { other } else { tried[k] })
+        if (scope == "" and by == "riseup") or (scope != "" and code == scope) { left = left - 1 }
+        k = k + 1
+    }
+    // no list yet: asking fetches it
+    return left > 0 or total == 0
+}
+
+@capabilities(all)
+fn core_among(list: [i64], n: i64) -> bool {
+    for one in list {
+        if one == n { return true }
+    }
+    return false
+}
+
+// Would "New address" take another server?
+@capabilities(all)
+fn core_can_move() -> bool {
+    if core_status() != 2 or not cfg_free(core_row()) { return false }
+    let (name, by, servers, all) = core_land(cfg_country())
+    return if cfg_country() != "" and core_text(CORE_NOTE) == "" { servers > 1 } else { all > 1 }
+}
+
+// The free server after this one in the same country, -1 none. Also for another
+// thread than the worker.
+@capabilities(all)
+fn core_free_next() -> i64 {
+    let now = g_get(61) - 1
+    let i = if core_unasked(cfg_country()) != "" { -1 } else { free_pick(cfg_country(), now) }
+    return if i < 0 and core_text(CORE_NOTE) != "" { free_pick("", now) } else { i }
+}
+
+@capabilities(all)
+fn core_no_other() -> str {
+    let code = cfg_country()
+    if code == "" or core_text(CORE_NOTE) != "" { return "No other free server answers right now. Try again in a few minutes." }
+    return "There is no other free server in " + core_in(code, "") + " right now. Choose another country, or try again in a few minutes."
+}
+
+// Another free server: the user asked, or the time is up. What protects stays;
+// what is open ends.
+@capabilities(all)
+fn core_move(seq: i64) {
+    g_set(20, 0)
+    pool_stop()
+    flow_end_tunnel()
+    core_forget_seen()
+    g_set(28, 0)
+    g_set(44, mem_ms())
+    g_set(46, 0)
+    core_say(seq, 1, "Changing to another free server.")
+    core_try(seq, false)
+    g_set(64, 0)
+}
+
+// Seconds until the timer takes another free server, 0 when it is not set.
+@capabilities(all)
+fn core_move_in() -> i64 {
+    let left = cfg_num(21) * 60000 - (comfort_clock() - g_get(63))
+    return if cfg_num(21) == 0 or left < 0 { 0 } else { left / 1000 + 1 }
+}
+
+// "Another free server every ... minutes": looks first, and leaves everything as
+// it is when there is none.
+@capabilities(all)
+fn core_move_due() -> bool {
+    if cfg_num(21) == 0 or g_get(20) == 0 or not cfg_free(core_row()) or core_move_in() > 0 { return false }
+    let next = core_free_next()
+    if next >= 0 {
+        g_set(64, next + 1)
+        return true
+    }
+    g_set(63, comfort_clock())
+    event_add(1, "The address stays the same: no other free server answers right now.")
+    return false
+}
+
+// --- one question to a server, without the pool ------------------------------
+
+@capabilities(all)
+fn core_read_all(fd: i64, buf: i64, n: i64, ms: i64) -> i64 {
+    let until = mem_ms() + ms
+    let mut have = 0
+    while have < n {
+        let left = until - mem_ms()
+        if left <= 0 { return -2 }
+        let got = kryos_tls_recv_within(fd, buf + have, n - have, left)
+        if got <= 0 { return got }
+        have = have + got
+    }
+    return have
+}
+
+// Signs in and asks for an echo. (ms, 0) or (-1, code as pool_says knows it).
+// pool cannot do this for a second server: it has only one.
+@capabilities(all)
+fn core_probe(addrs: i64, count: i64, port: i64, pin: i64, token: i64) -> (i64, i64) {
+    let mut fd = -1
+    let mut i = 0
+    let mut used = 0
+    while i < count and fd < 0 {
+        fd = kryos_tls_connect_pin(addrs + i * 16, port, pin, 0, 4000)
+        used = i
+        if fd == -4 { break }
+        i = i + 1
+    }
+    if fd < 0 { return (-1, fd) }
+    let buf = mem_new(512)
+    let zero = buf + 400
+    let n = wire_hello(buf, token)
+    kryos_tls_send(fd, buf, n)
+    let mut code = 0
+    let mut ms = -1
+    // a wrong token gets silence, then the server closes
+    let got = core_read_all(fd, buf, wire_welcome_size(), 9000)
+    if got != wire_welcome_size() {
+        code = -6
+    } else {
+        let started = mem_ms()
+        let r = wire_request(buf, 3, zero, 0, "", 0)
+        kryos_tls_send(fd, buf, r)
+        if core_read_all(fd, buf, 17, 4000) == 17 { ms = mem_ms() - started } else { code = -1 }
+    }
+    kryos_tls_close(fd)
+    mem_zero(buf, 512)
+    free_bytes(buf, 512)
+    return (ms, code)
+}
+
+@capabilities(all)
+fn core_resolve(host: str, out: i64) -> i64 {
+    let n = kryos_net_resolve(str_to_ptr(host), len(host), out, 8)
+    return if n > 8 { 8 } else { n }
+}
+
+// An address as text is used as it is. A name: around knet while the helper
+// carries the PC (Windows would ask through the tunnel), else Windows.
+@capabilities(all)
+fn core_lookup(host: str, out: i64) -> i64 {
+    if addr_read(host, out) { return 1 }
+    return if g_get(19) == 1 { around_resolve(host, out, 8) } else { core_resolve(host, out) }
+}
+
+// The addresses of a server row: looked up, else the last ones that worked, so
+// that reconnecting never depends on the tunnel. How many.
+@capabilities(all)
+fn core_addresses(row: i64, out: i64) -> i64 {
+    let n = core_lookup(cfg_row_text(row, 320), out)
+    if n > 0 { return n }
+    let mut have = 0
+    for one in cfg_row_text(row, 1800).split(",") {
+        if have < 8 and addr_read(one, out + have * 16) { have = have + 1 }
+    }
+    return have
+}
+
+@capabilities(all)
+fn core_address_list(addrs: i64, count: i64) -> str {
+    let mut s = ""
+    let mut i = 0
+    while i < count {
+        s = s + (if i > 0 { "," } else { "" }) + addr_text(addrs + i * 16)
+        i = i + 1
+    }
+    return s
+}
+
+// The pin and token of a server row into out (64 bytes).
+@capabilities(all)
+fn core_keys(row: i64, out: i64) -> bool {
+    return hex_to(cfg_row_text(row, 592), out, 32) and hex_to(win_unprotect(cfg_row_text(row, 744)), out + 32, 32)
+}
+
+// --- generated addresses -----------------------------------------------------
+
+@capabilities(all)
+fn core_row() -> i64 {
+    let row = cfg_find(cfg_server_id())
+    return if row >= 0 { row } else { cfg_find("laptop") }
+}
+
+// The range new addresses come from: (prefix text, bits), ("", 0) for none.
+@capabilities(all)
+fn core_range(prefix_out: i64) -> i64 {
+    mem_zero(prefix_out, 16)
+    let row = core_row()
+    if cfg_practice(row) {
+        if g_get(26) == 0 { return 0 }
+        // this PC's own network: the first 64 bits of an address it holds
+        write_i64(prefix_out, read_i64(CORE_MINE))
+        return 64
+    }
+    if (cfg_row_num(row, 16) & 2) == 0 { return 0 }
+    let bits = cfg_row_num(row, 24)
+    let text = cfg_row_text(row, 672)
+    if not addr_read(text, prefix_out) { return 0 }
+    return bits
+}
+
+// Mode "everything" with generated addresses: a name that has IPv6 must be
+// reached that way, or the site sees the one IPv4 address of the server, or of
+// home when this PC is the way out and holds spare addresses.
+@capabilities(all)
+fn core_generating() -> bool {
+    let row = core_row()
+    let made = if cfg_practice(row) { g_get(26) > 0 } else { (cfg_row_num(row, 16) & 2) != 0 }
+    return cfg_num(2) != 0 and made
+}
+
+@capabilities(all)
+fn core_dns_key() -> str { return cfg_dns() + if core_generating() { " g" } else { "" } }
+
+@capabilities(all)
+fn core_dns_apply() {
+    link_dns_set(cfg_dns(), core_generating(), cfg_num(7) != 0)
+    core_set_text(488, 80, core_dns_key())
+}
+
+// Hands the choice, the minutes and the range to exit, and the rest to flow.
+// Takes effect for the next connection.
+@capabilities(all)
+fn core_apply_live() {
+    let prefix = mem_new(16)
+    let bits = core_range(prefix)
+    let choice = cfg_list(2)[cfg_num(2)]
+    exit_set(choice, cfg_num(3), if bits > 0 { prefix } else { 0 }, bits)
+    free_bytes(prefix, 16)
+    // while the helper carries the PC, direct connections must go around it
+    flow_set(cfg_num(7), cfg_num(4) != 0, g_get(19) == 1)
+    g_set(14, cfg_num(7))
+}
+
+// --- the helper --------------------------------------------------------------
+
+@capabilities(all)
+fn core_set_helper(v: i64) { g_set(6, v) }
+
+// --- the helper's link and the two ways protection goes away ------------------
+
+// Tells the helper what L should be like: the chosen server's addresses (none:
+// this PC is the way out) and the settings. Does nothing when it was told
+// just that. "" or a sentence; applied only when "".
+@capabilities(all)
+fn core_carry() -> str {
+    let count = g_get(47)
+    let port = g_get(40)
+    let kill = cfg_num(8)
+    let lan = cfg_num(7)
+    let quic = cfg_num(9)
+    let told = core_address_list(CORE_ADDRS, count) + " " + to_string(port) + " " + to_string(kill) + to_string(lan) + to_string(quic)
+    if g_get(19) == 1 and told == core_text(1408) { return "" }
+    // the trial field counts only when nothing is in place yet
+    let says = link_up(CORE_ADDRS, count, port, kill != 0, lan != 0, quic != 0, cfg_num(16) != 0)
+    if says != "" { return says }
+    core_set_text(1408, 400, told)
+    g_set(19, 1)
+    g_set(11, kill)
+    g_set(12, quic)
+    g_set(14, lan)
+    g_set(41, 0)
+    // the new block is in place and the helper has sent an older one away
+    g_set(35, 0)
+    core_apply_live()
+    return ""
+}
+
+// L goes, and with it what an ended knet left. "" from the helper, or its
+// sentence, which is an event too.
+@capabilities(all)
+fn core_link_off() -> str {
+    let says = link_down()
+    if says != "" { event_add(3, says) } else {
+        g_set(35, 0)
+        core_leftover_show()
+    }
+    g_set(19, 0)
+    core_set_text(1408, 400, "")
+    return says
+}
+
+// Undoes everything the switch did, in this order. Only for: the user turns
+// knet off, knet ends, the trial minute ran out, and a first connect that cannot
+// work (nothing is in place then).
+@capabilities(all)
+fn core_down() -> str {
+    let mut says = ""
+    if g_get(17) != 0 { core_proxy_give() }
+    proxy_stop()
+    flow_end_all()
+    g_set(20, 0)
+    if g_get(19) == 1 or (g_get(35) == 1 and link_helper() == "on") { says = core_link_off() }
+    // "down" leaves the spare addresses on the PC's own network: they go now,
+    // not at its next change, and come back at the next start
+    if (g_get(26) > 0 or g_get(13) > 0) and link_helper() == "on" { link_addresses(0, CORE_MINE) }
+    core_set_helper(0)
+    pool_stop()
+    g_set(18, 0)
+    core_practice_stop()
+    core_out_stop()
+    g_set(26, 0)
+    g_set(13, 0)
+    flow_own(CORE_MINE, 0)
+    g_set(31, 0)
+    g_set(32, 0)
+    g_set(41, 0)
+    g_set(44, 0)
+    return says
+}
+
+// The new mode's protection is in place and the tunnel works: what that mode
+// does not use goes now.
+@capabilities(all)
+fn core_release(mode: i64) {
+    if mode != 1 and g_get(17) != 0 { core_proxy_give() }
+    if mode == 2 { proxy_stop() }
+    if mode != 2 {
+        if g_get(19) == 1 {
+            core_link_off()
+            core_apply_live()
+        }
+        // only now may the practice server use the system's own ways again
+        if g_get(15) != 0 and g_get(33) == 1 and cfg_practice(core_row()) {
+            let says = core_practice_start(core_row(), false, "")
+            if says != "" { event_add(3, says) }
+        }
+        if g_get(13) == 0 { core_set_helper(0) }
+    }
+    g_set(32, mode + 1)
+    g_set(41, 0)
+}
+
+// The link without kill switch: after 10 seconds without the tunnel the normal
+// connection comes back, whatever mode is wanted. The helper stays, so no new
+// question.
+@capabilities(all)
+fn core_let_go(seq: i64) {
+    core_link_off()
+    g_set(41, 1)
+    core_apply_live()
+    // after giving up nothing is tried, and the reason stays on the screen
+    let why = if g_get(25) == 1 {
+        core_text(2232) + " Until then this PC uses its normal connection."
+    } else {
+        "The tunnel stayed down for 10 seconds and the kill switch is off, so this PC uses its normal connection again. knet keeps trying."
+    }
+    core_set_text(1000, 408, why)
+    if g_get(3) != 1 { core_show(seq) }
+    event_add(3, why)
+}
+
+// --- up ------------------------------------------------------------------------
+
+@capabilities(all)
+fn core_mode() -> i64 { return cfg_num(0) }
+
+// Cannot work however often it is tried. What is in place stays; with nothing in
+// place everything is undone.
+@capabilities(all)
+fn core_give_up(seq: i64, why: str, helper: i64) -> i64 {
+    if not core_held() { core_down() }
+    if g_get(19) == 0 { core_set_helper(helper) }
+    g_set(20, 0)
+    g_set(25, 1)
+    core_set_text(1000, 408, why)
+    core_set_text(2232, 408, why)
+    core_show(seq)
+    event_add(4, why)
+    return 2
+}
+
+// Did not work this time: 1, so that it is tried again.
+@capabilities(all)
+fn core_fail(seq: i64, why: str) -> i64 {
+    // after the normal connection came back, that is what the screen must say
+    if g_get(41) == 0 { core_set_text(1000, 408, why) }
+    core_show(seq)
+    if why != core_text(1808) {
+        core_set_text(1808, 408, why)
+        event_add(3, why)
+    }
+    return 1
+}
+
+// The helper running: asks Windows when it is not and may_ask. 0 yes, 2 no and
+// trying again will not help, 3 the wish changed meanwhile, 4 it is gone and
+// only the user's click may ask again.
+@capabilities(all)
+fn core_need_helper(seq: i64, may_ask: bool) -> i64 {
+    g_set(30, 0)
+    if link_helper() == "on" {
+        core_set_helper(2)
+        return 0
+    }
+    // the service starts without a question, so nobody has to be there for it
+    if not may_ask and core_service() != "ready" { return 4 }
+    // a test without a stand-in must never raise the real Windows question
+    if core_pretend() and env_get("KNET_HELPER") == "" and env_get("KNET_SERVICE_DRY") != "1" {
+        core_set_helper(3)
+        return 2
+    }
+    if link_start() < 0 { return 2 }
+    core_set_helper(1)
+    link_ask(may_ask)
+    let since = mem_ms()
+    let mut result = 2
+    loop {
+        sleep(100)
+        // first: a helper that turns up after the switch went off is not wanted
+        if g_get(1) != seq or g_get(8) == 1 {
+            // Windows may still be asking; the worker sends the helper away if it turns up
+            g_set(30, 1)
+            core_set_helper(0)
+            result = 3
+            break
+        }
+        let h = link_helper()
+        if h == "on" {
+            core_set_helper(2)
+            result = 0
+            break
+        }
+        if h == "refused" {
+            // 3 (the user said no) only when nothing else is known
+            core_set_helper(if link_ask_says() == "" { 3 } else { 0 })
+            break
+        }
+        let waited = mem_ms() - since
+        if (h == "off" and waited > 3000) or waited > 300000 {
+            core_set_helper(0)
+            break
+        }
+    }
+    core_look_part()
+    return result
+}
+
+// In a test Windows is not touched, unless somebody tests the real helper.
+@capabilities(all)
+fn core_pretend() -> bool { return cfg_testing() and env_get("KNET_LIVE") != "1" }
+
+// "ready", "missing" or "other": the protected copy in Program Files.
+@capabilities(all)
+fn core_look_part() {
+    let mut word = "ready"
+    if core_pretend() {
+        let told = cfg_read_file(cfg_dir() + "\\helper.part").trim()
+        if told == "missing" or told == "other" { word = told }
+    } else {
+        word = helper_part()
+    }
+    core_set_text(2216, 16, word)
+    core_look_service()
+}
+@capabilities(all)
+fn core_part() -> str { return core_text(2216) }
+
+// "none", "ready" or "old": the Windows service. Tests: a file says which.
+@capabilities(all)
+fn core_look_service() {
+    let mut word = "none"
+    if core_pretend() {
+        let told = cfg_read_file(cfg_dir() + "\\service.state").trim()
+        if told == "ready" or told == "old" { word = told }
+    } else {
+        word = service_state()
+    }
+    core_set_text(3240, 16, word)
+}
+@capabilities(all)
+fn core_service() -> str { return core_text(3240) }
+
+// Installs (or repairs) the service, or removes it: one Windows question, and
+// the answer when it is known. "" or a sentence.
+@capabilities(all)
+fn core_service_change(install: bool) -> str {
+    let l = CORE_SERVICE_LOCK
+    lock_take(l)
+    let mut says = ""
+    // the switch went off a moment ago: let what it did be undone first
+    let mut waited = 0
+    while not core_wanted() and core_holding() and waited < 100 {
+        sleep(50)
+        waited = waited + 1
+    }
+    if not install and (core_wanted() or core_holding()) and core_service() != "none" {
+        says = "Turn knet off first, then remove the service."
+    } else {
+        // a helper that runs is the old one, or the one about to be removed
+        if link_helper() == "on" and not core_holding() { link_bye() }
+        if core_pretend() {
+            // a test without rights: the files stand for Windows and the user
+            if file_exists(cfg_dir() + "\\service.refuse") == 1 {
+                says = "You did not approve the Windows question, so nothing changed."
+            } else {
+                cfg_write_file(cfg_dir() + "\\service.state", if install { "ready" } else { "none" })
+            }
+        } else {
+            says = if install { service_install_ask() } else { service_remove_ask() }
+        }
+        core_look_part()
+        if says == "" and core_service() != (if install { "ready" } else { "none" }) {
+            says = "Windows did not make the change to knet's service. Restart the PC and try again."
+        }
+    }
+    lock_give(l)
+    return says
+}
+
+// Spare addresses on this PC for the practice server. Call with the helper on.
+@capabilities(all)
+fn core_hold_addresses(count: i64) {
+    let seen = link_address_seq()
+    let n = link_addresses(count, CORE_MINE)
+    g_set(26, if n > 0 and count > 0 { n } else { 0 })
+    g_set(13, count)
+    g_set(39, seen)
+    flow_own(CORE_MINE, g_get(26))
+}
+
+@capabilities(all)
+fn core_failed(name: str, here: bool, code: i64) -> str {
+    if here and code < 0 { return "knet's own server on this PC did not answer. knet starts it again." }
+    if code == -1 { return name + " did not answer. Check that it is running." }
+    if code == -2 { return name + " did not answer in 10 seconds. Check that it is running." }
+    return pool_says(code)
+}
+
+@capabilities(all)
+fn core_port_taken(port: i64) -> str {
+    return "Port " + to_string(port) + " on this PC is used by another program. Choose another port in Settings."
+}
+
+@capabilities(all)
+fn core_port_free(port: i64) -> bool {
+    let at = mem_new(16)
+    addr_read("127.0.0.1", at)
+    let fd = kryos_tcp_listen_addr(at, port, 1)
+    free_bytes(at, 16)
+    if fd > 0 { tcp_close(fd) }
+    return fd > 0
+}
+
+// The local proxy on the port in the settings. When that port is taken the one
+// that listens goes on listening.
+@capabilities(all)
+fn core_listen() -> bool {
+    let port = cfg_num(6)
+    let old = proxy_port()
+    g_set(10, port)
+    if old == port { return true }
+    if proxy_start(port) >= 0 { return true }
+    if old > 0 { proxy_start(old) }
+    return false
+}
+
+// One sign-in. Its answer counts only when nobody has asked for another since.
+@capabilities(all)
+fn core_open(n: i64) {
+    let code = pool_open(10000)
+    if g_get(50) == n {
+        g_set(52, code)
+        g_set(51, n)
+    }
+}
+
+// The server's keys into the pool and a first sign-in. 0, or a code of pool_says.
+// A silent server takes 10 seconds: meanwhile settings and the switch are still
+// followed, so it runs on a thread of its own.
+@capabilities(all)
+fn core_sign_in(seq: i64, row: i64, keys: i64, count: i64) -> i64 {
+    pool_set(CORE_ADDRS, count, cfg_row_num(row, 8), keys, keys + 32)
+    let until = mem_ms() + (if cfg_rented(row) { 0 } else { 8000 })
+    loop {
+        let n = g_add(50, 1)
+        spawn core_open(n)
+        while g_get(51) != n {
+            if core_stale(seq) { return -7 }
+            core_follow(seq)
+            sleep(20)
+        }
+        // a server that was just started needs a moment before it listens
+        if g_get(52) != -1 or mem_ms() >= until { return g_get(52) }
+        sleep(100)
+    }
+    return -1
+}
+
+// What a signed-in server said about itself.
+@capabilities(all)
+fn core_welcome(row: i64, practice: bool) {
+    let out = mem_new(48)
+    let (flags, bits) = pool_hello(out, out + 24)
+    if flags >= 0 {
+        let prefix = if (flags & 2) != 0 and not practice { addr_text(out) } else { "" }
+        if flags != cfg_row_num(row, 16) or bits != cfg_row_num(row, 24) or prefix != cfg_row_text(row, 672) { core_changed() }
+        cfg_row_put(row, 16, flags)
+        cfg_row_put(row, 24, bits)
+        cfg_row_set(row, 672, 72, prefix)
+    }
+    free_bytes(out, 48)
+}
+
+// Does every step that is not done yet; also used to try again. fresh: the user
+// asked just now, so Windows may be asked and its proxy setting taken again.
+// 0 on, 1 failed (try later), 2 gave up, 3 the wish changed.
+@capabilities(all)
+fn core_up(seq: i64, fresh: bool) -> i64 {
+    let row = core_row()
+    let practice = cfg_practice(row)
+    let mode = core_mode()
+    let out = core_out(row)
+    // the server that knet talks to runs on this PC
+    let here = practice or out
+    let name = cfg_row_text(row, 104)
+    let gone = "The Windows part of knet stopped, so this PC uses its normal connection. Turn knet on again."
+
+    if fresh { g_set(53, g_get(35)) }
+    let laptop = if practice { cfg_num(15) } else { 0 }
+    if mode == 2 or laptop > 0 {
+        let h = core_need_helper(seq, fresh)
+        if h == 3 { return 3 }
+        if h == 4 { return core_give_up(seq, gone, 0) }
+        if h == 2 {
+            let said = link_ask_says()
+            if g_get(6) == 3 and said == "" { return core_give_up(seq, if core_held() { "You did not approve the Windows question. What goes through knet waits until you choose another way or turn knet off." } else { "You did not approve the Windows question, so nothing changed." }, 3) }
+            return core_give_up(seq, if said != "" { said } else { "The Windows part of knet did not start. Turn knet on again." }, 0)
+        }
+    }
+    if laptop > 0 or (g_get(26) > 0 and link_helper() == "on") { core_hold_addresses(laptop) }
+    if core_stale(seq) { return 3 }
+
+    if out {
+        let (n, words) = if cfg_free(row) { core_free_up(seq, row, fresh) } else { core_way_up(seq, row) }
+        if n == 3 { return 3 }
+        if n == 2 { return core_give_up(seq, words, 0) }
+        // Another file is tried at once, until each had its turn. After that they
+        // take turns with the usual pauses, and without a word: it would be the same.
+        if n == 1 and cfg_way(row) {
+            let left = core_ways() - g_get(46)
+            if core_way_step(seq, row, words, left > 0) and left > 1 { g_add(7, 1) }
+            if left < 1 { core_set_text(1808, 408, words) }
+        }
+        if n != 0 { return core_fail(seq, words) }
+    } else {
+        core_out_stop()
+        if practice {
+            // while the helper carries the PC, anything else would send its
+            // connections back into knet's own adapter
+            let says = core_practice_start(row, mode == 2 or g_get(19) == 1, "")
+            if says != "" { return core_give_up(seq, says, 0) }
+        } else {
+            core_practice_stop()
+        }
+    }
+    let keys = mem_new(64)
+    if not core_keys(row, keys) {
+        free_bytes(keys, 64)
+        return core_give_up(seq, "The key for this server cannot be read. Remove the server and pair it again.", 0)
+    }
+    // none for L when this PC is the way out
+    let count = if here { core_lookup("127.0.0.1", CORE_ADDRS) } else { core_addresses(row, CORE_ADDRS) }
+    let mut code = -1
+    let mut why = ""
+    if count < 1 {
+        why = "The name of " + name + " could not be found. Check your internet connection."
+    } else {
+        g_set(47, if here { 0 } else { count })
+        g_set(40, cfg_row_num(row, 8))
+        // with L up the helper hears of the new server first, or knet's own
+        // connection to it goes into the adapter
+        if g_get(19) == 1 { why = core_carry() }
+        if why == "" {
+            code = core_sign_in(seq, row, keys, count)
+            if code != 0 { why = core_failed(name, here, code) }
+            // one that hangs is started again with the next try
+            if here and code != 0 and code != -7 { core_practice_stop() }
+            // the DNS connections belong to the pool that was just set up
+            if mode == 2 or g_get(19) == 1 { core_dns_apply() }
+        }
+    }
+    mem_zero(keys, 64)
+    free_bytes(keys, 64)
+    if core_stale(seq) { return 3 }
+    if why != "" { return core_fail(seq, why) }
+    g_set(18, 1)
+    if not here {
+        let last = core_address_list(CORE_ADDRS, count)
+        if last != cfg_row_text(row, 1800) { cfg_row_set(row, 1800, 400, last) }
+    }
+    core_welcome(row, here)
+
+    // the new mode's own protection
+    if mode != 2 and not core_listen() { return core_give_up(seq, core_port_taken(cfg_num(6)), 0) }
+    core_apply_live()
+    if mode == 1 {
+        let port = cfg_num(6)
+        let mut ok = true
+        if g_get(17) == 0 or (fresh and not core_proxy_ours()) {
+            ok = core_proxy_take(port)
+            if ok { g_set(31, 0) }
+        } elif g_get(17) != port or g_get(38) != cfg_num(7) {
+            ok = core_proxy_point(port)
+        }
+        if not ok { return core_give_up(seq, "knet could not change the Windows proxy setting.", 0) }
+    }
+    if mode == 2 {
+        let says = core_carry()
+        if says != "" {
+            // something else is held and L cannot be had: that will not pass
+            if g_get(17) != 0 or (g_get(32) == 1 and proxy_port() > 0) or not (g_get(41) == 1 or g_get(19) == 1) { return core_give_up(seq, says, 2) }
+            return core_fail(seq, says)
+        }
+    }
+    if core_stale(seq) { return 3 }
+
+    // the helper may still say that Windows does not carry the traffic
+    if mode == 2 {
+        let (state, sentence) = link_state()
+        g_set(43, if state == "blocked" or state == "failed" { 1 } else { 0 })
+        if g_get(43) == 1 { return core_fail(seq, sentence) }
+    }
+
+    core_release(mode)
+    // "Turn on again" after a knet that was ended hard: this mode brings no new
+    // helper that would take over from the old one, so it is asked for
+    if mode != 2 and g_get(53) == 1 { core_restore(seq) }
+    g_set(53, 0)
+    g_set(21, 0)
+    g_set(28, 0)
+    g_set(44, 0)
+    if not core_say(seq, 2, core_text(CORE_NOTE)) { return 3 }
+    g_set(20, 1)
+    core_set_text(1808, 408, "")
+    cfg_row_put(row, 40, time_now())
+    cfg_save()
+    if out { g_set(5, way_far()) }
+    g_set(63, comfort_clock())
+    event_add(2, core_up_says(row))
+    // after "New address" home is not asked, so that no service can link the two
+    if g_get(64) != 0 {
+        g_set(64, 0)
+        g_add(37, 1)
+    } else {
+        g_add(22, 1)
+    }
+    return 0
+}
+
+@capabilities(all)
+fn core_up_says(row: i64) -> str {
+    if not cfg_free(row) { return "The tunnel is up." }
+    let city = core_text(CORE_CITY)
+    let (name, by, servers, all) = core_land(core_text(CORE_HERE))
+    return "The tunnel is up. Sites see " + (if city != "" { city + ", " + name } else { core_the(name) }) + "."
+}
+
+// --- while wanted ----------------------------------------------------------------
+
+// Kill switch, home network, QUIC and name server take effect at once,
+// connected, blocked or while a server is being asked.
+@capabilities(all)
+fn core_follow(seq: i64) {
+    // the worker deals with that first: a new word to the helper would hide it
+    if core_trial_over() { return }
+    // while "connecting" is shown the status is left alone
+    let shown = g_get(3) != 1
+    if g_get(17) != 0 and g_get(31) == 0 and g_get(38) != cfg_num(7) { core_proxy_point(g_get(17)) }
+    if g_get(14) != cfg_num(7) and g_get(19) == 0 { core_apply_live() }
+    core_look_proxy(seq)
+
+    // L: as told, or back at once when the kill switch is turned on after it was let go
+    let let_go = g_get(41) == 1
+    if (g_get(19) == 1 or (let_go and cfg_num(8) != 0 and core_mode() == 2)) and mem_ms() >= g_get(48) {
+        let before = core_text(1408)
+        let says = core_carry()
+        if says != "" {
+            g_set(48, mem_ms() + 2000)
+            if says != core_text(1808) {
+                core_set_text(1808, 408, says)
+                event_add(3, says)
+            }
+        } elif core_text(1408) != before {
+            if let_go { core_set_text(1000, 408, if g_get(25) == 1 { core_text(2232) } else { "The tunnel is down. knet keeps trying to reach the server." }) }
+            if shown { core_show(seq) }
+        }
+    }
+    if g_get(19) == 1 and core_text(488) != core_dns_key() { core_dns_apply() }
+
+    // R4: nothing works for 10 seconds, without kill switch
+    if g_get(20) == 0 and g_get(19) == 1 and g_get(11) == 0 and g_get(44) != 0 and mem_ms() - g_get(44) >= 10000 { core_let_go(seq) }
+}
+
+// What else can change between two tries, with the smallest change.
+@capabilities(all)
+fn core_adjust(seq: i64) {
+    let mode = core_mode()
+    if mode != 2 and proxy_port() > 0 and g_get(10) != cfg_num(6) {
+        let old = proxy_port()
+        if not core_listen() {
+            // it goes on as it was, and the setting says so
+            event_add(4, core_port_taken(cfg_num(6)))
+            cfg_put(6, old)
+            g_set(10, old)
+            cfg_save()
+            core_changed()
+        } elif g_get(17) != 0 and not core_proxy_point(proxy_port()) {
+            core_give_up(seq, "knet could not change the Windows proxy setting.", 0)
+        }
+    }
+    core_follow(seq)
+
+    if g_get(20) == 1 and cfg_practice(core_row()) and (g_get(13) != cfg_num(15) or (g_get(13) > 0 and g_get(39) != link_address_seq())) {
+        let count = cfg_num(15)
+        // for another list after a change of network nobody is asked anything
+        let h = if count == 0 and g_get(26) == 0 { 4 } else { core_need_helper(seq, g_get(13) != count) }
+        if h == 0 {
+            core_hold_addresses(count)
+        } elif h == 2 or h == 4 {
+            g_set(13, count)
+            g_set(39, link_address_seq())
+            if h == 2 { event_add(3, "Windows did not start the helper, so this PC has no spare addresses.") }
+        }
+        core_apply_live()
+    }
+}
+
+// The tunnel stopped working. What goes through it fails until it is back; what
+// is open may live through it.
+@capabilities(all)
+fn core_lost(seq: i64, why: str) {
+    g_set(20, 0)
+    pool_stop()
+    g_set(44, mem_ms())
+    g_set(46, 0)
+    g_set(45, mem_ms() + core_wait_ms(0))
+    core_set_text(1000, 408, why)
+    core_set_text(1808, 408, why)
+    core_show(seq)
+    event_add(4, "The tunnel was lost.")
+}
+
+// Has somebody else changed the Windows proxy? Every 2 seconds.
+@capabilities(all)
+fn core_look_proxy(seq: i64) {
+    let now = mem_ms()
+    if g_get(17) == 0 or now < g_get(49) { return }
+    g_set(49, now + 2000)
+    let changed = if core_proxy_ours() { 0 } else { 1 }
+    // never set back behind the user's back
+    if changed != g_get(31) {
+        g_set(31, changed)
+        if changed == 1 { event_add(4, "Windows no longer sends the browsers through knet.") }
+        if g_get(3) != 1 { core_show(seq) }
+    }
+}
+
+// Is everything still in place and does the tunnel still work?
+@capabilities(all)
+fn core_check(seq: i64) {
+    // a helper that goes away in its trial minute is the trial's business
+    if core_trial_over() { return }
+    let now = mem_ms()
+    // the helper's process is gone, and with it the block and the routes
+    if g_get(19) == 1 and link_helper() != "on" {
+        g_set(19, 0)
+        g_set(26, 0)
+        flow_own(CORE_MINE, 0)
+        core_set_text(1408, 400, "")
+        core_apply_live()
+        pool_stop()
+        core_give_up(seq, "The Windows part of knet stopped, so this PC uses its normal connection. Turn knet on again.", 0)
+        return
+    }
+    if g_get(26) > 0 and link_helper() != "on" {
+        g_set(26, 0)
+        // only the user's click asks Windows again
+        g_set(13, cfg_num(15))
+        g_set(39, link_address_seq())
+        flow_own(CORE_MINE, 0)
+        core_set_helper(0)
+        core_apply_live()
+    }
+    if g_get(19) == 1 {
+        let (state, sentence) = link_state()
+        let blocked = if state == "blocked" or state == "failed" { 1 } else { 0 }
+        // up again after "blocked": worth trying at once
+        if blocked == 0 and g_get(43) == 1 { g_add(7, 1) }
+        g_set(43, blocked)
+        if blocked == 1 and g_get(20) == 1 { core_lost(seq, if sentence != "" { sentence } else { "The connection through Windows failed." }) }
+    }
+    let row = core_row()
+    if core_out(row) and g_get(60) == row + 1 {
+        let (state, why) = way_state()
+        let was = g_get(69)
+        g_set(69, state)
+        if g_get(20) == 1 and state != 2 {
+            core_lost(seq, core_out_name(row) + " stopped answering. knet keeps trying to reach it.")
+            g_set(45, now)
+            return
+        }
+        // it came back by itself between two tries
+        if g_get(20) == 0 and g_get(25) == 0 and state == 2 and was != 2 { g_set(45, now) }
+        if g_get(20) == 1 and core_beyond(seq, row) { return }
+    }
+    if g_get(20) == 1 {
+        if g_get(21) == 1 {
+            core_lost(seq, "The server stopped answering. knet keeps trying to reach it.")
+        } elif core_practice_dead() {
+            core_lost(seq, "The practice server stopped. knet is starting it again.")
+            g_set(45, now)
+        }
+    }
+}
+
+// A new wish while wanted is a switch, not off and on: what protects stays.
+@capabilities(all)
+fn core_switch() {
+    flow_end_all()
+    pool_stop()
+    g_set(5, -1)
+    g_set(20, 0)
+    g_set(21, 0)
+    g_set(25, 0)
+    g_set(28, 0)
+    g_set(46, 0)
+    g_set(48, 0)
+    // Connect takes the Windows proxy again when somebody else changed it
+    if g_get(31) == 1 and core_mode() == 1 and core_proxy_take(g_get(17)) { g_set(31, 0) }
+    if g_get(44) == 0 { g_set(44, mem_ms()) }
+    core_set_text(1808, 408, "")
+}
+
+@capabilities(all)
+fn core_wait_ms(tries: i64) -> i64 {
+    return [1000, 2000, 5000, 10000, 20000, 30000][if tries > 5 { 5 } else { tries }]
+}
+
+@capabilities(all)
+fn core_try(seq: i64, fresh: bool) {
+    if core_up(seq, fresh and g_get(58) == 0) == 1 {
+        g_set(45, mem_ms() + core_wait_ms(g_get(46)))
+        g_add(46, 1)
+    } else {
+        g_set(45, 0)
+    }
+}
+
+// The minute is over without "keep": off, and it does not come back by itself.
+@capabilities(all)
+fn core_trial_end() {
+    g_set(34, 1)
+    core_down()
+    let why = "The minute was over without Keep, so knet turned itself off. Your normal connection is back."
+    // not by "turn on when it starts" either
+    cfg_put(30, 1)
+    cfg_save()
+    // written before the state says off: whoever sees off finds the event
+    event_add(3, why)
+    let l = CORE_LOCK
+    lock_take(l)
+    g_set(0, 0)
+    g_set(1, g_get(1) + 1)
+    g_set(2, g_get(1))
+    core_set_status(0, why)
+    lock_give(l)
+}
+
+// --- left over from before -------------------------------------------------------
+
+// The adapter of a knet that was ended hard. Tests: a file stands for it.
+@capabilities(all)
+fn core_adapter_there() -> bool {
+    if core_pretend() { return file_exists(cfg_dir() + "\\leftover") == 1 }
+    return net_here("knet")
+}
+
+// While it is there and no helper of ours is connected, the PC is blocked.
+@capabilities(all)
+fn core_leftover_show() {
+    let l = CORE_LOCK
+    lock_take(l)
+    if g_get(35) == 1 {
+        if g_get(0) == 0 { core_set_status(3, core_leftover_why()) }
+    } elif g_get(0) == 0 and g_get(3) == 3 {
+        core_set_status(0, "")
+    }
+    lock_give(l)
+}
+
+@capabilities(all)
+fn core_leftover_look() {
+    if g_get(35) == 0 { return }
+    // a helper alone lifts nothing: only its "up" or "down" does
+    if not core_adapter_there() { g_set(35, 0) }
+    core_leftover_show()
+}
+
+// "Restore my connection": a helper, and "down", which also tells the old one.
+@capabilities(all)
+fn core_restore(seq: i64) {
+    g_set(36, 0)
+    if g_get(35) == 0 { return }
+    if core_need_helper(seq, true) != 0 {
+        if link_ask_says() != "" { event_add(3, link_ask_says()) }
+        return
+    }
+    core_link_off()
+    core_set_helper(0)
+    core_leftover_look()
+}
+
+@capabilities(all)
+fn core_worker() {
+    let mut active = false
+    let mut kicked = 0
+    let mut left = 0
+    while g_get(8) == 0 {
+        let seq = g_get(1)
+        if g_get(36) == 1 { core_restore(seq) }
+        if g_get(35) == 1 and mem_ms() >= left {
+            left = mem_ms() + 2000
+            core_leftover_look()
+        }
+        if g_get(0) == 0 {
+            if active {
+                let says = core_down()
+                active = false
+                // the block may still stand: then this is no pause
+                if says != "" and g_get(57) != 0 {
+                    comfort_forget_pause()
+                    event_add(3, "The pause was dropped: knet could not undo everything.")
+                }
+                if says != "" and g_get(35) == 0 {
+                    let l = CORE_LOCK
+                    lock_take(l)
+                    if g_get(0) == 0 { core_set_status(0, says) }
+                    lock_give(l)
+                }
+                if says == "" and g_get(35) == 0 { event_add(1, if g_get(57) != 0 { "Your normal connection is back for the pause." } else { "knet is off. Your normal connection is back." }) }
+            }
+            g_set(2, seq)
+            // it stays for a pause, which is not off for good
+            if g_get(24) != 0 and g_get(57) == 0 { core_watch_off() }
+            if g_get(30) == 1 {
+                let helper = link_helper()
+                if helper != "asking" {
+                    if helper == "on" { link_bye() }
+                    g_set(30, 0)
+                }
+            }
+        } elif active and core_trial_over() {
+            core_trial_end()
+            active = false
+        } elif seq != g_get(2) {
+            if active { core_switch() } else { g_set(46, 0) }
+            active = true
+            g_set(2, seq)
+            g_set(25, 0)
+            g_set(44, mem_ms())
+            g_set(64, 0)
+            for r in cfg_order() { core_way_clear(r) }
+            free_nudge()
+            kicked = g_get(7)
+            core_say(seq, 1, "")
+            event_add(1, "Connecting to the server.")
+            core_watch_on()
+            core_try(seq, true)
+        } else {
+            core_check(seq)
+            core_adjust(seq)
+            if g_get(25) == 0 and g_get(20) == 0 {
+                if g_get(7) != kicked or (g_get(45) != 0 and mem_ms() >= g_get(45)) {
+                    kicked = g_get(7)
+                    core_try(seq, false)
+                }
+            } else {
+                kicked = g_get(7)
+                if g_get(20) == 1 and (g_get(64) != 0 or core_move_due()) { core_move(seq) }
+            }
+        }
+        sleep(50)
+    }
+    if active { core_down() }
+    core_watch_off()
+    g_set(27, 1)
+}
+
+// --- the threads that watch --------------------------------------------------
+
+// An echo every 5 seconds; two unanswered ones mean the tunnel is gone.
+@capabilities(all)
+fn core_pinger() {
+    let mut next = 0
+    while g_get(8) == 0 {
+        sleep(100)
+        if g_get(20) == 0 {
+            next = mem_ms() + 1000
+            continue
+        }
+        if mem_ms() < next { continue }
+        let started = mem_ms()
+        let seq = g_get(1)
+        let ms = pool_ping(3000)
+        if g_get(20) == 0 or g_get(1) != seq { continue }
+        if ms >= 0 {
+            let row = core_row()
+            // that was only the way to our own process: the real way is longer
+            let far = if core_out(row) { way_far() } else { ms }
+            if g_get(20) == 0 or g_get(1) != seq or row != core_row() { continue }
+            next = started + (if far < 0 { 1000 } else { 5000 })
+            g_set(28, 0)
+            g_set(5, far)
+            if far < 0 { continue }
+            cfg_row_put(row, 32, far)
+            cfg_row_put(row, 40, time_now())
+        } else {
+            g_set(28, g_get(28) + 1)
+            if g_get(28) >= 2 { g_set(21, 1) }
+            next = started + 4000
+        }
+    }
+}
+
+// Does something on this PC keep knet itself off the network, a firewall or a
+// security program? Aiming a UDP socket sends nothing, but Windows asks its
+// filters at once, and 10013 is their no. The tests say it with a file instead.
+@capabilities(all)
+fn core_barred() -> bool {
+    if cfg_testing() { return file_exists(cfg_dir() + "\\barred") == 1 }
+    let aim = win_fn(60, "ws2_32.dll", "connect")
+    let why = win_fn(63, "ws2_32.dll", "WSAGetLastError")
+    let s = call3(win_fn(64, "ws2_32.dll", "socket"), 2, 2, 17)
+    if s == -1 { return false }
+    let to = mem_new(16)
+    mem_zero(to, 16)
+    put8(to, 2)
+    put16(to + 2, 443)
+    put32(to + 4, 16843009)
+    let refused = win_u32(call3(aim, s, to, 16)) != 0 and win_u32(call0(why)) == 10013
+    call1(win_fn(66, "ws2_32.dll", "closesocket"), s)
+    free_bytes(to, 16)
+    return refused
+}
+
+// CreateProcessW with the command line as written: cmd.exe does not split its
+// line the way other programs do, so win_start cannot be used. flags
+// 134217728 no window, 16 a new console window. The process handle or 0.
+@capabilities(all)
+fn core_raw_start(path: str, line: str, flags: i64) -> i64 {
+    let wp = win_wide(path)
+    let wl = win_wide(line)
+    let si = mem_new(104)
+    let pi = mem_new(24)
+    write_i32(si, 104)
+    let ok = win_u32(win_calln(win_k(28, "CreateProcessW"), [wp, wl, 0, 0, 0, flags, 0, 0, si, pi]))
+    let mut handle = 0
+    if ok != 0 {
+        win_close(read_i64(pi + 8))
+        handle = read_i64(pi)
+    }
+    free_bytes(pi, 24)
+    free_bytes(si, 104)
+    win_wfree(wl)
+    win_wfree(wp)
+    return handle
+}
+
+// Once a second: the counters, and while the tunnel is down whether something
+// here keeps knet offline and whether the network is another one: a change of
+// either is worth a try at once.
+@capabilities(all)
+fn core_clock() {
+    let mut asked = 0
+    let way = mem_new(128)
+    let mut last = 0
+    let mut known = false
+    while g_get(8) == 0 {
+        // not the wall clock: that one jumps when it is set
+        stats_tick(mem_ms() / 1000)
+        let wanted = g_get(0) == 1
+        if not wanted or g_get(20) == 1 {
+            asked = 0
+            g_set(9, 0)
+        } elif asked == 0 or mem_ms() - asked >= 3000 {
+            asked = mem_ms()
+            let was = g_get(9)
+            g_set(9, if core_barred() { 1 } else { 0 })
+            if g_get(9) != was { g_add(7, 1) }
+        }
+        if g_get(20) == 1 {
+            known = false
+        } elif wanted {
+            let dest = mem_new(16)
+            mem_zero(way, 128)
+            addr_read("1.1.1.1", dest)
+            // the real way out: not the knet adapter's own routes
+            net_real_route(dest, net_luid_of("knet"), way)
+            free_bytes(dest, 16)
+            let mut sum = 1
+            let mut i = 0
+            while i < 6 {
+                sum = wrapping_add(wrapping_mul(sum, 31), read_i64(way + i * 8))
+                i = i + 1
+            }
+            if known and sum != last {
+                // another network: the lists that could not be had may be asked for again
+                free_nudge()
+                g_add(7, 1)
+            }
+            last = sum
+            known = true
+        }
+        sleep(1000 - mem_ms() % 1000)
+    }
+}
+
+@capabilities(all)
+fn core_seen_put(i: i64, ip: str, country: str) {
+    let l = CORE_LOCK
+    lock_take(l)
+    text_put(CORE_T + 600 + i * 88, 72, ip)
+    text_put(CORE_T + 672 + i * 88, 16, country)
+    lock_give(l)
+}
+
+// What an outside service sees. 0 and 1 through the tunnel (IPv4, IPv6), 2 and
+// 3 from home. Way 0 goes around a knet adapter, so home can always be asked.
+// Home is not asked after "New address", so that no service can link the two.
+@capabilities(all)
+fn core_look(home: bool) {
+    let on = g_get(20) == 1
+    let server = cfg_server_id()
+    let mut i = 0
+    while i < 4 {
+        let family = if i % 2 == 0 { 4 } else { 6 }
+        let tunnel = i < 2
+        if (on and tunnel) or (home and not tunnel) {
+            let (ip, country) = tools_seen(if tunnel { 1 } else { 0 }, family)
+            // an answer about the server before this one is not shown
+            if not tunnel or server == cfg_server_id() { core_seen_put(i, ip, country) }
+        }
+        i = i + 1
+    }
+    g_set(29, time_now())
+}
+
+@capabilities(all)
+fn core_looker() {
+    let mut asked = 0
+    let mut renewed = 0
+    let mut at = 0
+    let mut looked = false
+    while g_get(8) == 0 {
+        sleep(200)
+        if cfg_num(14) == 0 { continue }
+        // a window that asked for the state lately is open
+        let open = mem_ms() - g_get(23) < 70000
+        if g_get(22) != asked or (open and looked and mem_ms() - at >= 600000) {
+            asked = g_get(22)
+            renewed = g_get(37)
+            at = mem_ms()
+            looked = true
+            core_look(true)
+        } elif g_get(37) != renewed {
+            renewed = g_get(37)
+            core_look(false)
+        }
+    }
+}
+
+// What sites saw through the tunnel is not so any more.
+@capabilities(all)
+fn core_forget_seen() {
+    core_seen_put(0, "", "")
+    core_seen_put(1, "", "")
+}
+
+// Another server is the chosen one now.
+@capabilities(all)
+fn core_server_changed() {
+    exit_new()
+    core_forget_seen()
+}
+
+@capabilities(all)
+fn core_start() {
+    g_set(5, -1)
+    core_look_part()
+    // The adapter of a block that was ended a moment ago is on its way out: that is
+    // no block. One that stays for two seconds is.
+    let until = mem_ms() + 2000
+    while core_adapter_there() {
+        if mem_ms() >= until {
+            g_set(35, 1)
+            core_leftover_show()
+            break
+        }
+        sleep(50)
+    }
+    spawn core_worker()
+    spawn core_pinger()
+    spawn core_clock()
+    spawn core_looker()
+}
+
+// Undoes everything and waits for it, at most ms.
+@capabilities(all)
+fn core_end(ms: i64) {
+    // the note that knet was paused stays, so the next start can say so
+    g_set(57, 0)
+    core_want(false)
+    g_set(8, 1)
+    let until = mem_ms() + ms
+    while g_get(27) == 0 and mem_ms() < until { sleep(20) }
+    if g_get(17) != 0 { core_proxy_give() }
+    link_bye()
+}
+
+// Sign-out and shutdown leave two seconds: the proxy first, from this thread.
+@capabilities(all)
+fn core_sign_out() {
+    core_proxy_back()
+    g_set(57, 0)
+    core_want(false)
+}
+
+// --- a new address -----------------------------------------------------------
+
+// For the page and the tray. "" or a sentence. A free server has one address, so
+// a new one is another server; the worker changes to it.
+@capabilities(all)
+fn core_new_address() -> str {
+    if cfg_free(core_row()) {
+        if core_status() != 2 { return "knet is not on, so there is no address to change." }
+        let next = core_free_next()
+        if next < 0 { return core_no_other() }
+        g_set(64, next + 1)
+        return ""
+    }
+    if cfg_way(core_row()) { return "This server has one address. Choose another server for another address." }
+    exit_new()
+    if cfg_num(5) != 0 { flow_end_tunnel() }
+    core_forget_seen()
+    g_add(37, 1)
+    event_add(1, "New addresses from now on.")
+    return ""
+}

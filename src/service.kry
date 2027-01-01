@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The helper as a Windows service, installed with one approval and started by
+// knet with none. The service is the protected copy of knet.exe running
+// `service <SID of the user>`; knet starts it with a port and a secret, and it
+// is then the same helper as the one Windows asks about (helper_serve): the
+// same words, the same checks, no path, command or file name from outside.
+//
+// knet ended while its kill switch was on: the service goes on blocking and
+// stays "running", because Windows soon ends a service that said "stopped". It
+// cannot be started then, so the next knet leaves port and secret in the user's
+// registry (service_call), and the same process connects to it.
+//
+// The service listens on nothing. It connects back to the port it was given and
+// serves only a program that runs as the user, at medium integrity or higher,
+// outside an app container, and whose file holds the same bytes as the
+// protected copy. knet serves the helper only when the connection comes from the
+// process Windows names as the service "knet".
+use mem
+use win
+use netcfg
+use wintun
+use helper
+use std::ffi::{open, sym, call1, call3, call4, call5, call6, read_i32, read_i64, write_i32, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_service_begin(name: i64, len: i64) -> i64
+    fn kryos_service_arg(i: i64, out: i64, room: i64) -> i64
+    fn kryos_service_status(state: i64, code: i64) -> i64
+}
+
+fn service_name() -> str { return "knet" }
+
+// Where knet leaves a call for a service that still blocks for a knet that was
+// ended: value "call" of the key "Call" in this one of the user's own registry,
+// only for as long as it takes. Tests have their own.
+fn service_call_key() -> str { return "Software\\knet" }
+
+// --- what Windows is told ----------------------------------------------------
+
+// The user: ask about it, start it, read this list. Nothing else: not stop,
+// not change, not delete. Administrators everything, Windows itself what it
+// always has. Nobody else is named, so nobody else may do anything.
+fn service_sddl(sid: str) -> str {
+    return "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCLCRPLORC;;;" + sid + ")"
+}
+
+fn service_binpath(copy: str, sid: str) -> str { return "\"" + copy + "\" service " + sid }
+
+// Every other privilege is taken out of the service's token by Windows.
+// SeLoadDriver and SeImpersonate: for Wintun making its adapter.
+fn service_privileges() -> [str] {
+    return ["SeChangeNotifyPrivilege", "SeLoadDriverPrivilege", "SeImpersonatePrivilege"]
+}
+
+// The SID of a person: a local, domain or Microsoft Entra account.
+@capabilities(ffi, net)
+fn service_sid_good(sid: str) -> bool {
+    let n = len(sid)
+    if n < 12 or n > 184 { return false }
+    if not sid.starts_with("S-1-5-21-") and not sid.starts_with("S-1-12-1-") { return false }
+    let t = helper_ptr(sid)
+    let mut i = 1
+    while i < n {
+        let c = get8(t + i)
+        if c != 45 and (c < 48 or c > 57) { return false }
+        i = i + 1
+    }
+    let w = win_wide(sid)
+    let out = mem_new(8)
+    let ok = (net_call("advapi32.dll", "ConvertStringSidToSidW", [w, out]) & 4294967295) != 0
+    if ok { net_call("kernel32.dll", "LocalFree", [read_i64(out)]) }
+    free_bytes(out, 8)
+    win_wfree(w)
+    return ok
+}
+
+// A wide string that Windows gave, "" for none.
+@capabilities(ffi)
+fn service_narrow(p: i64) -> str {
+    if p == 0 { return "" }
+    let n = net_call("kernel32.dll", "lstrlenW", [p]) & 4294967295
+    return if n > 4000 { "" } else { win_narrow(p, n) }
+}
+
+// --- who is at the other end -------------------------------------------------
+
+// Token information number `class` of a token, into buf (256 bytes).
+@capabilities(ffi)
+fn service_token_info(token: i64, class: i64, buf: i64, got: i64) -> bool {
+    mem_zero(buf, 256)
+    return (net_call("advapi32.dll", "GetTokenInformation", [token, class, buf, 256, got]) & 4294967295) != 0
+}
+
+// The person (SID), integrity level and app container flag of a process handle.
+// ("", -1, true) when Windows does not say.
+@capabilities(ffi)
+fn service_identity(process: i64) -> (str, i64, bool) {
+    let out = mem_new(8)
+    let buf = mem_new(256)
+    let got = mem_new(8)
+    let mut sid = ""
+    let mut level = -1
+    let mut boxed = true
+    // TOKEN_QUERY
+    if (net_call("advapi32.dll", "OpenProcessToken", [process, 8, out]) & 4294967295) != 0 {
+        let token = read_i64(out)
+        // 1 TokenUser: a pointer to the SID first
+        if service_token_info(token, 1, buf, got) {
+            if (net_call("advapi32.dll", "ConvertSidToStringSidW", [read_i64(buf), out]) & 4294967295) != 0 {
+                sid = service_narrow(read_i64(out))
+                net_call("kernel32.dll", "LocalFree", [read_i64(out)])
+            }
+        }
+        // 25 TokenIntegrityLevel: the level is the last part of the SID
+        if service_token_info(token, 25, buf, got) {
+            let s = read_i64(buf)
+            let count = get8(s + 1)
+            if count > 0 { level = read_i32(s + 8 + 4 * (count - 1)) & 4294967295 }
+        }
+        // 29 TokenIsAppContainer
+        if service_token_info(token, 29, buf, got) { boxed = read_i32(buf) != 0 }
+        win_close(token)
+    }
+    free_bytes(out, 8)
+    free_bytes(buf, 256)
+    free_bytes(got, 8)
+    return (sid, level, boxed)
+}
+
+// This process's own SID, "" when Windows does not say.
+@capabilities(ffi)
+fn service_own_sid() -> str {
+    let (sid, level, boxed) = service_identity(-1)
+    return sid
+}
+
+// "" when the process pid may give the helper its words, else why not.
+// reference: the knet.exe it must be a copy of.
+@capabilities(ffi, net)
+fn service_program_why(pid: i64, owner: str, reference: str) -> str {
+    // PROCESS_QUERY_LIMITED_INFORMATION. While the handle is open the number
+    // cannot become another process.
+    let h = if pid <= 0 { 0 } else { net_call("kernel32.dll", "OpenProcess", [4096, 0, pid]) }
+    if h == 0 { return "the program could not be looked at" }
+    let (sid, level, boxed) = service_identity(h)
+    let path = win_pid_path(pid)
+    win_close(h)
+    if len(owner) == 0 or sid != owner { return "it runs as somebody else" }
+    // 0x2000: medium, what an ordinary program of the user has
+    if level < 8192 or boxed { return "it is a sandboxed or low integrity program" }
+    if len(path) == 0 or not helper_same_file(path, reference) { return "it is not this version of knet" }
+    return ""
+}
+
+// The same for the program that listens on port and holds the other end of fd.
+@capabilities(ffi, net)
+fn service_peer_why(fd: i64, port: i64, owner: str, reference: str) -> str {
+    let names = helper_names(fd)
+    if names < 0 { return "Windows did not name the connection" }
+    let pid = win_port_pid(port, names / 65536)
+    let why = service_program_why(pid, owner, reference)
+    // the connection is still that process's after we looked at it
+    if why == "" and win_port_pid(port, names / 65536) != pid { return "the connection changed hands" }
+    return why
+}
+
+// Is somebody still signed in to this Windows session? Only a clear "there is no
+// such session" counts as no.
+@capabilities(ffi)
+fn service_session_there(session: i64) -> bool {
+    let out = mem_new(16)
+    // WTSConnectState
+    let ok = net_call("wtsapi32.dll", "WTSQuerySessionInformationW", [0, session, 8, out, out + 8]) & 4294967295
+    // 2 ERROR_FILE_NOT_FOUND, 7022 ERROR_CTX_WINSTATION_NOT_FOUND
+    let e = if ok == 0 { net_last_error() } else { 0 }
+    if ok != 0 { net_call("wtsapi32.dll", "WTSFreeMemory", [read_i64(out)]) }
+    free_bytes(out, 16)
+    return e != 2 and e != 7022
+}
+
+// --- asking the service manager, without rights ------------------------------
+
+// The service "knet" opened with these rights: (manager, service). (0, 0) when
+// there is none or we may not.
+@capabilities(ffi)
+fn service_handles(name: str, access: i64) -> (i64, i64) {
+    // SC_MANAGER_CONNECT
+    let scm = net_call("advapi32.dll", "OpenSCManagerW", [0, 0, 1])
+    if scm == 0 { return (0, 0) }
+    let w = win_wide(name)
+    let svc = net_call("advapi32.dll", "OpenServiceW", [scm, w, access])
+    win_wfree(w)
+    if svc == 0 {
+        net_call("advapi32.dll", "CloseServiceHandle", [scm])
+        return (0, 0)
+    }
+    return (scm, svc)
+}
+
+@capabilities(ffi)
+fn service_shut(scm: i64, svc: i64) {
+    if svc != 0 { net_call("advapi32.dll", "CloseServiceHandle", [svc]) }
+    if scm != 0 { net_call("advapi32.dll", "CloseServiceHandle", [scm]) }
+}
+
+// (program line, start type, account) of an open service; ("", -1, "") when
+// Windows does not say.
+@capabilities(ffi)
+fn service_config(svc: i64) -> (str, i64, str) {
+    let buf = mem_new(8192)
+    let need = mem_new(8)
+    let mut line = ""
+    let mut start = -1
+    let mut account = ""
+    if (net_call("advapi32.dll", "QueryServiceConfigW", [svc, buf, 8192, need]) & 4294967295) != 0 {
+        start = read_i32(buf + 4) & 4294967295
+        line = service_narrow(read_i64(buf + 16))
+        account = service_narrow(read_i64(buf + 48))
+    }
+    free_bytes(buf, 8192)
+    free_bytes(need, 8)
+    return (line, start, account)
+}
+
+// (state, process id) of an open service; (0, 0) when Windows does not say.
+// state 1 stopped, 4 running.
+@capabilities(ffi)
+fn service_status(svc: i64) -> (i64, i64) {
+    let buf = mem_new(64)
+    let need = mem_new(8)
+    let mut state = 0
+    let mut pid = 0
+    // SC_STATUS_PROCESS_INFO
+    if (net_call("advapi32.dll", "QueryServiceStatusEx", [svc, 0, buf, 36, need]) & 4294967295) != 0 {
+        state = read_i32(buf + 4) & 4294967295
+        pid = read_i32(buf + 28) & 4294967295
+    }
+    free_bytes(buf, 64)
+    free_bytes(need, 8)
+    return (state, pid)
+}
+
+// "none": there is no service of ours, Windows asks at each start. "ready".
+// "old": there is one, but it, or the protected copy, is from another version.
+@capabilities(ffi, process, net)
+fn service_state() -> str {
+    // query config, query status, start
+    let (scm, svc) = service_handles(service_name(), 21)
+    if svc == 0 { return "none" }
+    let (line, start, account) = service_config(svc)
+    service_shut(scm, svc)
+    let good = line == service_binpath(helper_copy(), service_own_sid()) and start == 3 and account.to_lower() == "localsystem"
+    return if good and helper_part() == "ready" { "ready" } else { "old" }
+}
+
+// Starts it with where to connect to: 1 started, 2 it runs already, 0 Windows will
+// not.
+@capabilities(ffi, net)
+fn service_start(port: i64, secret: str) -> i64 {
+    // start, query status
+    let (scm, svc) = service_handles(service_name(), 20)
+    if svc == 0 { return 0 }
+    let a = win_wide(to_string(port))
+    let b = win_wide(secret)
+    let argv = mem_new(16)
+    write_i64(argv, a)
+    write_i64(argv + 8, b)
+    let mut r = 1
+    if (net_call("advapi32.dll", "StartServiceW", [svc, 2, argv]) & 4294967295) == 0 {
+        r = if net_last_error() == 1056 { 2 } else { 0 }
+    }
+    free_bytes(argv, 16)
+    win_wfree(a)
+    win_wfree(b)
+    service_shut(scm, svc)
+    return r
+}
+
+// A call to one that runs: where to connect to. The number makes each call a new one.
+// The secret is in it, so its key is made anew each time, in memory only, for Windows
+// and the user alone, and what runs with low rights (the inside of a browser) may
+// not read it.
+@capabilities(ffi, net)
+fn service_call(key: str, port: i64, secret: str) -> bool {
+    service_uncall(key)
+    let sid = service_own_sid()
+    let sd = if service_sid_good(sid) { service_descriptor("D:P(A;;KA;;;SY)(A;;KA;;;" + sid + ")S:(ML;;NRNW;;;ME)") } else { 0 }
+    if sd == 0 { return false }
+    // SECURITY_ATTRIBUTES
+    let who = mem_new(24)
+    write_i32(who, 24)
+    write_i64(who + 8, sd)
+    let wk = win_wide(key + "\\Call")
+    let wn = win_wide("call")
+    let text = to_string(port) + " " + secret + " " + to_string(mem_ms())
+    let wt = win_wide(text)
+    let out = mem_new(16)
+    let mut ok = false
+    // HKEY_CURRENT_USER, REG_OPTION_VOLATILE, KEY_SET_VALUE
+    if (net_call("advapi32.dll", "RegCreateKeyExW", [2147483649, wk, 0, 0, 1, 2, who, out, out + 8]) & 4294967295) == 0 {
+        // only a key that is new has that list
+        if (read_i32(out + 8) & 4294967295) == 1 {
+            ok = (net_call("advapi32.dll", "RegSetValueExW", [read_i64(out), wn, 0, 1, wt, len(text) * 2 + 2]) & 4294967295) == 0
+        }
+        net_call("advapi32.dll", "RegCloseKey", [read_i64(out)])
+    }
+    mem_zero(wt, len(text) * 2)
+    win_wfree(wt)
+    win_wfree(wn)
+    win_wfree(wk)
+    free_bytes(out, 16)
+    free_bytes(who, 24)
+    net_call("kernel32.dll", "LocalFree", [sd])
+    return ok
+}
+
+@capabilities(ffi)
+fn service_uncall(key: str) { win_reg_delete_tree(key + "\\Call") }
+
+// The service's side: the call its owner left, "" for none. It only reads.
+@capabilities(ffi, net)
+fn service_called(owner: str, key: str) -> str {
+    let wk = win_wide(owner + "\\" + key + "\\Call")
+    let wn = win_wide("call")
+    let buf = mem_new(512)
+    let size = mem_new(8)
+    write_i32(size, 510)
+    // HKEY_USERS, RRF_RT_REG_SZ
+    let r = net_call("advapi32.dll", "RegGetValueW", [2147483651, wk, wn, 2, 0, buf, size]) & 4294967295
+    let s = if r == 0 { win_narrow(buf, (read_i32(size) & 4294967295) / 2) } else { "" }
+    free_bytes(buf, 512)
+    free_bytes(size, 8)
+    win_wfree(wk)
+    win_wfree(wn)
+    return s
+}
+
+// The process of the service while it is not stopped, 0 otherwise.
+@capabilities(ffi)
+fn service_pid() -> i64 {
+    let (scm, svc) = service_handles(service_name(), 4)
+    if svc == 0 { return 0 }
+    let (state, pid) = service_status(svc)
+    service_shut(scm, svc)
+    return if state == 1 { 0 } else { pid }
+}
+
+// Is the process pid the service that runs our protected copy?
+@capabilities(ffi, process, net)
+fn service_is_peer(pid: i64) -> bool {
+    if pid <= 0 { return false }
+    // query config, query status
+    let (scm, svc) = service_handles(service_name(), 5)
+    if svc == 0 { return false }
+    let (line, start, account) = service_config(svc)
+    let (state, running) = service_status(svc)
+    service_shut(scm, svc)
+    return state != 1 and running == pid and line.starts_with("\"" + helper_copy() + "\" service ")
+}
+
+// --- asking Windows from knet: one approval ----------------------------------
+
+// Runs one of the two words below with administrator rights and waits for it.
+// "" or a sentence.
+@capabilities(ffi, process, net)
+fn service_elevate(exe: str, words: [str]) -> str {
+    let handle = win_run_admin(exe, words)
+    if handle == 0 { return "You did not approve the Windows question, so nothing changed." }
+    if handle < 0 { return "Windows could not ask you. Restart the PC and try again." }
+    let ended = win_wait(handle, 300000)
+    let code = if ended { win_exit_code(handle) } else { -1 }
+    win_close(handle)
+    if code == 0 { return "" }
+    return "Windows could not change knet's service (step " + to_string(code) + "). Restart the PC and try again."
+}
+
+@capabilities(ffi, process, net)
+fn service_install_ask() -> str {
+    let sid = service_own_sid()
+    if not service_sid_good(sid) { return "Windows did not say who you are, so the service cannot be set up." }
+    return service_elevate(wintun_own_exe(), ["service-install", sid])
+}
+
+@capabilities(ffi, process, net)
+fn service_remove_ask() -> str {
+    let exe = if helper_part() == "ready" { helper_copy() } else { wintun_own_exe() }
+    return service_elevate(exe, ["service-remove"])
+}
+
+// --- with administrator rights: register and remove --------------------------
+
+// ChangeServiceConfig2W with a structure of one 8 byte value.
+@capabilities(ffi)
+fn service_config2(svc: i64, level: i64, value: i64) -> bool {
+    let b = mem_new(16)
+    write_i64(b, value)
+    let ok = (net_call("advapi32.dll", "ChangeServiceConfig2W", [svc, level, b]) & 4294967295) != 0
+    free_bytes(b, 16)
+    return ok
+}
+
+// The privileges as Windows wants them: each ending in a zero, then one more.
+@capabilities(ffi)
+fn service_multi(words: [str], out: i64) {
+    let mut at = 0
+    for word in words {
+        let w = win_wide(word)
+        kryos_mem_copy(out + at, w, len(word) * 2)
+        at = at + len(word) * 2 + 2
+        win_wfree(w)
+    }
+}
+
+// The descriptor of text, 0 when it is not one. Freed with LocalFree.
+@capabilities(ffi)
+fn service_descriptor(sddl: str) -> i64 {
+    let w = win_wide(sddl)
+    let out = mem_new(8)
+    let ok = (net_call("advapi32.dll", "ConvertStringSecurityDescriptorToSecurityDescriptorW", [w, 1, out, 0]) & 4294967295) != 0
+    let sd = if ok { read_i64(out) } else { 0 }
+    free_bytes(out, 8)
+    win_wfree(w)
+    return sd
+}
+
+// Everything about an open service besides its program line. True when all of it
+// was taken.
+@capabilities(ffi)
+fn service_settle(svc: i64, sid: str) -> bool {
+    // the list first: who may do what is narrowed before anything else
+    let sd = service_descriptor(service_sddl(sid))
+    if sd == 0 { return false }
+    // DACL_SECURITY_INFORMATION
+    let mut ok = (net_call("advapi32.dll", "SetServiceObjectSecurity", [svc, 4, sd]) & 4294967295) != 0
+    net_call("kernel32.dll", "LocalFree", [sd])
+    // 6 required privileges
+    let multi = mem_new(1024)
+    service_multi(service_privileges(), multi)
+    ok = service_config2(svc, 6, multi) and ok
+    free_bytes(multi, 1024)
+    // 5 service SID, 1 unrestricted: a restricted (write restricted) token could
+    // not write what Wintun and the DNS settings of an adapter need
+    ok = service_config2(svc, 5, 1) and ok
+    // 1 description
+    let text = win_wide("Sets up the knet network adapter and kill switch when knet asks. Started by knet, only for the person who installed it.")
+    ok = service_config2(svc, 1, text) and ok
+    win_wfree(text)
+    return ok
+}
+
+// Creates the service, or repairs ours. 0, or a step number.
+@capabilities(ffi, process, net)
+fn service_register(name: str, sid: str) -> i64 {
+    let copy = helper_copy()
+    let line = service_binpath(copy, sid)
+    if net_dry() {
+        net_plan("CreateServiceW " + name + " demand own-process LocalSystem " + line)
+        net_plan("SetServiceObjectSecurity " + service_sddl(sid))
+        net_plan("ChangeServiceConfig2W privileges " + service_privileges().join(",") + " sid unrestricted")
+        return 0
+    }
+    // SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE
+    let scm = net_call("advapi32.dll", "OpenSCManagerW", [0, 0, 3])
+    if scm == 0 { return 20 }
+    let wname = win_wide(name)
+    let wline = win_wide(line)
+    let account = win_wide("LocalSystem")
+    // the Base Filtering Engine, which holds the kill switch; ends in two zeros
+    let deps = mem_new(16)
+    service_multi(["BFE"], deps)
+    let mut code = 0
+    // SERVICE_ALL_ACCESS
+    let mut svc = net_call("advapi32.dll", "OpenServiceW", [scm, wname, 983551])
+    if svc != 0 {
+        let (old, start, who) = service_config(svc)
+        // another program's service of the same name is left alone
+        if not old.starts_with("\"" + copy + "\" ") {
+            code = 21
+        } elif (net_call("advapi32.dll", "ChangeServiceConfigW", [svc, 16, 3, 1, wline, 0, 0, deps, account, 0, wname]) & 4294967295) == 0 {
+            code = 22
+        }
+    } else {
+        // own process, demand start, normal error control
+        svc = net_call("advapi32.dll", "CreateServiceW", [scm, wname, wname, 983551, 16, 3, 1, wline, 0, 0, deps, account, 0])
+        if svc == 0 { code = 23 }
+    }
+    if code == 0 and not service_settle(svc, sid) {
+        code = 24
+        // rather none than one that anybody else set up half
+        net_call("advapi32.dll", "DeleteService", [svc])
+    }
+    service_shut(scm, svc)
+    win_wfree(wname)
+    win_wfree(wline)
+    win_wfree(account)
+    free_bytes(deps, 16)
+    return code
+}
+
+// `knet.exe service-install <SID>`, with administrator rights: the protected
+// copy as for the helper, then the service. 0, or a step number.
+@capabilities(ffi, process, net)
+fn service_install_main(sid: str) -> i64 {
+    win_dlls_only_system()
+    if not service_sid_good(sid) { return 2 }
+    helper_reset()
+    if not helper_elevated() { return 3 }
+    let own = wintun_own_exe()
+    // run from the copy itself there is nothing to copy
+    if own.to_lower() != helper_copy().to_lower() {
+        let (code, why) = helper_install(own)
+        if code != 0 {
+            helper_tell(why)
+            return code
+        }
+        helper_firewall(own, helper_copy())
+    }
+    return service_register(service_name(), sid)
+}
+
+// `knet.exe service-remove`, with administrator rights. The protected copy
+// stays for the way with a Windows question; uninstall removes it.
+@capabilities(ffi, process, net)
+fn service_remove_main() -> i64 {
+    win_dlls_only_system()
+    helper_reset()
+    if not helper_elevated() { return 3 }
+    // stop, query status, query config, delete
+    let (scm, svc) = service_handles(service_name(), 65536 | 32 | 5)
+    if svc == 0 { return 0 }
+    let (line, start, account) = service_config(svc)
+    let mut code = 0
+    if not line.starts_with("\"" + helper_copy() + "\" ") {
+        code = 21
+    } else {
+        let status = mem_new(64)
+        // SERVICE_CONTROL_STOP; a stopped one says no, which is fine
+        net_call("advapi32.dll", "ControlService", [svc, 1, status])
+        free_bytes(status, 64)
+        let mut i = 0
+        while i < 100 {
+            let (state, pid) = service_status(svc)
+            if state == 1 { break }
+            sleep(100)
+            i = i + 1
+        }
+        if (net_call("advapi32.dll", "DeleteService", [svc]) & 4294967295) == 0 { code = 25 }
+    }
+    service_shut(scm, svc)
+    return code
+}
+
+// --- the service itself ------------------------------------------------------
+
+// Start argument i, "" when there is none.
+@capabilities(ffi)
+fn service_argument(i: i64) -> str {
+    let buf = mem_new(256)
+    let n = kryos_service_arg(i, buf, 256)
+    let s = if n < 0 { "" } else { buf_to_str(buf, n) }
+    free_bytes(buf, 256)
+    return s
+}
+
+// `knet.exe service <SID>`: what the service manager runs. The SID is part of
+// the service's program line, which only administrators can change; port and
+// secret come from whoever started it, and are only that.
+@capabilities(ffi, process, net)
+fn service_main(sid: str) -> i64 {
+    win_dlls_only_system()
+    if not service_sid_good(sid) { return 2 }
+    let name = service_name()
+    if kryos_service_begin(helper_ptr(name), len(name)) != 1 { return 2 }
+    let port = service_argument(1)
+    let secret = service_argument(2)
+    let mut code = 2
+    if helper_args_good(port, secret) {
+        helper_reset()
+        if helper_elevated() {
+            helper_as_service(sid, service_call_key())
+            kryos_service_status(4, 0)
+            code = helper_serve(port, secret)
+        } else {
+            code = 3
+        }
+    }
+    kryos_service_status(1, code)
+    return code
+}
+
+// `knet.exe service-dry <SID> <port> <secret>`: the service's loop as an
+// ordinary program that only says what it would do. For tests; it changes
+// nothing whoever runs it. key: where the tests leave their calls.
+@capabilities(ffi, process, net)
+fn service_dry_main(sid: str, port: str, secret: str, key: str) -> i64 {
+    net_dry_start(0)
+    if not service_sid_good(sid) or not helper_args_good(port, secret) { return 2 }
+    helper_reset()
+    helper_as_service(sid, key)
+    return helper_serve(port, secret)
+}

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// What knet is, in one place: its version, where it lives, and what it calls itself when it
+// asks a service for something.
+
+// package.sh compares this with kryos.toml.
+fn about_version() -> str { return "1.0.0" }
+
+fn about_home() -> str { return "https://github.com/NORTHTEKDevs/knet" }
+
+// Riseup, VPN Gate, GitHub and the speed test are told who asks: they can then write to us, or
+// turn knet away. The check of what sites see says "Mozilla/5.0", like any program.
+fn about_agent() -> str { return "knet/" + about_version() + " (+" + about_home() + ")" }

@@ -1,0 +1,48 @@
+name: Problem
+description: Something does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Do not post keys, pairing codes, VPN files or your own addresses. Report security holes privately: Security, then Report a vulnerability."
+  - type: input
+    id: version
+    attributes:
+      label: knet version
+      description: In knet, Settings, About
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Press Windows key and R, type winver
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: What goes through knet
+      options: [Chosen programs, Browsers and most apps, Everything on this PC, Not sure]
+  - type: dropdown
+    id: server
+    attributes:
+      label: Server
+      options: [Riseup, Volunteer, A file from another VPN service, A server I rent, Not sure]
+  - type: textarea
+    id: did
+    attributes:
+      label: What did you do
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: Copy the sentence knet showed, if there was one. Remove addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect

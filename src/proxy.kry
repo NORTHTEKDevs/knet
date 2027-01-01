@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The local proxy: SOCKS5, HTTP CONNECT and plain http:// requests on one port
+// of 127.0.0.1, told apart by the first byte.
+//
+// A web page must not be able to use it: only CONNECT and requests naming a
+// full http:// address are taken. A page cannot make a browser send either to
+// this port, so "GET /..." (DNS rebinding, cross-origin forms) gets 400.
+use mem
+use addr
+use wire
+use win
+use flow
+
+extern {
+    fn kryos_tcp_listen_addr(addr: i64, port: i64, backlog: i64) -> i64
+    fn kryos_tcp_names(fd: i64, local: i64, peer: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tcp_finish(fd: i64) -> i64
+    fn kryos_tcp_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+}
+
+// Slots in the shared block
+let PROXY_G_COUNT = 280
+let PROXY_G_FD = 281
+let PROXY_G_PORT = 282
+let PROXY_G_GEN = 283
+let PROXY_G_WAITING = 284
+let PROXY_G_ACCEPTING = 285
+
+let PROXY_MAX = 1024
+let PROXY_HEAD = 16384
+
+@capabilities(ffi)
+fn proxy_port() -> i64 { return g_get(PROXY_G_PORT) }
+
+@capabilities(ffi, net, crypto)
+fn proxy_start(port: i64) -> i64 {
+    if port != 0 and port == g_get(PROXY_G_PORT) { return port }
+    proxy_stop()
+    let lo = mem_new(16)
+    addr_read("127.0.0.1", lo)
+    let fd = kryos_tcp_listen_addr(lo, port, 256)
+    free_bytes(lo, 16)
+    if fd <= 0 { return -1 }
+    let got = kryos_tcp_names(fd, 0, 0) / 65536
+    let gen = g_add(PROXY_G_GEN, 1)
+    g_set(PROXY_G_FD, fd)
+    g_set(PROXY_G_PORT, got)
+    g_add(PROXY_G_ACCEPTING, 1)
+    spawn proxy_accept(fd, gen)
+    return got
+}
+
+@capabilities(ffi, net)
+fn proxy_stop() {
+    g_add(PROXY_G_GEN, 1)
+    let fd = g_get(PROXY_G_FD)
+    g_set(PROXY_G_FD, 0)
+    g_set(PROXY_G_PORT, 0)
+    if fd > 0 { tcp_close(fd) }
+    // the port is only free once the accepting thread has let go, up to a
+    // quarter of a second later
+    let until = mem_ms() + 1000
+    while g_get(PROXY_G_ACCEPTING) > 0 and mem_ms() < until { sleep(5) }
+}
+
+@capabilities(ffi, net, crypto)
+fn proxy_accept(listener: i64, gen: i64) {
+    while g_get(PROXY_G_GEN) == gen {
+        let c = tcp_accept(listener)
+        if c <= 0 {
+            sleep(20)
+            continue
+        }
+        if g_get(PROXY_G_COUNT) < PROXY_MAX {
+            g_add(PROXY_G_COUNT, 1)
+            spawn proxy_serve(c)
+        } elif g_get(PROXY_G_WAITING) < 64 {
+            g_add(PROXY_G_WAITING, 1)
+            spawn proxy_wait(c)
+        } else {
+            tcp_close(c)
+        }
+    }
+    g_add(PROXY_G_ACCEPTING, -1)
+}
+
+// Full: wait up to 2 seconds for a place.
+@capabilities(ffi, net, crypto)
+fn proxy_wait(c: i64) {
+    let until = mem_ms() + 2000
+    let mut mine = false
+    while mem_ms() < until and not mine {
+        sleep(50)
+        if g_get(PROXY_G_COUNT) < PROXY_MAX {
+            mine = g_add(PROXY_G_COUNT, 1) <= PROXY_MAX
+            if not mine { g_add(PROXY_G_COUNT, -1) }
+        }
+    }
+    g_add(PROXY_G_WAITING, -1)
+    if mine { proxy_serve(c) } else { tcp_close(c) }
+}
+
+@capabilities(ffi, net, crypto)
+fn proxy_serve(c: i64) {
+    // limits what we send before the copying starts
+    kryos_tcp_tune(c, 10000, 30)
+    let buf = alloc(PROXY_HEAD)
+    let deadline = mem_ms() + 10000
+    let have = proxy_need(c, buf, 0, 1, deadline)
+    let first = if have > 0 { get8(buf) } else { -1 }
+    if first == 5 {
+        proxy_socks(c, buf, have, deadline)
+    } elif first >= 65 and first <= 90 {
+        proxy_http(c, buf, have, deadline)
+    } else {
+        tcp_close(c)
+    }
+    free_bytes(buf, PROXY_HEAD)
+    g_add(PROXY_G_COUNT, -1)
+}
+
+// Reads until at least `want` bytes are in the buffer. The count, or -1.
+@capabilities(ffi, net)
+fn proxy_need(c: i64, buf: i64, have: i64, want: i64, deadline: i64) -> i64 {
+    if want > PROXY_HEAD { return -1 }
+    let mut n = have
+    if n < 0 { return -1 }
+    while n < want {
+        let left = deadline - mem_ms()
+        if left <= 0 { return -1 }
+        let r = kryos_tcp_recv_within(c, buf + n, PROXY_HEAD - n, left)
+        if r <= 0 { return -1 }
+        n = n + r
+    }
+    return n
+}
+
+// The program at the other end of this connection, "" when Windows hides it.
+@capabilities(ffi, net)
+fn proxy_program(c: i64) -> str {
+    let names = kryos_tcp_names(c, 0, 0)
+    if names < 0 { return "" }
+    let pid = win_port_pid(names % 65536, names / 65536)
+    if pid == 0 { return "" }
+    return win_pid_name(pid)
+}
+
+// --- SOCKS5 ------------------------------------------------------------------
+
+@capabilities(ffi, net)
+fn proxy_socks_say(c: i64, rep: i64) {
+    let b = mem_new(16)
+    put8(b, 5)
+    put8(b + 1, rep)
+    put8(b + 3, 1)
+    kryos_tcp_send(c, b, 10)
+    free_bytes(b, 16)
+}
+
+// Sends what we have to say and closes without cutting it off: unread input
+// would make Windows reset the connection.
+@capabilities(ffi, net)
+fn proxy_bye(c: i64) {
+    kryos_tcp_finish(c)
+    let b = alloc(1024)
+    let until = mem_ms() + 500
+    while mem_ms() < until {
+        if kryos_tcp_recv_within(c, b, 1024, 100) <= 0 { break }
+    }
+    free_bytes(b, 1024)
+    tcp_close(c)
+}
+
+@capabilities(ffi, net, crypto)
+fn proxy_socks(c: i64, buf: i64, got: i64, deadline: i64) {
+    let mut have = proxy_need(c, buf, got, 2, deadline)
+    if have < 0 {
+        tcp_close(c)
+        return
+    }
+    let methods = get8(buf + 1)
+    let at = 2 + methods
+    have = proxy_need(c, buf, have, at, deadline)
+    let mut open = false
+    let mut i = 2
+    while have >= 0 and i < at {
+        if get8(buf + i) == 0 { open = true }
+        i = i + 1
+    }
+    let hello = mem_new(8)
+    put8(hello, 5)
+    put8(hello + 1, if open { 0 } else { 255 })
+    if have >= 0 { kryos_tcp_send(c, hello, 2) }
+    free_bytes(hello, 8)
+    if have < 0 or not open {
+        proxy_bye(c)
+        return
+    }
+
+    have = proxy_need(c, buf, have, at + 5, deadline)
+    if have < 0 {
+        tcp_close(c)
+        return
+    }
+    let cmd = get8(buf + at + 1)
+    let atyp = get8(buf + at + 3)
+    let mut size = 0
+    if atyp == 1 { size = 10 }
+    if atyp == 4 { size = 22 }
+    if atyp == 3 { size = 7 + get8(buf + at + 4) }
+    if get8(buf + at) != 5 or size == 0 or cmd != 1 {
+        proxy_socks_say(c, if cmd != 1 { 7 } else { 8 })
+        proxy_bye(c)
+        return
+    }
+    have = proxy_need(c, buf, have, at + size, deadline)
+    if have < 0 {
+        tcp_close(c)
+        return
+    }
+    let mut host = ""
+    if atyp == 3 {
+        host = wire_text(buf + at + 5, get8(buf + at + 4))
+    } else {
+        let a = mem_new(16)
+        if atyp == 4 {
+            addr_copy(a, buf + at + 4)
+        } else {
+            put16(a + 10, 65535)
+            kryos_mem_copy(a + 12, buf + at + 4, 4)
+        }
+        host = addr_text(a)
+        free_bytes(a, 16)
+    }
+    let port = get16(buf + at + size - 2)
+    let f = flow_open_for(proxy_program(c), host, port, "", c)
+    if f.status != 0 {
+        // -1: closed from the window already
+        if f.ref != -1 {
+            proxy_socks_say(c, proxy_socks_code(f.status))
+            proxy_bye(c)
+        }
+        return
+    }
+    proxy_socks_say(c, 0)
+    flow_first(f, buf + at + size, have - at - size)
+    flow_run(f, 1, c)
+}
+
+fn proxy_socks_code(status: i64) -> i64 {
+    if status == 9 or status == 3 { return 2 }
+    if status == 8 { return 3 }
+    if status == 2 { return 4 }
+    if status == 1 { return 5 }
+    if status == 4 { return 6 }
+    return 1
+}
+
+// --- HTTP --------------------------------------------------------------------
+
+// A small plain page. The sentences are ours: nothing from the request.
+@capabilities(ffi, net)
+fn proxy_page(c: i64, code: i64, says: str) {
+    let mut what = "Bad Gateway"
+    if code == 400 { what = "Bad Request" }
+    if code == 403 { what = "Forbidden" }
+    if code == 503 { what = "Service Unavailable" }
+    if code == 504 { what = "Gateway Timeout" }
+    let body = "<!doctype html><meta charset=utf-8><title>knet</title><p>" + says + "</p>\n"
+    let all = "HTTP/1.1 " + to_string(code) + " " + what + "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + to_string(len(body)) + "\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n" + body
+    proxy_say(c, all)
+    proxy_bye(c)
+}
+
+// A parameter, so that taking its pointer does not keep the text for ever.
+@capabilities(ffi, net)
+fn proxy_say(c: i64, s: str) { kryos_tcp_send(c, str_to_ptr(s), len(s)) }
+
+fn proxy_code(status: i64) -> i64 {
+    if status == 9 or status == 3 { return 403 }
+    if status == 8 or status == 6 { return 503 }
+    if status == 4 { return 504 }
+    if status == 7 { return 400 }
+    return 502
+}
+
+// Where the head ends (after the empty line), 0 not yet, -1 it holds a byte no
+// request has (a bare CR or LF, a control byte).
+@capabilities(ffi)
+fn proxy_head_end(buf: i64, from: i64, have: i64) -> i64 {
+    let mut i = from
+    while i < have {
+        let c = get8(buf + i)
+        if c == 10 {
+            if i == 0 or get8(buf + i - 1) != 13 { return -1 }
+            if i >= 3 and get8(buf + i - 2) == 10 { return i + 1 }
+        } elif c < 32 and c != 13 and c != 9 {
+            return -1
+        } elif c == 127 {
+            return -1
+        }
+        if i > 0 and get8(buf + i - 1) == 13 and c != 10 { return -1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// Is the text of n bytes at p this word, whatever its case? word is lower case.
+@capabilities(ffi)
+fn proxy_is(p: i64, n: i64, word: str) -> bool {
+    if n != len(word) { return false }
+    return proxy_starts(p, n, word)
+}
+
+@capabilities(ffi)
+fn proxy_starts(p: i64, n: i64, word: str) -> bool {
+    let w = str_to_ptr(word)
+    let k = len(word)
+    if n < k { return false }
+    let mut i = 0
+    while i < k {
+        let mut c = get8(p + i)
+        if c >= 65 and c <= 90 { c = c + 32 }
+        if c != get8(w + i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The first place of byte b in [from, to), or `to`.
+@capabilities(ffi)
+fn proxy_find(buf: i64, from: i64, to: i64, b: i64) -> i64 {
+    let mut i = from
+    while i < to and get8(buf + i) != b { i = i + 1 }
+    return i
+}
+
+// (host, port) of "name", "name:port" or "[v6]:port". ("", 0) when it is
+// neither. fallback 0: the port must be there.
+@capabilities(ffi)
+fn proxy_authority(buf: i64, from: i64, to: i64, fallback: i64) -> (str, i64) {
+    let mut end = to
+    let mut colon = -1
+    if from < to and get8(buf + from) == 91 {
+        end = proxy_find(buf, from, to, 93)
+        if end == to { return ("", 0) }
+        end = end + 1
+        if end < to {
+            if get8(buf + end) != 58 { return ("", 0) }
+            colon = end
+        }
+    } else {
+        end = proxy_find(buf, from, to, 58)
+        if end < to { colon = end }
+    }
+    let mut port = fallback
+    if colon >= 0 and (colon + 1 < to or fallback == 0) {
+        let n = to - colon - 1
+        if n < 1 or n > 5 { return ("", 0) }
+        port = 0
+        let mut i = colon + 1
+        while i < to {
+            let d = get8(buf + i) - 48
+            if d < 0 or d > 9 { return ("", 0) }
+            port = port * 10 + d
+            i = i + 1
+        }
+    }
+    if port < 1 or port > 65535 or end - from > 255 { return ("", 0) }
+    let host = wire_text(buf + from, end - from)
+    if not host_valid(host) { return ("", 0) }
+    return (host, port)
+}
+
+// Is the header named at [at, colon) listed in a Connection header?
+@capabilities(ffi)
+fn proxy_listed(buf: i64, list: i64, lists: i64, at: i64, colon: i64) -> bool {
+    let mut k = 0
+    while k < lists {
+        let from = ptr_read_i64(list, k * 2)
+        let to = ptr_read_i64(list, k * 2 + 1)
+        let mut i = from
+        while i < to {
+            while i < to and (get8(buf + i) == 32 or get8(buf + i) == 9 or get8(buf + i) == 44) { i = i + 1 }
+            let start = i
+            while i < to and get8(buf + i) != 32 and get8(buf + i) != 9 and get8(buf + i) != 44 { i = i + 1 }
+            if i - start == colon - at {
+                let mut j = 0
+                while j < i - start and (get8(buf + start + j) | 32) == (get8(buf + at + j) | 32) { j = j + 1 }
+                if j == i - start { return true }
+            }
+        }
+        k = k + 1
+    }
+    return false
+}
+
+@capabilities(ffi)
+fn proxy_add(out: i64, at: i64, s: str) -> i64 {
+    kryos_mem_copy(out + at, str_to_ptr(s), len(s))
+    return at + len(s)
+}
+
+@capabilities(ffi)
+fn proxy_take(out: i64, at: i64, from: i64, n: i64) -> i64 {
+    if n > 0 { kryos_mem_copy(out + at, from, n) }
+    return at + n
+}
+
+// Writes the request for the site into out: origin form, our Host, no proxy or
+// hop-by-hop headers, Connection: close. Returns (length or -1, body length or
+// -1 for a chunked one).
+@capabilities(ffi)
+fn proxy_rewrite(buf: i64, end: i64, out: i64, method_end: i64, auth: i64, path: i64, target_end: i64, line_end: i64) -> (i64, i64) {
+    let mut o = proxy_take(out, 0, buf, method_end + 1)
+    // the path of "http://host" or "http://host?q" starts with a slash
+    if path == target_end or get8(buf + path) != 47 { o = proxy_add(out, o, "/") }
+    o = proxy_take(out, o, buf + path, line_end + 2 - path)
+    o = proxy_add(out, o, "Host: ")
+    o = proxy_take(out, o, buf + auth, path - auth)
+    o = proxy_add(out, o, "\r\n")
+
+    // first the headers that say which others stay on this hop
+    let list = mem_new(128)
+    let mut lists = 0
+    let mut count = 0
+    let mut at = line_end + 2
+    let mut bad = false
+    while at < end - 2 and not bad {
+        let stop = proxy_find(buf, at, end, 13)
+        let colon = proxy_find(buf, at, stop, 58)
+        count = count + 1
+        // a continuation line, no colon, or a blank before the colon
+        if count > 100 or colon == stop or colon == at or proxy_find(buf, at, colon, 32) < colon or proxy_find(buf, at, colon, 9) < colon {
+            bad = true
+        } elif proxy_is(buf + at, colon - at, "connection") {
+            if lists < 8 {
+                ptr_write_i64(list, lists * 2, colon + 1)
+                ptr_write_i64(list, lists * 2 + 1, stop)
+                lists = lists + 1
+            } else {
+                bad = true
+            }
+        }
+        at = stop + 2
+    }
+
+    let mut length = -1
+    let mut chunked = false
+    at = line_end + 2
+    while at < end - 2 and not bad {
+        let stop = proxy_find(buf, at, end, 13)
+        let colon = proxy_find(buf, at, stop, 58)
+        let n = colon - at
+        let p = buf + at
+        let mut v = colon + 1
+        let mut w = stop
+        while v < w and (get8(buf + v) == 32 or get8(buf + v) == 9) { v = v + 1 }
+        while w > v and (get8(buf + w - 1) == 32 or get8(buf + w - 1) == 9) { w = w - 1 }
+        let mut keep = true
+        if proxy_is(p, n, "content-length") {
+            let mut value = 0
+            if w == v or w - v > 15 { bad = true }
+            let mut i = v
+            while i < w and not bad {
+                let d = get8(buf + i) - 48
+                if d < 0 or d > 9 { bad = true } else { value = value * 10 + d }
+                i = i + 1
+            }
+            if length >= 0 and length != value { bad = true }
+            length = value
+        } elif proxy_is(p, n, "transfer-encoding") {
+            if chunked or not proxy_is(buf + v, w - v, "chunked") { bad = true }
+            chunked = true
+        } elif proxy_is(p, n, "host") or proxy_is(p, n, "connection") or proxy_starts(p, n, "proxy-") or proxy_is(p, n, "keep-alive") or proxy_is(p, n, "te") or proxy_is(p, n, "trailer") or proxy_is(p, n, "upgrade") or proxy_listed(buf, list, lists, at, colon) {
+            keep = false
+        }
+        if keep { o = proxy_take(out, o, p, stop + 2 - at) }
+        at = stop + 2
+    }
+    free_bytes(list, 128)
+    // both at once is how requests get smuggled past a proxy
+    if bad or (chunked and length >= 0) { return (-1, 0) }
+    o = proxy_add(out, o, "Connection: close\r\n\r\n")
+    if chunked { return (o, -1) }
+    return (o, if length < 0 { 0 } else { length })
+}
+
+@capabilities(ffi, net, crypto)
+fn proxy_http(c: i64, buf: i64, got: i64, deadline: i64) {
+    let mut have = got
+    let mut end = 0
+    let mut seen = 0
+    loop {
+        end = proxy_head_end(buf, seen, have)
+        if end != 0 { break }
+        seen = have
+        if have >= PROXY_HEAD {
+            end = -1
+            break
+        }
+        have = proxy_need(c, buf, have, have + 1, deadline)
+        if have < 0 {
+            tcp_close(c)
+            return
+        }
+    }
+    let bad = "knet could not read this request."
+    if end < 0 {
+        proxy_page(c, 400, bad)
+        return
+    }
+    // METHOD target HTTP/1.x
+    let line_end = proxy_find(buf, 0, end, 13)
+    let method_end = proxy_find(buf, 0, line_end, 32)
+    let target = method_end + 1
+    let target_end = proxy_find(buf, target, line_end, 32)
+    let mut ok = method_end >= 1 and method_end <= 20 and target_end < line_end and target_end > target and line_end - target_end - 1 == 8
+    if ok { ok = proxy_starts(buf + target_end + 1, 8, "http/1.") and (get8(buf + line_end - 1) == 48 or get8(buf + line_end - 1) == 49) }
+    if not ok {
+        proxy_page(c, 400, bad)
+        return
+    }
+    let tunnel = proxy_is(buf, method_end, "connect")
+    let mut host = ""
+    let mut port = 0
+    let mut auth = target
+    let mut path = target_end
+    if tunnel {
+        let (h, p) = proxy_authority(buf, target, target_end, 0)
+        host = h
+        port = p
+    } elif proxy_starts(buf + target, target_end - target, "http://") {
+        auth = target + 7
+        path = auth
+        while path < target_end and get8(buf + path) != 47 and get8(buf + path) != 63 and get8(buf + path) != 35 { path = path + 1 }
+        let (h, p) = proxy_authority(buf, auth, path, 80)
+        host = h
+        port = p
+    } else {
+        proxy_page(c, 400, "This is the knet proxy. Set it as the proxy of a program; it is not a web page.")
+        return
+    }
+    if len(host) == 0 {
+        proxy_page(c, 400, "knet could not read the address in this request.")
+        return
+    }
+
+    let out = alloc(PROXY_HEAD + 1024)
+    let mut size = 0
+    let mut body = -1
+    if not tunnel {
+        let (s, b) = proxy_rewrite(buf, end, out, method_end, auth, path, target_end, line_end)
+        size = s
+        body = b
+    }
+    if size < 0 {
+        free_bytes(out, PROXY_HEAD + 1024)
+        proxy_page(c, 400, bad)
+        return
+    }
+
+    let f = flow_open_for(proxy_program(c), host, port, "", c)
+    if f.status != 0 {
+        if f.ref != -1 { proxy_page(c, proxy_code(f.status), f.says) }
+    } else {
+        let mut extra = have - end
+        if tunnel {
+            proxy_say(c, "HTTP/1.1 200 Connection established\r\n\r\n")
+        } else {
+            // the request ends with its body: a second one must not ride along
+            // to this site
+            flow_first(f, out, size)
+            if body >= 0 {
+                if extra > body { extra = body }
+                flow_limit(f, body - extra)
+            }
+        }
+        flow_first(f, buf + end, extra)
+        flow_run(f, 1, c)
+    }
+    free_bytes(out, PROXY_HEAD + 1024)
+}

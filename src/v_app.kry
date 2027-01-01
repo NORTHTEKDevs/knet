@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The side bar, the trial card, notices, toasts, the command list and the whole page
+// (design/web: app.js as far as it draws, palette.js).
+//
+// State for these, by name in the store: toast.text (there: a toast shows), toast.bad,
+// toast.undo (there: it can be undone), toast.offer (the words on the offer button),
+// toast.do (its action), pal (there: the command list is open), pal.q, pal.at, ask2
+// (there: a card about who runs free servers is open; the volunteers' country or ""),
+// ask2.who ("riseup" or "volunteers"), ask2.ask (there: it wants a yes), announce. Besides these: why and closed as in app.js.
+use doc
+use store
+use v_model
+use v_parts
+use v_free
+use v_home
+use v_pages
+
+// --- the pages ------------------------------------------------------------------------------
+// id, name, icon
+@capabilities(all)
+fn va_pages() -> [str] {
+    return ["home", "Home", "home", "connections", "Connections", "list", "addresses", "Addresses", "at", "servers", "Servers", "server",
+        "rules", "Rules", "rules", "tools", "Tools", "tools", "events", "What happened", "events", "settings", "Settings", "gear"]
+}
+
+@capabilities(all)
+fn va_page() -> str {
+    let p = us("page")
+    return if p == "connections" or p == "addresses" or p == "servers" or p == "rules" or p == "tools" or p == "events" or p == "settings" { p } else { "home" }
+}
+
+@capabilities(all)
+fn va_view(page: str) -> i64 {
+    if page == "connections" { return pg_connections() }
+    if page == "addresses" { return pg_addresses() }
+    if page == "servers" { return pg_servers() }
+    if page == "rules" { return pg_rules() }
+    if page == "tools" { return pg_tools() }
+    if page == "events" { return pg_events() }
+    if page == "settings" { return pg_settings() }
+    return h_home()
+}
+
+@capabilities(all)
+fn va_side() -> i64 {
+    let p = m_phase()
+    let page = va_page()
+    let open = ji(m_st(), "traffic.open")
+    let cls = m_power_class()
+    // "On" and "on for practice" must not look alike.
+    let word = if p == "on" and m_practice() { "Practice" } else { m_switch_word() }
+    let mut out: [i64] = []
+    // Home has the big switch; everywhere else this one is at hand.
+    if page == "home" { push(out, p_k("div.brand", "brand", [p_icon("shield"), p_t("b.lbl", "knet")])) }
+    else {
+        let power = el("button.power", ["type", "button", "role", "switch", "aria-checked", to_string(m_wanted()), "data-k", "power", "data-act", "toggle", "disabled", flag(p == "gone"), "title", "Turn knet on or off (Ctrl+Enter)", "aria-label", "knet: " + word], [
+            el("span.sw", [], []), p_e("span.lbl", [p_t("b", word), p_t("small", m_here())])])
+        if cls != "" { put(power, "class", cls) }
+        push(out, power)
+    }
+    let pages = va_pages()
+    for i in 0..8 {
+        let id = pages[i * 3]
+        let name = pages[i * 3 + 1]
+        let n = i + 1
+        let count = if id == "connections" and open != 0 { p_t("span.n", to_string(open)) } else { 0 }
+        push(out, el("button.nav", ["type", "button", "data-k", "nav:" + id, "data-act", "go", "data-arg", id, "aria-current", opt(page == id, "page"), "title", "{name} ({n})", "aria-label", name], [
+            p_icon(pages[i * 3 + 2]), p_t("span.lbl", name), count]))
+    }
+    push(out, el("button.nav.foot", ["type", "button", "data-k", "palette", "data-act", "palette", "title", "Commands (Ctrl+K)", "aria-label", "Commands"], [p_icon("search"), p_t("span.lbl", "Search"), p_t("kbd.lbl", "Ctrl K")]))
+    return bundle(out)
+}
+
+// The trial card, 0 when there is no trial.
+@capabilities(all)
+fn va_trial() -> i64 { return if uhas("trial") { p_trial_card(us("trial")) } else { 0 } }
+
+// A page with one sentence and nothing else: before the first answer, after knet
+// closed, or when an answer could not be drawn.
+@capabilities(all)
+fn va_notice(words: [i64]) -> i64 {
+    let mut all: [i64] = [p_icon("laptop")]
+    for w in words { push(all, w) }
+    return p_k("div.notice", "notice", all)
+}
+
+@capabilities(all)
+fn va_toast() -> i64 {
+    if not uhas("toast.text") { return 0 }
+    let bad = uon("toast.bad")
+    let undo = if uon("toast.undo") { p_btn("Undo", "toastUndo", "", ".flat") } else { 0 }
+    let offer = if uhas("toast.offer") { p_btn(us("toast.offer"), "offer", us("toast.do"), ".flat") } else { 0 }
+    let dismiss = if bad { p_btn("Dismiss", "dismiss", "", ".flat") } else { 0 }
+    return p_k(if bad { "div.toast.bad" } else { "div.toast" }, "toast", [p_t("span", us("toast.text")), undo, offer, dismiss])
+}
+
+// --- the command list ----------------------------------------------------------------------------
+// What a command says, its hint, and what it does: an action of act.kry and its
+// argument. The actions are those of ACT in app.js; these stand for several steps:
+//   goCopy      go('home'), then copyAddress
+//   goFreeLoad  go('servers'), then freeLoad
+//   goAddWay    go('servers'), then addServer('way') unless us("add") is "way" already
+//   goAddCode   go('servers'), then addServer('code') unless us("add") is "code" already
+struct VaCommand { words: str, hint: str, act: str, arg: str }
+
+@capabilities(all)
+fn va_command(words: str, hint: str, act: str, arg: str) -> VaCommand { return VaCommand { words: words, hint: hint, act: act, arg: arg } }
+
+// All of them, in order: len() says how many there are. Empty before knet's state came.
+@capabilities(all)
+fn va_commands() -> [VaCommand] {
+    let st = m_st()
+    let mut out: [VaCommand] = []
+    if st == 0 { return out }
+    let on_off = if m_wanted() { "Turn knet off" } else { "Turn knet on" }
+    push(out, va_command(on_off, "Ctrl Enter", "toggle", ""))
+    if m_phase() == "on" and not jok(st, "trial") {
+        for min in m_pauses() { push(out, va_command("Pause: " + m_pause(min), "", "pause", min)) }
+    }
+    push(out, va_command("Get a new address", "N", "newAddress", ""))
+    push(out, va_command("Copy the address shown on home", "", "goCopy", ""))
+    push(out, va_command("Free server: the fastest", "", "land", ""))
+    let mut c = jfirst(jg(dj("free"), "countries"))
+    while c != 0 {
+        let code = js(c, "code")
+        push(out, va_command("Free server: " + m_land_name(code), "", "land", code))
+        c = jnext(c)
+    }
+    push(out, va_command("Get the list of free servers again", "", "goFreeLoad", ""))
+    for k in m_modes() { push(out, va_command("Send through knet: " + m_mode(k)[0], "", "mode", k)) }
+    if m_free() {
+        for m in m_moves_list() { push(out, va_command("New address: " + m_move(m), "", "move", m)) }
+    } elif jok(st, "address.can_generate") {
+        for k in m_choices() { push(out, va_command("Change addresses: " + m_choice(k)[0], "", "choice", k)) }
+    }
+    let mut v = jfirst(dj("servers"))
+    while v != 0 {
+        if js(v, "kind") != "free" { push(out, va_command("Use server: " + js(v, "name"), "", "useServer", m_text(jg(v, "id")))) }
+        v = jnext(v)
+    }
+    if m_ways() > 1 { push(out, va_command("Use the fastest of your files", "", "fastest", "")) }
+    push(out, va_command("Add a file from another VPN service", "", "goAddWay", ""))
+    push(out, va_command("Add a server you rent", "", "goAddCode", ""))
+    for id in pg_tool_ids() { push(out, va_command("Run: " + pg_tool(id)[0], "", "runTool", id)) }
+    let pages = va_pages()
+    for i in 0..8 {
+        let n = i + 1
+        push(out, va_command("Go to " + pages[i * 3 + 1], to_string(n), "go", pages[i * 3]))
+    }
+    let settings = dj("settings")
+    if settings != 0 {
+        for g in 0..len(pg_settings_groups()) {
+            let rows = pg_settings_rows(g)
+            for i in 0..len(rows) / 5 {
+                if rows[i * 5 + 3] == "sw" {
+                    let key = rows[i * 5]
+                    let which = if jok(settings, key) { "Switch off: " } else { "Switch on: " }
+                    push(out, va_command(which + rows[i * 5 + 1], "setting", "flip", key))
+                }
+            }
+        }
+    }
+    if dj("rules") != 0 {
+        let turn = if jok(dj("rules"), "trackers.on") { "switch off" } else { "switch on" }
+        push(out, va_command("Block known trackers: " + turn, "setting", "trackers", ""))
+    }
+    return out
+}
+
+// The commands that have every typed word: the lines of the list, in its order.
+@capabilities(all)
+fn va_found() -> [VaCommand] {
+    let typed = m_low(us("pal.q"))
+    let mut words: [str] = []
+    let mut from = 0
+    for i in 0..len(typed) + 1 {
+        if i == len(typed) or m_space(m_at(typed, i)) {
+            if i > from { push(words, substr(typed, from, i)) }
+            from = i + 1
+        }
+    }
+    let mut out: [VaCommand] = []
+    for c in va_commands() {
+        let low = m_low(c.words)
+        let mut fits = true
+        for w in words {
+            if not m_has(low, w) { fits = false }
+        }
+        if fits { push(out, c) }
+    }
+    return out
+}
+
+// The list with its field. A line's data-act "palRun" with its place is the window's;
+// the page listened on the line itself.
+@capabilities(all)
+fn va_palette() -> i64 {
+    let found = va_found()
+    let at = un("pal.at", 0)
+    let mut lines: [i64] = []
+    for i in 0..len(found) {
+        push(lines, el("li", ["role", "option", "id", "o{i}", "aria-selected", to_string(i == at), "data-act", "palRun", "data-arg", to_string(i)], [
+            p_t("span", found[i].words), p_t("small", found[i].hint)]))
+    }
+    if len(found) == 0 { push(lines, el("li.none", ["aria-selected", to_string(at == 0)], [say("Nothing matches. Try \"address\" or \"server\".")])) }
+    let input = el("input", ["type", "text", "placeholder", "What do you want to do?", "role", "combobox", "aria-expanded", "true", "aria-controls", "pl", "aria-label", "Command", "autocomplete", "off", "spellcheck", "false", "value", us("pal.q"), "aria-activedescendant", "o{at}"], [])
+    return p_e("div.scrim", [el("div.pal", ["role", "dialog", "aria-modal", "true", "aria-label", "Commands"], [input, el("ul", ["id", "pl", "role", "listbox"], lines)])])
+}
+
+// --- the whole page -----------------------------------------------------------------------------------
+@capabilities(all)
+fn va_retry() -> i64 { return p_btn("Try again", "retry", "", ".pri") }
+
+// What stands in <main>.
+@capabilities(all)
+fn va_main(page: str) -> i64 {
+    let st = m_st()
+    let lost = if uon("gone") and page != "home" { el("div.lost", ["data-k", "lost", "role", "alert"], [say("knet is not answering. What you see here may be old. Open knet again from the Start menu.")]) } else { 0 }
+    // Why knet turned itself off must not wait for the user to visit the home page.
+    let ended = if m_phase() == "off" and jok(st, "why") and page != "home" { el("div.lost", ["data-k", "ended", "role", "alert"], [say(js(st, "why"))]) } else { 0 }
+    return bundle([lost, ended, va_view(page)])
+}
+
+// The body as in index.html.
+@capabilities(all)
+fn va_root() -> i64 {
+    let mut side = 0
+    let mut trial = 0
+    let mut main = 0
+    let mut phase = ""
+    if us("closed") != "" { main = va_notice([p_t("p", us("closed"))]) }
+    elif m_st() == 0 {
+        if not uhas("why") { main = va_notice([p_t("p", "Opening knet")]) }
+        else {
+            let why = us("why")
+            main = va_notice([el("p", ["role", "alert"], [say("knet is not answering. Open it again from the Start menu.")]), if why != "" { p_t("p", why) } else { 0 }, va_retry()])
+        }
+    } else {
+        phase = m_phase()
+        side = va_side()
+        trial = va_trial()
+        try { main = va_main(va_page()) }
+        catch e {
+            side = 0
+            trial = 0
+            main = va_notice([el("p", ["role", "alert"], [say("This page could not be shown, because knet sent something it cannot read.")]), va_retry()])
+        }
+    }
+    let app = el("div", ["id", "app", "data-phase", opt(phase != "", phase)], [
+        el("nav", ["id", "side", "aria-label", "Pages"], [side]),
+        el("div", ["id", "trial"], [trial]),
+        el("main", ["id", "main", "tabindex", "-1"], [main])])
+    let layer = if us("ask2.who") == "riseup" { f_riseup() } elif uhas("ask2") { f_strangers(us("ask2"), uon("ask2.ask")) } elif uhas("pal") and m_st() != 0 { va_palette() } else { 0 }
+    return el("body", [], [
+        app,
+        el("div", ["id", "layer"], [layer]),
+        el("p", ["id", "announce", "role", "status", "aria-live", "polite"], [say(us("announce"))]),
+        el("div", ["id", "toast", "role", "status", "aria-live", "polite"], [va_toast()])])
+}

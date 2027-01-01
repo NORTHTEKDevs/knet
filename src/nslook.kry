@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Looking names up at name servers somebody else chose, from an address somebody
+// else chose, or through the tunnel of another VPN service. Never asks the
+// system, so nobody else hears the names. Portable: also part of the Linux server.
+use mem
+use addr
+use dns
+use inner
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_random_bytes(p: i64, n: i64) -> i32
+    fn kryos_udp_open(addr: i64, port: i64) -> i64
+    fn kryos_udp_send(fd: i64, addr: i64, port: i64, data: i64, len: i64) -> i64
+    fn kryos_udp_recv(fd: i64, buf: i64, room: i64, from: i64, ms: i64) -> i64
+    fn kryos_udp_close(fd: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tls_wrap(tcp_fd: i64, host: i64, host_len: i64, limit_ms: i64) -> i64
+    fn kryos_tls_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tls_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tls_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    fn kryos_tls_close(fd: i64) -> i32
+    fn kryos_chan_new_i64() -> i64
+    fn kryos_chan_send_i64(c: i64, value: i64) -> i64
+    fn kryos_chan_recv_timeout_i64(c: i64, ms: i64) -> i64
+    fn kryos_chan_drop_i64(c: i64)
+}
+
+// Is r (m bytes) the reply to the question q, whose question ends at qend?
+@capabilities(ffi)
+fn nslook_reply(q: i64, qend: i64, r: i64, m: i64) -> bool {
+    if m < qend or get16(r) != get16(q) or get16(r + 4) != 1 { return false }
+    // a response with opcode 0
+    if (get16(r + 2) & 63488) != 32768 { return false }
+    let mut i = 12
+    while i < qend {
+        let mut a = get8(q + i)
+        let mut b = get8(r + i)
+        if i < qend - 4 {
+            if a >= 65 and a <= 90 { a = a + 32 }
+            if b >= 65 and b <= 90 { b = b + 32 }
+        }
+        if a != b { return false }
+        i = i + 1
+    }
+    if (get16(r + 2) & 512) != 0 { return true }
+    let name = alloc(272)
+    let whole = dns_answer_end(r, m, name) == qend
+    free_bytes(name, 272)
+    return whole
+}
+
+// Adds the addresses of one kind (1 or 28) from an answer's records to out,
+// which has room for max of 16 bytes. How many there are then.
+@capabilities(ffi)
+fn nslook_records(msg: i64, n: i64, kind: i64, out: i64, max: i64, have: i64) -> i64 {
+    let mut count = have
+    if n < 12 { return count }
+    let name = alloc(272)
+    let qend = dns_answer_end(msg, n, name)
+    if qend >= 0 and (get16(msg + 2) & 15) == 0 {
+        let size = if kind == 1 { 4 } else { 16 }
+        let mut off = qend
+        let mut i = 0
+        while i < get16(msg + 6) and i < 200 and count < max {
+            let fixed = dns_rr(msg, n, off, name)
+            if fixed < 0 { break }
+            let len_ = get16(msg + fixed + 8)
+            if get16(msg + fixed) == kind and len_ == size {
+                let a = out + count * 16
+                mem_zero(a, 16)
+                if kind == 1 {
+                    put16(a + 10, 65535)
+                    kryos_mem_copy(a + 12, msg + fixed + 10, 4)
+                } else {
+                    kryos_mem_copy(a, msg + fixed + 10, 16)
+                }
+                // 0.0.0.0 and :: are a resolver saying no
+                let empty = if kind == 1 { get32(a + 12) == 0 } else { addr_none(a) }
+                if not empty { count = count + 1 }
+            }
+            off = fixed + 10 + len_
+            i = i + 1
+        }
+    }
+    free_bytes(name, 272)
+    return count
+}
+
+// The addresses of a name from the cache or the name servers: IPv4 first, IPv6
+// only with a source for it. src4 and src6: 16 bytes, zero for none; a socket
+// is always bound to one of them. How many, 0 no such name, -1 nobody answered.
+@capabilities(ffi, net, crypto)
+fn nslook_find(name: str, src4: i64, src6: i64, servers: i64, count: i64, out: i64, max: i64, limit_ms: i64) -> i64 {
+    let q = mem_new(1024)
+    let n4 = dns_query(q, name, 1)
+    let n6 = if addr_none(src6) { 0 } else { dns_query(q + 512, name, 28) }
+    if n4 <= 0 or (n6 <= 0 and not addr_none(src6)) {
+        free_bytes(q, 1024)
+        return 0
+    }
+    // an id nobody can guess
+    if kryos_random_bytes(q, 2) != 0 or kryos_random_bytes(q + 512, 2) != 0 {
+        free_bytes(q, 1024)
+        return -1
+    }
+    let r = alloc(65535)
+    let found4 = mem_new(max * 16)
+    let found6 = mem_new(max * 16)
+    let from = mem_new(24)
+    let mut have4 = -1
+    let mut have6 = if n6 > 0 { -1 } else { 0 }
+    let c4 = dns_cache_get(q, n4, r, 65535, time_now())
+    if c4 > 0 { have4 = nslook_records(r, c4, 1, found4, max, 0) }
+    if n6 > 0 {
+        let c6 = dns_cache_get(q + 512, n6, r, 65535, time_now())
+        if c6 > 0 { have6 = nslook_records(r, c6, 28, found6, max, 0) }
+    }
+    let until = mem_ms() + limit_ms
+    let mut i = 0
+    while (have4 < 0 or have6 < 0) and i < count * 3 and mem_ms() < until {
+        let server = servers + (i % count) * 16
+        i = i + 1
+        let source = if addr_is4(server) { src4 } else { src6 }
+        if addr_none(source) { continue }
+        let fd = kryos_udp_open(source, 0)
+        if fd <= 0 { continue }
+        if have4 < 0 { kryos_udp_send(fd, server, 53, q, n4) }
+        if have6 < 0 { kryos_udp_send(fd, server, 53, q + 512, n6) }
+        let mut end = mem_ms() + 2000
+        if end > until { end = until }
+        while have4 < 0 or have6 < 0 {
+            let left = end - mem_ms()
+            if left <= 0 { break }
+            let m = kryos_udp_recv(fd, r, 65535, from, left)
+            if m < 0 { break }
+            if not addr_same(from, server) or read_i64(from + 16) != 53 { continue }
+            let four = have4 < 0 and nslook_reply(q, n4, r, m)
+            let six = not four and have6 < 0 and nslook_reply(q + 512, n6, r, m)
+            if not four and not six { continue }
+            // 0 an answer, 3 no such name; anything else: perhaps the next server
+            let code = get8(r + 3) & 15
+            if code != 0 and code != 3 { break }
+            if (get16(r + 2) & 512) == 0 { dns_cache_put(if four { q } else { q + 512 }, if four { n4 } else { n6 }, r, m, time_now()) }
+            if four { have4 = nslook_records(r, m, 1, found4, max, 0) } else { have6 = nslook_records(r, m, 28, found6, max, 0) }
+        }
+        kryos_udp_close(fd)
+    }
+    let mut total = if have4 < 0 and have6 <= 0 { -1 } else { 0 }
+    if have4 > 0 {
+        kryos_mem_copy(out, found4, have4 * 16)
+        total = have4
+    }
+    if have6 > 0 {
+        let mut k = have6
+        if total + k > max { k = max - total }
+        kryos_mem_copy(out + total * 16, found6, k * 16)
+        total = total + k
+    }
+    free_bytes(q, 1024)
+    free_bytes(r, 65535)
+    free_bytes(found4, max * 16)
+    free_bytes(found6, max * 16)
+    free_bytes(from, 24)
+    return total
+}
+
+// --- through the tunnel of another VPN service -----------------------------------
+//
+// With --way (docs/architecture.md) every question goes over the inner link: to the tunnel's own
+// name servers by UDP or, where the people who run the server could forge answers,
+// over TLS to 1.1.1.1 and 9.9.9.9 with the certificate checked. Nobody else is
+// asked, whatever fails. The questions of everybody share a line to a name server,
+// each under an id of ours: a new TLS connection costs three trips, an open one one.
+
+// 0 how: 0 not used, 1 the tunnel's name servers, 2 over TLS   8 the last number
+// 16 when a name was asked last   24 the questions (NSQ)   32 two lines (NSL)
+let NSW: i64 = mem_new(96)
+let NSW_LOCK: i64 = lock_new()
+// A line: 0 state (0 closed, 1 opening, 2 open), 8 handle, 16 how long an answer
+// takes in ms, 0 not known. TLS has two of them.
+let NSL: i64 = 32
+let NSL_SIZE: i64 = 32
+// A question: 0 its number, 0 free   8 answered   16 channel that gets the number
+// 24 asked at   32 the question, 40 its length, 48 where its name ends   56 our id
+// 64 the lines it goes to, as bits   72 how often it was asked   80 the answer, 88 its length
+let NSQ_SIZE: i64 = 96
+let NSQ_MAX: i64 = 512
+// nobody waits longer than this for an answer
+let NSQ_OLD: i64 = 20000
+// as long as this after the last name the lines are kept open
+let NSW_KEEP: i64 = 120000
+
+// From now on names are asked through the tunnel. how: 1 at its own name servers,
+// 2 over TLS.
+@capabilities(ffi, net, crypto)
+fn nslook_way(how: i64) {
+    let W = NSW
+    write_i64(W + 24, mem_new(NSQ_MAX * NSQ_SIZE))
+    write_i64(W + 16, mem_ms())
+    write_i64(W, how)
+    // ready before the first name is asked
+    if how == 2 {
+        nslook_line_want(0)
+        nslook_line_want(1)
+    }
+}
+
+// Asks a question (n bytes) and returns its number, which channel c gets when
+// there is an answer; nslook_take has it then. The same question again: another
+// name server is asked too. 0: not a normal question, or too many are open.
+@capabilities(ffi, net, crypto)
+fn nslook_put(q: i64, n: i64, c: i64) -> i64 {
+    if n < 12 or n > 1232 { return 0 }
+    let name = alloc(272)
+    let qend = dns_query_end(q, n, name)
+    free_bytes(name, 272)
+    if qend < 0 { return 0 }
+    let W = NSW
+    let l = NSW_LOCK
+    let T = read_i64(W + 24)
+    let now = mem_ms()
+    // an id nobody can guess
+    let rnd = mem_new(8)
+    if kryos_random_bytes(rnd, 2) != 0 {
+        free_bytes(rnd, 8)
+        return 0
+    }
+    let mut id = get16(rnd)
+    free_bytes(rnd, 8)
+    let mut place = 0
+    let mut again = 0
+    lock_take(l)
+    write_i64(W + 16, now)
+    let mut i = 0
+    while i < NSQ_MAX {
+        let e = T + i * NSQ_SIZE
+        if read_i64(e) != 0 and now - read_i64(e + 24) > NSQ_OLD { nslook_free(e) }
+        if read_i64(e) == 0 {
+            if place == 0 { place = e }
+        } elif read_i64(e + 56) == id {
+            // taken: the next one, and from the beginning
+            id = (id + 1) & 65535
+            i = -1
+        } elif read_i64(e + 16) == c and read_i64(e + 8) == 0 and read_i64(e + 40) == n and mem_same(read_i64(e + 32), q, n) {
+            again = read_i64(e)
+            break
+        }
+        i = i + 1
+    }
+    let mut number = 0
+    let mut lines = 0
+    if again == 0 and place != 0 {
+        number = read_i64(W + 8) + 1
+        write_i64(W + 8, number)
+        lines = nslook_first(W)
+        let copy = alloc(n)
+        kryos_mem_copy(copy, q, n)
+        write_i64(place, number)
+        write_i64(place + 8, 0)
+        write_i64(place + 16, c)
+        write_i64(place + 24, now)
+        write_i64(place + 32, copy)
+        write_i64(place + 40, n)
+        write_i64(place + 48, qend)
+        write_i64(place + 56, id)
+        write_i64(place + 64, lines)
+        write_i64(place + 72, 1)
+        write_i64(place + 80, 0)
+    }
+    lock_give(l)
+    if again != 0 {
+        nslook_more(again)
+        return again
+    }
+    if number != 0 {
+        nslook_line_want(0)
+        if read_i64(W) == 2 { nslook_line_want(1) }
+        if (lines & 1) != 0 { nslook_send(0, number) }
+        if (lines & 2) != 0 { nslook_send(1, number) }
+    }
+    return number
+}
+
+// The lines for a new question: the open one that answers sooner, or whichever
+// opens first. Lock held.
+@capabilities(ffi)
+fn nslook_first(W: i64) -> i64 {
+    if read_i64(W) == 1 { return 1 }
+    let a = W + NSL
+    let b = a + NSL_SIZE
+    let one = read_i64(a) == 2
+    let two = read_i64(b) == 2
+    if one and two { return if read_i64(b + 16) != 0 and read_i64(a + 16) > read_i64(b + 16) * 2 { 2 } else { 1 } }
+    return if one { 1 } elif two { 2 } else { 3 }
+}
+
+// Another name server is asked too: the one before did not answer, or could not.
+@capabilities(ffi, net)
+fn nslook_more(number: i64) {
+    let W = NSW
+    let l = NSW_LOCK
+    let mut i = -1
+    lock_take(l)
+    let e = nslook_at(number)
+    if e != 0 {
+        let asked = read_i64(e + 72)
+        let lines = read_i64(e + 64)
+        i = if read_i64(W) == 1 or lines == 2 { 0 } elif lines == 1 { 1 } else { asked & 1 }
+        write_i64(e + 72, asked + 1)
+        write_i64(e + 64, lines | (1 << i))
+    }
+    lock_give(l)
+    if i < 0 { return }
+    nslook_line_want(i)
+    nslook_send(i, number)
+}
+
+// The answer (m bytes, with the id it was asked with) in out; the question is over
+// then. -1: there is none.
+@capabilities(ffi)
+fn nslook_take(number: i64, out: i64, room: i64) -> i64 {
+    let l = NSW_LOCK
+    let mut m = -1
+    lock_take(l)
+    let e = nslook_at(number)
+    if e != 0 {
+        if read_i64(e + 8) == 1 and read_i64(e + 88) <= room {
+            m = read_i64(e + 88)
+            kryos_mem_copy(out, read_i64(e + 80), m)
+        }
+        nslook_free(e)
+    }
+    lock_give(l)
+    return m
+}
+
+// Nobody waits at channel c any more, and nothing is sent to it.
+@capabilities(ffi)
+fn nslook_drop(c: i64) {
+    let l = NSW_LOCK
+    lock_take(l)
+    let T = read_i64(NSW + 24)
+    let mut i = 0
+    while i < NSQ_MAX {
+        let e = T + i * NSQ_SIZE
+        if read_i64(e) != 0 and read_i64(e + 16) == c { nslook_free(e) }
+        i = i + 1
+    }
+    lock_give(l)
+}
+
+// The question with this number, or 0. Lock held.
+@capabilities(ffi)
+fn nslook_at(number: i64) -> i64 {
+    let T = read_i64(NSW + 24)
+    let mut i = 0
+    while i < NSQ_MAX {
+        if read_i64(T + i * NSQ_SIZE) == number { return T + i * NSQ_SIZE }
+        i = i + 1
+    }
+    return 0
+}
+
+// Lock held.
+@capabilities(ffi)
+fn nslook_free(e: i64) {
+    free_bytes(read_i64(e + 32), read_i64(e + 40))
+    if read_i64(e + 80) != 0 { free_bytes(read_i64(e + 80), read_i64(e + 88)) }
+    write_i64(e, 0)
+}
+
+// The answer to question e, and whoever waits for it hears of it. Lock held.
+@capabilities(ffi)
+fn nslook_answer(e: i64, r: i64, m: i64) {
+    if read_i64(e + 80) != 0 { free_bytes(read_i64(e + 80), read_i64(e + 88)) }
+    let a = alloc(m)
+    kryos_mem_copy(a, r, m)
+    write_i64(e + 80, a)
+    write_i64(e + 88, m)
+    write_i64(e + 8, 1)
+    kryos_chan_send_i64(read_i64(e + 16), read_i64(e))
+}
+
+// Sends the question on line i when that is open; else it goes when it opens.
+@capabilities(ffi, net)
+fn nslook_send(i: i64, number: i64) {
+    let W = NSW
+    let l = NSW_LOCK
+    let L = W + NSL + i * NSL_SIZE
+    let b = alloc(1240)
+    let to = mem_new(16)
+    let mut n = 0
+    let mut h = 0
+    lock_take(l)
+    let e = nslook_at(number)
+    if e != 0 and read_i64(e + 8) == 0 and read_i64(L) == 2 {
+        n = read_i64(e + 40)
+        h = read_i64(L + 8)
+        put16(b, n)
+        kryos_mem_copy(b + 2, read_i64(e + 32), n)
+        put16(b + 2, read_i64(e + 56))
+        // the tunnel's name server of that number
+        put8(to + 15, ((read_i64(e + 72) - 1) & 7) + 1)
+    }
+    lock_give(l)
+    if n > 0 {
+        let tls = read_i64(W) == 2
+        let ok = if tls { kryos_tls_send(h, b, n + 2) == n + 2 } else { inner_udp_send(h, to, 53, b + 2, n) == n }
+        // whoever reads the line finds it closed, and asks again on a new one
+        if not ok { nslook_close(tls, h) }
+    }
+    free_bytes(b, 1240)
+    free_bytes(to, 16)
+}
+
+@capabilities(ffi, net)
+fn nslook_close(tls: bool, h: i64) {
+    if tls { kryos_tls_close(h) } else { tcp_close(h) }
+}
+
+// The thread of line i, unless it is there already.
+@capabilities(ffi, net)
+fn nslook_line_want(i: i64) {
+    let l = NSW_LOCK
+    let L = NSW + NSL + i * NSL_SIZE
+    lock_take(l)
+    let closed = read_i64(L) == 0
+    if closed { write_i64(L, 1) }
+    lock_give(l)
+    if closed { spawn nslook_line(i) }
+}
+
+// Opens line i, gives out what comes back on it, and opens it again as long as it
+// is needed.
+@capabilities(ffi, net)
+fn nslook_line(i: i64) {
+    let W = NSW
+    let l = NSW_LOCK
+    let L = W + NSL + i * NSL_SIZE
+    let tls = read_i64(W) == 2
+    let r = alloc(65537)
+    let mut pause = 250
+    loop {
+        let began = mem_ms()
+        let h = if tls { nslook_open(if i == 0 { "1.1.1.1" } else { "9.9.9.9" }) } else { inner_udp() }
+        if h > 0 {
+            lock_take(l)
+            write_i64(L + 8, h)
+            write_i64(L, 2)
+            lock_give(l)
+            nslook_rest(i)
+            nslook_hear(i, tls, h, r)
+            lock_take(l)
+            write_i64(L, 1)
+            lock_give(l)
+            nslook_close(tls, h)
+        }
+        let now = mem_ms()
+        pause = if h > 0 and now - began > 5000 { 0 } elif pause < 250 { 250 } elif pause < 4000 { pause * 2 } else { 4000 }
+        // needed again? For TLS also when names were asked lately
+        lock_take(l)
+        let need = nslook_needs(i) or (tls and now - read_i64(W + 16) < NSW_KEEP)
+        if not need { write_i64(L, 0) }
+        lock_give(l)
+        if not need { break }
+        // a new name cuts the pause short
+        let mut slept = 0
+        while slept < pause and (slept < 250 or read_i64(W + 16) <= now) {
+            sleep(50)
+            slept = slept + 50
+        }
+    }
+    free_bytes(r, 65537)
+}
+
+// A TLS connection to that name server through the tunnel, 0 none. When somebody
+// on the way answers in its place the certificate is refused, and there is none.
+@capabilities(ffi, net)
+fn nslook_open(server: str) -> i64 {
+    let a = mem_new(16)
+    addr_read(server, a)
+    let c = inner_tcp(a, 853, 6000)
+    free_bytes(a, 16)
+    if c <= 0 { return 0 }
+    let h = kryos_tls_wrap(c, str_to_ptr(server), len(server), 6000)
+    if h <= 0 { return 0 }
+    kryos_tls_tune(h, 5000, 60)
+    return h
+}
+
+// Is a question waiting for line i? Lock held.
+@capabilities(ffi)
+fn nslook_needs(i: i64) -> bool {
+    let T = read_i64(NSW + 24)
+    let now = mem_ms()
+    let mut k = 0
+    while k < NSQ_MAX {
+        let e = T + k * NSQ_SIZE
+        if read_i64(e) != 0 and read_i64(e + 8) == 0 and (read_i64(e + 64) & (1 << i)) != 0 and now - read_i64(e + 24) < NSQ_OLD { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// Line i has just opened: what has waited for it goes now.
+@capabilities(ffi, net)
+fn nslook_rest(i: i64) {
+    let l = NSW_LOCK
+    let T = read_i64(NSW + 24)
+    let mut k = 0
+    while k < NSQ_MAX {
+        let e = T + k * NSQ_SIZE
+        lock_take(l)
+        let number = if read_i64(e) != 0 and read_i64(e + 8) == 0 and (read_i64(e + 64) & (1 << i)) != 0 { read_i64(e) } else { 0 }
+        lock_give(l)
+        if number != 0 { nslook_send(i, number) }
+        k = k + 1
+    }
+}
+
+// Exactly n bytes of a message on a TLS line, false when it is over.
+@capabilities(ffi, net)
+fn nslook_read(h: i64, p: i64, n: i64, ms: i64) -> bool {
+    let mut have = 0
+    while have < n {
+        let k = kryos_tls_recv_within(h, p + have, n - have, ms)
+        if k <= 0 { return false }
+        have = have + k
+    }
+    return true
+}
+
+// Answers of one line until it ends, or, by UDP, until nothing has come for half a
+// minute: the next name then gets a new flow and with it a new port.
+@capabilities(ffi, net)
+fn nslook_hear(i: i64, tls: bool, h: i64, r: i64) {
+    let from = mem_new(24)
+    loop {
+        let mut m = 0
+        if tls {
+            if not nslook_read(h, r, 2, 0) { break }
+            m = get16(r)
+            if not nslook_read(h, r, m, 10000) { break }
+        } else {
+            m = inner_udp_recv(h, r, 65535, from, 30000)
+            if m < 0 { break }
+            // only the tunnel's name servers, which have the addresses 1 to 255 here
+            if read_i64(from) != 0 or get32(from + 8) != 0 or get32(from + 12) > 255 or read_i64(from + 16) != 53 { continue }
+        }
+        nslook_got(i, r, m)
+    }
+    free_bytes(from, 24)
+}
+
+// One message from a name server.
+@capabilities(ffi, net)
+fn nslook_got(i: i64, r: i64, m: i64) {
+    if m < 12 { return }
+    let l = NSW_LOCK
+    let L = NSW + NSL + i * NSL_SIZE
+    let T = read_i64(NSW + 24)
+    let id = get16(r)
+    let mut more = 0
+    let mut whole = 0
+    lock_take(l)
+    let mut k = 0
+    while k < NSQ_MAX {
+        let e = T + k * NSQ_SIZE
+        if read_i64(e) != 0 and read_i64(e + 8) == 0 and read_i64(e + 56) == id {
+            let q = read_i64(e + 32)
+            put16(r, get16(q))
+            if nslook_reply(q, read_i64(e + 48), r, m) {
+                let code = get8(r + 3) & 15
+                let asked = read_i64(e + 72)
+                if asked == 1 {
+                    let took = mem_ms() - read_i64(e + 24)
+                    let had = read_i64(L + 16)
+                    write_i64(L + 16, if had == 0 { took + 1 } else { (had * 3 + took) / 4 + 1 })
+                }
+                if code != 0 and code != 3 and asked < 2 {
+                    // it could not say; perhaps the next one can
+                    more = read_i64(e)
+                } elif (get16(r + 2) & 512) != 0 and read_i64(NSW) == 1 {
+                    // cut short: kept, while the whole one is fetched by TCP. Over TLS
+                    // nothing is cut short for its size, and the tunnel's own name
+                    // server must not be asked there: that is taken as it is.
+                    if read_i64(e + 80) == 0 {
+                        let a = alloc(m)
+                        kryos_mem_copy(a, r, m)
+                        write_i64(e + 80, a)
+                        write_i64(e + 88, m)
+                        whole = read_i64(e)
+                    }
+                } else {
+                    nslook_answer(e, r, m)
+                }
+            }
+            break
+        }
+        k = k + 1
+    }
+    lock_give(l)
+    if more != 0 { nslook_more(more) }
+    if whole != 0 { spawn nslook_whole(whole) }
+}
+
+// An answer that was cut short: the same question by TCP. When that fails the
+// short one is the answer.
+@capabilities(ffi, net)
+fn nslook_whole(number: i64) {
+    let l = NSW_LOCK
+    let b = alloc(65537)
+    let q = alloc(1240)
+    let to = mem_new(16)
+    let mut n = 0
+    let mut qend = 0
+    lock_take(l)
+    let e = nslook_at(number)
+    if e != 0 {
+        n = read_i64(e + 40)
+        qend = read_i64(e + 48)
+        put16(q, n)
+        kryos_mem_copy(q + 2, read_i64(e + 32), n)
+        put8(to + 15, ((read_i64(e + 72) - 1) & 7) + 1)
+    }
+    lock_give(l)
+    let mut m = 0
+    if n > 0 {
+        let c = inner_tcp(to, 53, 4000)
+        if c > 0 {
+            if kryos_tcp_send(c, q, n + 2) == n + 2 and inner_read(c, b, 2) {
+                let size = get16(b)
+                if size >= 12 and inner_read(c, b, size) and nslook_reply(q + 2, qend, b, size) { m = size }
+            }
+            tcp_close(c)
+        }
+    }
+    lock_take(l)
+    let still = nslook_at(number)
+    if still != 0 and read_i64(still + 8) == 0 {
+        if m > 0 {
+            nslook_answer(still, b, m)
+        } else {
+            write_i64(still + 8, 1)
+            kryos_chan_send_i64(read_i64(still + 16), number)
+        }
+    }
+    lock_give(l)
+    free_bytes(b, 65537)
+    free_bytes(q, 1240)
+    free_bytes(to, 16)
+}
+
+// The addresses of a name from the cache or through the tunnel: IPv4 first, IPv6
+// only when `six`. How many, 0 no such name, -1 nobody answered.
+@capabilities(ffi, net, crypto)
+fn nslook_find_way(name: str, six: bool, out: i64, max: i64, limit_ms: i64) -> i64 {
+    let q = mem_new(1024)
+    let n4 = dns_query(q, name, 1)
+    let n6 = if six { dns_query(q + 512, name, 28) } else { 0 }
+    if n4 <= 0 {
+        free_bytes(q, 1024)
+        return 0
+    }
+    let r = alloc(65535)
+    let found4 = mem_new(max * 16)
+    let found6 = mem_new(max * 16)
+    let mut have4 = -1
+    let mut have6 = if n6 > 0 { -1 } else { 0 }
+    let c4 = dns_cache_get(q, n4, r, 65535, time_now())
+    if c4 > 0 { have4 = nslook_records(r, c4, 1, found4, max, 0) }
+    if n6 > 0 {
+        let c6 = dns_cache_get(q + 512, n6, r, 65535, time_now())
+        if c6 > 0 { have6 = nslook_records(r, c6, 28, found6, max, 0) }
+    }
+    if have4 < 0 or have6 < 0 {
+        let W = NSW
+        let c = kryos_chan_new_i64()
+        let k4 = if have4 < 0 { nslook_put(q, n4, c) } else { 0 }
+        let k6 = if have6 < 0 { nslook_put(q + 512, n6, c) } else { 0 }
+        let until = mem_ms() + limit_ms
+        // twice as long as usual, then another name server is asked too
+        let usual = read_i64(W + NSL + 16)
+        let step = if usual == 0 or usual > 1000 { 1500 } else { 300 + usual * 2 }
+        let mut again = mem_ms() + step
+        while (have4 < 0 and k4 != 0) or (have6 < 0 and k6 != 0) {
+            let now = mem_ms()
+            if now >= until { break }
+            if now >= again {
+                if have4 < 0 { nslook_put(q, n4, c) }
+                if have6 < 0 { nslook_put(q + 512, n6, c) }
+                again = now + step
+                // with an IPv4 address there is no need to wait for more
+                if have4 > 0 { break }
+            }
+            let number = kryos_chan_recv_timeout_i64(c, (if again < until { again } else { until }) - now)
+            if number <= 0 { continue }
+            let m = nslook_take(number, r, 65535)
+            if m <= 0 { continue }
+            let code = get8(r + 3) & 15
+            let good = code == 0 or code == 3
+            let four = number == k4
+            if good and (get16(r + 2) & 512) == 0 { dns_cache_put(if four { q } else { q + 512 }, if four { n4 } else { n6 }, r, m, time_now()) }
+            if four {
+                have4 = if good { nslook_records(r, m, 1, found4, max, 0) } else { 0 }
+            } else {
+                have6 = if good { nslook_records(r, m, 28, found6, max, 0) } else { 0 }
+            }
+        }
+        nslook_drop(c)
+        kryos_chan_drop_i64(c)
+    }
+    let mut total = if have4 < 0 and have6 <= 0 { -1 } else { 0 }
+    if have4 > 0 {
+        kryos_mem_copy(out, found4, have4 * 16)
+        total = have4
+    }
+    if have6 > 0 {
+        let k = if total + have6 > max { max - total } else { have6 }
+        kryos_mem_copy(out + total * 16, found6, k * 16)
+        total = total + k
+    }
+    free_bytes(q, 1024)
+    free_bytes(r, 65535)
+    free_bytes(found4, max * 16)
+    free_bytes(found6, max * 16)
+    return total
+}

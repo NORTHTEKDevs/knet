@@ -1,0 +1,2256 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The look: app.css read once, kept as rules, and the style of every element worked
+// out from them the way the browser does it, for what app.css uses and no more.
+//
+// A style is a record of numbers, read with read_i64(style + S_...). Elements that
+// come out the same share one record, which nobody may write to. Records last
+// until the window changes size (lk_view) and the drawing after that.
+use mem
+use doc
+use gfx
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+}
+
+// --- lengths -----------------------------------------------------------------------
+// A plain number is in 1/64 px. From L_EXPR up it is not known before layout: add
+// the address of an expression. Above that, the words.
+let L_EXPR = 1000000000000000
+let L_AUTO = 2000000000000000
+let L_NONE = 2000000000000001
+let L_NORMAL = 2000000000000002
+let L_MAX = 2000000000000003
+
+// An expression: kind, a, b. 1 a length (a millionths of a px), 2 percent (a millionths of a percent),
+// 4 a + b, 5 a - b, 6 a * b (b millionths), 7 a / b, 8 the smaller, 9 the larger.
+
+// --- the style record ------------------------------------------------------------------
+// First what is inherited, then the rest. All are 8 bytes.
+let S_COLOR = 0          // 0xRRGGBBAA
+let S_SIZE = 8           // font size in u
+let S_EM = 16            // font size in millionths of a px
+let S_WEIGHT = 24
+let S_LINE = 32          // line height in u, or L_NORMAL
+let S_LINE_F = 40        // line height as a factor in millionths, 0: a length
+let S_SPACING = 48       // u
+let S_TABULAR = 56
+let S_ALIGN = 64         // 0 left, 1 center, 2 right
+let S_WHITE = 72         // 0 normal, 1 nowrap
+let S_WRAP = 80          // 0 normal, 1 balance, 2 pretty
+let S_ANYWHERE = 88
+let S_VISIBLE = 96
+let S_CURSOR = 104       // 0 auto, 1 default, 2 pointer, 3 text
+let S_POINTER = 112      // 0 none
+let S_SELECT = 120       // 0 auto, 1 none, 2 all
+let S_FILL = 128         // 0: none
+let S_STROKE = 136       // 0: none
+let S_STROKE_W = 144     // u
+let S_CAP = 152          // 1 round
+let S_JOIN = 160         // 1 round
+let S_DASH = 168         // dash length in u, 0: a whole line
+let S_DASH_GAP = 176
+let S_DASH_OFF = 184
+let S_UNDER_OFF = 192    // u
+let S_COLLAPSE = 200     // border-collapse
+let S_VARS = 208         // custom properties: next, name, value address, length
+let S_INHERITED = 216    // here the inherited part ends
+
+let S_DISPLAY = 216      // D_..
+let S_POSITION = 224     // 0 static, 1 relative, 2 absolute, 3 fixed, 4 sticky
+let S_TOP = 232
+let S_RIGHT = 240
+let S_BOTTOM = 248
+let S_LEFT = 256
+let S_Z = 264            // or L_AUTO
+let S_OVER_X = 272       // 0 visible, 1 hidden, 2 auto, 3 clip
+let S_OVER_Y = 280
+let S_GUTTER = 288       // 1 stable
+let S_WIDTH = 296
+let S_HEIGHT = 304
+let S_MIN_W = 312
+let S_MIN_H = 320
+let S_MAX_W = 328
+let S_MAX_H = 336
+let S_MT = 344
+let S_MR = 352
+let S_MB = 360
+let S_ML = 368
+let S_PT = 376
+let S_PR = 384
+let S_PB = 392
+let S_PL = 400
+let S_BT = 408           // border widths, in u
+let S_BR = 416
+let S_BB = 424
+let S_BL = 432
+let S_BT_STYLE = 440     // 0 none, 1 solid, 2 dashed; top, right, bottom, left
+let S_BT_COLOR = 472
+let S_R1 = 504           // corners from top left, clockwise, in u
+let S_R2 = 512
+let S_R3 = 520
+let S_R4 = 528
+let S_BACK = 536         // 0: none
+let S_IMAGE = 544        // 0, or: colour, colour, width (a length), height (u)
+let S_SHADOW = 552       // 0, or: how many, then each: inset, x, y, spread, colour
+let S_OPACITY = 560      // of 1000
+let S_UNDERLINE = 568
+let S_ELLIPSIS = 576
+let S_VALIGN = 584       // 0 baseline, 1 middle, 2 top
+let S_FLEX_DIR = 592     // 0 row, 1 column
+let S_FLEX_WRAP = 600
+let S_GROW = 608         // of 1000
+let S_SHRINK = 616       // of 1000
+let S_BASIS = 624
+let S_ALIGN_ITEMS = 632  // A_..
+let S_ALIGN_SELF = 640
+let S_ALIGN_CONTENT = 648
+let S_JUSTIFY = 656
+let S_JUSTIFY_ITEMS = 664
+let S_GAP_Y = 672        // u or L_NORMAL
+let S_GAP_X = 680
+let S_COLS = 688         // 0, or a track list: count, 1 for auto-fill, then each:
+let S_ROWS = 696         //   smallest kind, value, largest kind, value (T_..)
+let S_COL_FROM = 704     // grid line, 0: auto, negative from the end
+let S_COL_TO = 712
+let S_COL_SPAN = 720
+let S_ROW_FROM = 728
+let S_ROW_TO = 736
+let S_ROW_SPAN = 744
+let S_COLUMN_W = 752     // columns: 190px, or L_AUTO
+let S_BREAK_IN = 760     // 1 avoid
+let S_MOVE_X = 768       // translateX: a length, percent of the own width
+let S_MOVE_Y = 776
+let S_SCALE_X = 784      // of 1000
+let S_OUT_STYLE = 792    // outline: 0 none, 1 solid
+let S_OUT_W = 800
+let S_OUT_COLOR = 808
+let S_OUT_OFF = 816
+let S_CONTENT = 824      // ::before and ::after: address of the text, 0: no content
+let S_CONTENT_N = 832
+let S_COUNTER_NEW = 840  // counter-reset (the page has one counter)
+let S_COUNTER_ADD = 848  // counter-increment
+let S_CLIPPED = 856      // clip-path: inset(50%): there but not seen
+let S_CONTAINER = 864    // container-type: inline-size
+let S_ANIM = 872         // 0 none, or the @keyframes in the order of the file: 1 breathe, 2 round, 3 roll, 4 pop
+let S_ANIM_MS = 880
+let S_ANIM_EASE = 888    // E_..
+let S_ANIM_DELAY = 896   // ms
+let S_ANIM_LOOP = 904    // 1 infinite
+let S_ANIM_BACK = 912    // 1 the first frame holds during the delay
+let S_TRANS_BACK = 920   // ms, 0 none
+let S_TRANS_COLOR = 928
+let S_TRANS_MOVE = 936
+let S_TRANS_WIDTH = 944
+let S_VSHIFT = 952       // vertical-align as a length, up is positive
+let S_SIZE_ALL = 960
+
+// The styles of ::before and ::after lie in the node, at the end of lay.kry's part.
+let N_BEFORE = 368
+let N_AFTER = 376
+
+let D_NONE = 0
+let D_BLOCK = 1
+let D_INLINE = 2
+let D_INLINE_BLOCK = 3
+let D_FLEX = 4
+let D_INLINE_FLEX = 5
+let D_GRID = 6
+let D_TABLE = 7
+let D_ROW = 8
+let D_CELL = 9
+let D_ITEM = 10
+let D_CAPTION = 11
+
+let A_NORMAL = 0         // for align-self: auto
+let A_STRETCH = 1
+let A_START = 2
+let A_CENTER = 3
+let A_END = 4
+let A_BASELINE = 5
+let A_BETWEEN = 6
+let A_FLEX_START = 7
+let A_FLEX_END = 8
+
+let T_PX = 1
+let T_FR = 2             // thousandths
+let T_AUTO = 3
+let T_MAX = 4
+
+let E_EASE = 1
+let E_LINEAR = 2
+let E_IN_OUT = 3
+let E_OUT = 4            // cubic-bezier(.16,1,.3,1), var(--ease)
+
+// --- what lasts --------------------------------------------------------------------------
+// A block of numbers, at byte offsets.
+let LK_CSS = 0           // the stylesheet's text, comments blanked
+let LK_RULES = 8         // the room of the rules, for ever
+let LK_ROOM = 16         // the room of styles; the other one holds those before
+let LK_OLD = 24
+let LK_W = 32            // the window in u
+let LK_H = 40
+let LK_LESS = 48
+let LK_CACHE = 56        // 4096 chains of computed styles
+let LK_USED = 64         // bytes of styles since the last change of rooms
+let LK_BY_ID = 72        // 8192 chains of rules each, by the last part's id, class, tag, attribute
+let LK_BY_CLASS = 80
+let LK_BY_TAG = 88
+let LK_BY_ATTR = 96
+let LK_ANY = 104         // one chain: rules whose last part names none of those
+let LK_ORDER = 112
+let LK_ERRORS = 120
+let LK_WORDS = 128       // 64 words of a value: from, to
+let LK_PARTS = 136       // 32 comma parts: from, to
+let LK_END = 144         // where the last number read ended
+let LK_PROPS = 152       // name number -> property
+let LK_HTML = 160        // the html element around the page, and the one before
+let LK_ROOT = 168        // the style everything starts from
+let LK_KEYS = 176        // the @keyframes: next, record
+let LK_HIT = 184         // the rules that match: 256 of them
+let LK_SIG = 192         // what a style was computed from
+let LK_TEXT = 200        // 16 KB for var() and put-together text
+let LK_TEXT_N = 208
+let LK_CQW = 216         // width of the container being styled, -1: none
+let LK_GIVES = 224       // bit 1: ::before, 2: ::after, of the element just matched
+let LK_SIZE = 232
+
+let LK: i64 = mem_new(LK_SIZE)
+
+@capabilities(ffi)
+fn lk_start() {
+    let k = LK
+    write_i64(k + LK_RULES, ar_new())
+    write_i64(k + LK_ROOM, ar_new())
+    write_i64(k + LK_OLD, ar_new())
+    write_i64(k + LK_CACHE, mem_new(32768))
+    write_i64(k + LK_BY_ID, mem_new(65536))
+    write_i64(k + LK_BY_CLASS, mem_new(65536))
+    write_i64(k + LK_BY_TAG, mem_new(65536))
+    write_i64(k + LK_BY_ATTR, mem_new(65536))
+    write_i64(k + LK_PROPS, mem_new(65536))
+    write_i64(k + LK_WORDS, mem_new(1024))
+    write_i64(k + LK_PARTS, mem_new(512))
+    write_i64(k + LK_HIT, mem_new(2048))
+    write_i64(k + LK_SIG, mem_new(4096))
+    write_i64(k + LK_TEXT, mem_new(16384))
+    write_i64(k + LK_CQW, -1)
+}
+
+// --- text ------------------------------------------------------------------------------------
+@capabilities(ffi)
+fn lk_is(a: i64, b: i64, word: str) -> bool {
+    let n = len(word)
+    if b - a != n { return false }
+    let w = str_to_ptr(word)
+    let mut i = 0
+    while i < n {
+        if ptr_byte_at(a, i) != ptr_byte_at(w, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+@capabilities(ffi)
+fn lk_starts(a: i64, b: i64, word: str) -> bool { return b - a >= len(word) and lk_is(a, a + len(word), word) }
+
+@capabilities(ffi)
+fn lk_byte(p: i64) -> i64 { return ptr_byte_at(p, 0) & 255 }
+
+fn lk_space(c: i64) -> bool { return c == 32 or c == 10 or c == 13 or c == 9 }
+
+@capabilities(ffi)
+fn lk_left(a: i64, b: i64) -> i64 {
+    let mut i = a
+    while i < b and lk_space(lk_byte(i)) { i = i + 1 }
+    return i
+}
+
+@capabilities(ffi)
+fn lk_right(a: i64, b: i64) -> i64 {
+    let mut i = b
+    while i > a and lk_space(lk_byte(i - 1)) { i = i - 1 }
+    return i
+}
+
+// The first `c` in a..b that is not inside brackets; b when there is none.
+@capabilities(ffi)
+fn lk_until(a: i64, b: i64, c: i64) -> i64 {
+    let mut i = a
+    let mut deep = 0
+    while i < b {
+        let x = lk_byte(i)
+        if deep == 0 and x == c { return i }
+        if x == 40 or x == 91 or x == 123 { deep = deep + 1 }
+        elif x == 41 or x == 93 or x == 125 { deep = deep - 1 }
+        i = i + 1
+    }
+    return b
+}
+
+// The words of a value (split at spaces outside brackets; "/" is a word by itself).
+@capabilities(ffi)
+fn lk_words(a: i64, b: i64) -> i64 {
+    let w = read_i64(LK + LK_WORDS)
+    let mut n = 0
+    let mut i = lk_left(a, b)
+    while i < b and n < 64 {
+        let from = i
+        let mut deep = 0
+        if lk_byte(i) == 47 { i = i + 1 }
+        else {
+            while i < b {
+                let x = lk_byte(i)
+                if deep == 0 and (lk_space(x) or x == 47) { break }
+                if x == 40 { deep = deep + 1 }
+                elif x == 41 { deep = deep - 1 }
+                i = i + 1
+            }
+        }
+        write_i64(w + n * 16, from)
+        write_i64(w + n * 16 + 8, i)
+        n = n + 1
+        i = lk_left(i, b)
+    }
+    return n
+}
+
+// The parts of a list, split at commas outside brackets.
+@capabilities(ffi)
+fn lk_commas(a: i64, b: i64) -> i64 {
+    let w = read_i64(LK + LK_PARTS)
+    let mut n = 0
+    let mut from = a
+    while from <= b and n < 32 {
+        let to = lk_until(from, b, 44)
+        write_i64(w + n * 16, lk_left(from, to))
+        write_i64(w + n * 16 + 8, lk_right(from, to))
+        n = n + 1
+        from = to + 1
+    }
+    return n
+}
+
+@capabilities(ffi)
+fn lk_report(a: i64, b: i64, what: str) {
+    let k = LK
+    write_i64(k + LK_ERRORS, read_i64(k + LK_ERRORS) + 1)
+    println("app.css, " + what + ": " + buf_to_str(a, min(b - a, 120)))
+}
+
+// A number at a, in millionths; LK_END is where it ended (a: there was none).
+@capabilities(ffi)
+fn lk_num(a: i64, b: i64) -> i64 {
+    let mut i = a
+    let mut sign = 1
+    if i < b and (lk_byte(i) == 45 or lk_byte(i) == 43) {
+        if lk_byte(i) == 45 { sign = -1 }
+        i = i + 1
+    }
+    let mut v = 0
+    let mut any = false
+    while i < b and lk_byte(i) >= 48 and lk_byte(i) <= 57 {
+        v = v * 10 + (lk_byte(i) - 48)
+        i = i + 1
+        any = true
+    }
+    v = v * 1000000
+    if i < b and lk_byte(i) == 46 {
+        i = i + 1
+        let mut step = 100000
+        while i < b and lk_byte(i) >= 48 and lk_byte(i) <= 57 {
+            v = v + (lk_byte(i) - 48) * step
+            step = step / 10
+            i = i + 1
+            any = true
+        }
+    }
+    write_i64(LK + LK_END, if any { i } else { a })
+    return sign * v
+}
+
+// millionths of a px -> u, cut off as the browser does
+fn lk_u(micro: i64) -> i64 { return micro * 64 / 1000000 }
+
+// --- the rules -----------------------------------------------------------------------------
+// A rule for one selector: next in its chain, the last part of the selector, the
+// declarations, its rank (origin, specificity, order), pseudo element, the media it
+// wants (widest, tallest, 1: only with less movement), bits of names its ancestors need.
+let RU_NEXT = 0
+let RU_SEL = 8
+let RU_DECLS = 16
+let RU_RANK = 24
+let RU_PSEUDO = 32
+let RU_MAXW = 40
+let RU_MAXH = 48
+let RU_LESS = 56
+let RU_NEEDS = 64
+let RU_GIVES = 72        // for ::before and ::after: it sets content
+let RU_SIZE = 80
+
+// A part of a selector (compound): the part before it, how they are joined (0 inside,
+// 1 child, 2 next sibling), how many tests, then each test: kind, a, b, c.
+let SEL_LEFT = 0
+let SEL_JOIN = 8
+let SEL_N = 16
+let SEL_TESTS = 24
+
+let Q_TAG = 1
+let Q_CLASS = 2
+let Q_ID = 3             // a: address, b: length, c: number of the name
+let Q_HAS_ATTR = 4
+let Q_ATTR = 5           // a: name, b: value address, c: length
+let Q_STATE = 6          // a: bit of N_FLAGS
+let Q_DISABLED = 7
+let Q_FIRST = 8
+let Q_LAST = 9
+let Q_EMPTY = 10
+let Q_NOT = 11           // a: list of selectors: count, then each
+let Q_HAS = 12
+let Q_IS = 13
+let Q_ROOT = 14
+
+// A declaration: next, property, 1 for !important, value from, value to, name number
+// of a custom property.
+let DE_NEXT = 0
+let DE_PROP = 8
+let DE_BANG = 16
+let DE_FROM = 24
+let DE_TO = 32
+let DE_NAME = 40
+let DE_SIZE = 48
+
+// The properties, numbered by their place here. 0 is a custom one, 1 one that says
+// nothing to this window.
+let LK_NAMES = "custom ignored display position top right bottom left inset z-index overflow overflow-x overflow-y scrollbar-gutter width height min-width min-height max-width max-height margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left border border-top border-right border-bottom border-left border-color border-top-color border-radius background color opacity visibility cursor pointer-events user-select font font-size font-weight line-height letter-spacing font-variant-numeric text-align white-space text-wrap overflow-wrap text-overflow text-decoration text-underline-offset vertical-align flex flex-direction flex-wrap flex-grow flex-shrink flex-basis align-items align-self align-content justify-content justify-items gap column-gap row-gap grid-template-columns grid-template-rows grid-column grid-row place-items columns break-inside transform outline outline-offset box-shadow fill stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset content counter-reset counter-increment list-style clip-path container-type animation animation-delay transition border-collapse"
+let LK_IGNORED = "src unicode-range font-family color-scheme -webkit-font-smoothing font-style background-clip box-sizing"
+
+let P_CUSTOM = 0
+let P_IGNORED = 1
+let P_DISPLAY = 2
+let P_POSITION = 3
+let P_TOP = 4
+let P_LEFT = 7
+let P_INSET = 8
+let P_Z = 9
+let P_OVERFLOW = 10
+let P_OVER_X = 11
+let P_OVER_Y = 12
+let P_GUTTER = 13
+let P_WIDTH = 14
+let P_MAX_H = 19
+let P_MARGIN = 20
+let P_MT = 21
+let P_ML = 24
+let P_PADDING = 25
+let P_PT = 26
+let P_PL = 29
+let P_BORDER = 30
+let P_BORDER_T = 31
+let P_BORDER_L = 34
+let P_BORDER_COLOR = 35
+let P_BORDER_T_COLOR = 36
+let P_RADIUS = 37
+let P_BACKGROUND = 38
+let P_COLOR = 39
+let P_OPACITY = 40
+let P_VISIBILITY = 41
+let P_CURSOR = 42
+let P_POINTER = 43
+let P_SELECT = 44
+let P_FONT = 45
+let P_FONT_SIZE = 46
+let P_FONT_WEIGHT = 47
+let P_LINE = 48
+let P_SPACING = 49
+let P_NUMERIC = 50
+let P_TEXT_ALIGN = 51
+let P_WHITE = 52
+let P_TEXT_WRAP = 53
+let P_ANYWHERE = 54
+let P_TEXT_OVER = 55
+let P_DECORATION = 56
+let P_UNDER_OFF = 57
+let P_VALIGN = 58
+let P_FLEX = 59
+let P_FLEX_DIR = 60
+let P_FLEX_WRAP = 61
+let P_GROW = 62
+let P_SHRINK = 63
+let P_BASIS = 64
+let P_ALIGN_ITEMS = 65
+let P_ALIGN_SELF = 66
+let P_ALIGN_CONTENT = 67
+let P_JUSTIFY = 68
+let P_JUSTIFY_ITEMS = 69
+let P_GAP = 70
+let P_COL_GAP = 71
+let P_ROW_GAP = 72
+let P_GRID_COLS = 73
+let P_GRID_ROWS = 74
+let P_GRID_COL = 75
+let P_GRID_ROW = 76
+let P_PLACE = 77
+let P_COLUMNS = 78
+let P_BREAK = 79
+let P_TRANSFORM = 80
+let P_OUTLINE = 81
+let P_OUT_OFF = 82
+let P_SHADOW = 83
+let P_FILL = 84
+let P_STROKE = 85
+let P_STROKE_W = 86
+let P_CAP = 87
+let P_JOIN = 88
+let P_DASH = 89
+let P_DASH_OFF = 90
+let P_CONTENT = 91
+let P_COUNTER_NEW = 92
+let P_COUNTER_ADD = 93
+let P_LIST = 94
+let P_CLIP = 95
+let P_CONTAINER = 96
+let P_ANIMATION = 97
+let P_DELAY = 98
+let P_TRANSITION = 99
+let P_COLLAPSE = 100
+
+// What the browser says by itself about the elements this page has.
+let LK_UA = "html,body,div,nav,main,header,section,p,h1,h2,ul,ol,form {{ display: block }} li {{ display: list-item }} table {{ display: table }} tr {{ display: table-row; vertical-align: middle }} td,th {{ display: table-cell; vertical-align: middle }} th {{ font-weight: bold; text-align: center }} caption {{ display: table-caption; text-align: center }} b {{ font-weight: bolder }} small {{ font-size: smaller }} h1 {{ font-size: 2em; font-weight: bold }} h2 {{ font-size: 1.5em; font-weight: bold }} button,input,select,progress {{ display: inline-block; font: 13.333333px sans-serif; letter-spacing: normal; text-align: left; cursor: default }} button {{ text-align: center; overflow: visible }} input {{ overflow: clip; cursor: text }} input[type=file] {{ align-items: baseline; text-overflow: ellipsis }} select {{ white-space: nowrap; overflow: clip; align-items: center }} option {{ display: block; align-items: center; gap: .5em }} progress {{ width: 10em; height: 1em; vertical-align: -0.2em; overflow: clip }} svg {{ display: inline; overflow: hidden }} a[href] {{ color: #9E9EFF; cursor: pointer; text-decoration: underline }} label {{ cursor: default }}"
+
+@capabilities(ffi)
+fn lk_prop_of(name: i64) -> i64 {
+    let p = read_i64(read_i64(LK + LK_PROPS) + name * 8)
+    return p - 1
+}
+
+@capabilities(ffi)
+fn lk_names() {
+    let at = read_i64(LK + LK_PROPS)
+    let names = split(LK_NAMES, " ")
+    let n = len(names)
+    let mut i = 0
+    while i < n {
+        write_i64(at + d_id(names[i]) * 8, i + 1)
+        i = i + 1
+    }
+    for w in split(LK_IGNORED, " ") { write_i64(at + d_id(w) * 8, P_IGNORED + 1) }
+}
+
+// The bit of a name in the set of what an element's ancestors are called.
+fn lk_bit(kind: i64, name: i64) -> i64 { return 1 << ((name * 3 + kind) % 62) }
+
+@capabilities(ffi)
+fn lk_name_end(a: i64, b: i64) -> i64 {
+    let mut i = a
+    while i < b {
+        let c = lk_byte(i)
+        if not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 45 or c == 95) { break }
+        i = i + 1
+    }
+    return i
+}
+
+// One part (no spaces outside brackets). Gives the record; `spec` gets the weight.
+@capabilities(ffi)
+fn lk_compound(a: i64, b: i64, spec: i64, pseudo: i64) -> i64 {
+    let room = read_i64(LK + LK_RULES)
+    let r = ar_take(room, SEL_TESTS + 12 * 32)
+    let mut n = 0
+    let mut i = a
+    while i < b and n < 12 {
+        let c = lk_byte(i)
+        let t = r + SEL_TESTS + n * 32
+        if c == 42 { i = i + 1 }
+        elif c == 46 or c == 35 {
+            let e = lk_name_end(i + 1, b)
+            let id = d_id_at(i + 1, e - i - 1)
+            if c == 46 {
+                write_i64(t, Q_CLASS)
+                write_i64(t + 8, id)
+                write_i64(spec, read_i64(spec) + 256)
+            } else {
+                write_i64(t, Q_ID)
+                write_i64(t + 8, ar_text(room, i + 1, e - i - 1))
+                write_i64(t + 16, e - i - 1)
+                write_i64(t + 24, id)
+                write_i64(spec, read_i64(spec) + 65536)
+            }
+            n = n + 1
+            i = e
+        }
+        elif c == 91 {
+            let close = lk_until(i + 1, b, 93)
+            let e = lk_name_end(i + 1, close)
+            write_i64(t + 8, d_id_at(i + 1, e - i - 1))
+            if e < close and lk_byte(e) == 61 {
+                let mut from = e + 1
+                let mut to = close
+                if from < to and (lk_byte(from) == 34 or lk_byte(from) == 39) {
+                    from = from + 1
+                    to = to - 1
+                }
+                write_i64(t, Q_ATTR)
+                write_i64(t + 16, ar_text(room, from, to - from))
+                write_i64(t + 24, to - from)
+            }
+            else { write_i64(t, Q_HAS_ATTR) }
+            write_i64(spec, read_i64(spec) + 256)
+            n = n + 1
+            i = close + 1
+        }
+        elif c == 58 {
+            if i + 1 < b and lk_byte(i + 1) == 58 {
+                let e = lk_name_end(i + 2, b)
+                let which = if lk_is(i + 2, e, "before") { 1 } elif lk_is(i + 2, e, "after") { 2 } elif lk_is(i + 2, e, "placeholder") { 3 } elif lk_is(i + 2, e, "-webkit-scrollbar-thumb") { 4 } elif lk_is(i + 2, e, "-webkit-progress-value") { 5 } elif lk_is(i + 2, e, "-webkit-progress-bar") { 6 } elif lk_is(i + 2, e, "-webkit-scrollbar") { 7 } else { -1 }
+                if which < 0 { lk_report(a, b, "unknown pseudo element") }
+                write_i64(pseudo, which)
+                write_i64(spec, read_i64(spec) + 1)
+                i = e
+            }
+            else {
+                let e = lk_name_end(i + 1, b)
+                let state = if lk_is(i + 1, e, "hover") { 1 } elif lk_is(i + 1, e, "focus-visible") { 2 } elif lk_is(i + 1, e, "focus") { 4 } elif lk_is(i + 1, e, "focus-within") { 8 } else { 0 }
+                let simple = if lk_is(i + 1, e, "disabled") { Q_DISABLED } elif lk_is(i + 1, e, "first-child") { Q_FIRST } elif lk_is(i + 1, e, "last-child") { Q_LAST } elif lk_is(i + 1, e, "empty") { Q_EMPTY } elif lk_is(i + 1, e, "root") { Q_ROOT } else { 0 }
+                let with_list = if lk_is(i + 1, e, "not") { Q_NOT } elif lk_is(i + 1, e, "has") { Q_HAS } elif lk_is(i + 1, e, "is") { Q_IS } else { 0 }
+                i = e
+                if state != 0 {
+                    write_i64(t, Q_STATE)
+                    write_i64(t + 8, state)
+                    write_i64(spec, read_i64(spec) + 256)
+                }
+                elif simple != 0 {
+                    write_i64(t, simple)
+                    write_i64(spec, read_i64(spec) + 256)
+                }
+                elif with_list != 0 and e < b and lk_byte(e) == 40 {
+                    let close = lk_until(e + 1, b, 41)
+                    let list = ar_take(room, 8 * 9)
+                    let mut from = e + 1
+                    let mut count = 0
+                    let mut most = 0
+                    let one = ar_take(room, 16)
+                    while from < close and count < 8 {
+                        let to = lk_until(from, close, 44)
+                        write_i64(one, 0)
+                        let sel = lk_selector(lk_left(from, to), lk_right(from, to), one, one + 8)
+                        most = max(most, read_i64(one))
+                        count = count + 1
+                        write_i64(list + count * 8, sel)
+                        from = to + 1
+                    }
+                    write_i64(list, count)
+                    write_i64(t, with_list)
+                    write_i64(t + 8, list)
+                    write_i64(spec, read_i64(spec) + most)
+                    i = close + 1
+                }
+                else {
+                    lk_report(a, b, "unknown pseudo class")
+                    write_i64(t, Q_STATE)
+                }
+                n = n + 1
+            }
+        }
+        else {
+            let e = lk_name_end(i, b)
+            if e == i {
+                lk_report(a, b, "a selector that cannot be read")
+                break
+            }
+            write_i64(t, Q_TAG)
+            write_i64(t + 8, d_id_at(i, e - i))
+            write_i64(spec, read_i64(spec) + 1)
+            n = n + 1
+            i = e
+        }
+    }
+    write_i64(r + SEL_N, n)
+    return r
+}
+
+// A whole selector: the record of its last part, which leads to the ones before.
+@capabilities(ffi)
+fn lk_selector(a: i64, b: i64, spec: i64, pseudo: i64) -> i64 {
+    let mut i = a
+    let mut last = 0
+    let mut join = 0
+    while i < b {
+        let mut e = i
+        let mut deep = 0
+        while e < b {
+            let c = lk_byte(e)
+            if deep == 0 and (lk_space(c) or c == 62 or c == 43) { break }
+            if c == 40 or c == 91 { deep = deep + 1 }
+            elif c == 41 or c == 93 { deep = deep - 1 }
+            e = e + 1
+        }
+        if e > i {
+            let part = lk_compound(i, e, spec, pseudo)
+            write_i64(part + SEL_LEFT, last)
+            write_i64(part + SEL_JOIN, join)
+            last = part
+            join = 0
+        }
+        i = lk_left(e, b)
+        if i < b and (lk_byte(i) == 62 or lk_byte(i) == 43) {
+            join = if lk_byte(i) == 62 { 1 } else { 2 }
+            i = lk_left(i + 1, b)
+        }
+    }
+    return last
+}
+
+// What the parts above the last one ask of the ancestors.
+@capabilities(ffi)
+fn lk_needs(sel: i64) -> i64 {
+    let mut bits = 0
+    let mut at = sel
+    let mut above = false
+    while at != 0 {
+        if above {
+            let n = read_i64(at + SEL_N)
+            let mut i = 0
+            while i < n {
+                let t = at + SEL_TESTS + i * 32
+                let q = read_i64(t)
+                if q == Q_TAG or q == Q_CLASS { bits = bits | lk_bit(q, read_i64(t + 8)) }
+                if q == Q_ID { bits = bits | lk_bit(q, read_i64(t + 24)) }
+                i = i + 1
+            }
+        }
+        // a sibling is no ancestor, and neither is what it says about itself
+        let join = read_i64(at + SEL_JOIN)
+        above = join != 2
+        at = read_i64(at + SEL_LEFT)
+    }
+    return bits
+}
+
+// Puts a rule into the chain of the most telling name of its last part.
+@capabilities(ffi)
+fn lk_file(rule: i64) {
+    let k = LK
+    let sel = read_i64(rule + RU_SEL)
+    let n = read_i64(sel + SEL_N)
+    let mut best = 0
+    let mut name = 0
+    let mut i = 0
+    while i < n {
+        let t = sel + SEL_TESTS + i * 32
+        let q = read_i64(t)
+        let rank = if q == Q_ID { 4 } elif q == Q_CLASS { 3 } elif q == Q_TAG { 2 } elif q == Q_ATTR or q == Q_HAS_ATTR { 1 } else { 0 }
+        if rank > best {
+            best = rank
+            name = if q == Q_ID { read_i64(t + 24) } else { read_i64(t + 8) }
+        }
+        i = i + 1
+    }
+    let slot = if best == 4 { read_i64(k + LK_BY_ID) + name * 8 } elif best == 3 { read_i64(k + LK_BY_CLASS) + name * 8 } elif best == 2 { read_i64(k + LK_BY_TAG) + name * 8 } elif best == 1 { read_i64(k + LK_BY_ATTR) + name * 8 } else { k + LK_ANY }
+    write_i64(rule + RU_NEXT, read_i64(slot))
+    write_i64(slot, rule)
+}
+
+// "a: b; c: d !important" as a chain of declarations.
+@capabilities(ffi)
+fn lk_decls(a: i64, b: i64) -> i64 {
+    let room = read_i64(LK + LK_RULES)
+    let mut first = 0
+    let mut last = 0
+    let mut from = a
+    while from < b {
+        let to = lk_until(from, b, 59)
+        let colon = lk_until(from, to, 58)
+        let n1 = lk_left(from, colon)
+        let n2 = lk_right(n1, colon)
+        if colon < to {
+            let custom = lk_starts(n1, n2, "--")
+            let name = d_id_at(n1, n2 - n1)
+            let prop = if custom { P_CUSTOM } else { lk_prop_of(name) }
+            if prop < 0 { lk_report(n1, to, "unknown property") }
+            elif prop != P_IGNORED {
+                let mut v1 = lk_left(colon + 1, to)
+                let mut v2 = lk_right(v1, to)
+                let mut bang = 0
+                if v2 - v1 >= 10 and lk_is(v2 - 10, v2, "!important") {
+                    bang = 1
+                    v2 = lk_right(v1, v2 - 10)
+                }
+                let de = ar_take(room, DE_SIZE)
+                write_i64(de + DE_PROP, prop)
+                write_i64(de + DE_BANG, bang)
+                write_i64(de + DE_FROM, v1)
+                write_i64(de + DE_TO, v2)
+                write_i64(de + DE_NAME, name)
+                if first == 0 { first = de } else { write_i64(last + DE_NEXT, de) }
+                last = de
+            }
+        }
+        elif n2 > n1 { lk_report(n1, to, "no value") }
+        from = to + 1
+    }
+    return first
+}
+
+// @keyframes: how far (thousandths), opacity (thousandths, -1 none), moved down in
+// u and in millionths of em, dash offset (u, L_NONE none).
+@capabilities(ffi)
+fn lk_keyframes(a: i64, b: i64) {
+    let room = read_i64(LK + LK_RULES)
+    let key = ar_take(room, 48)
+    write_i64(key + 16, -1)
+    write_i64(key + 40, L_NONE)
+    let open = lk_until(a, b, 123)
+    let at1 = lk_left(a, open)
+    let at = if lk_starts(at1, open, "from") { 0 } elif lk_starts(at1, open, "to") { 1000 } else { lk_num(at1, open) / 100000 }
+    write_i64(key + 8, at)
+    let mut de = lk_decls(open + 1, lk_until(open + 1, b, 125))
+    while de != 0 {
+        let v1 = read_i64(de + DE_FROM)
+        let v2 = read_i64(de + DE_TO)
+        let p = read_i64(de + DE_PROP)
+        if p == P_OPACITY { write_i64(key + 16, lk_num(v1, v2) / 1000) }
+        elif p == P_DASH_OFF { write_i64(key + 40, lk_u(lk_num(v1, v2))) }
+        elif p == P_TRANSFORM and lk_starts(v1, v2, "translateY(") {
+            let v = lk_num(v1 + 11, v2)
+            let e = read_i64(LK + LK_END)
+            if lk_starts(e, v2, "em") { write_i64(key + 32, v) } else { write_i64(key + 24, lk_u(v)) }
+        }
+        else { lk_report(v1, v2, "a frame the window cannot play") }
+        de = read_i64(de + DE_NEXT)
+    }
+    let k = LK
+    let mut last = k + LK_KEYS
+    while read_i64(last) != 0 { last = read_i64(last) }
+    write_i64(last, key)
+}
+
+// The frame of animation S_ANIM: (see lk_keyframes) at + 8, opacity + 16, down u + 24,
+// down em + 32, dash offset + 40. 0: there is none.
+@capabilities(ffi)
+fn lk_key(anim: i64) -> i64 {
+    let mut key = read_i64(LK + LK_KEYS)
+    let mut i = 1
+    while key != 0 and i < anim {
+        key = read_i64(key)
+        i = i + 1
+    }
+    return key
+}
+
+@capabilities(ffi)
+fn lk_sheet(a: i64, b: i64, origin: i64, maxw: i64, maxh: i64, less: i64) {
+    let k = LK
+    let room = read_i64(k + LK_RULES)
+    let mut i = lk_left(a, b)
+    while i < b {
+        let open = lk_until(i, b, 123)
+        if open >= b {
+            lk_report(i, b, "text outside a rule")
+            break
+        }
+        let close = lk_until(open + 1, b, 125)
+        if lk_byte(i) == 64 {
+            if lk_starts(i, open, "@media") {
+                let from = lk_left(i + 6, open)
+                let colon = lk_until(from + 1, open, 58)
+                let value = lk_left(colon + 1, open)
+                if lk_starts(from, open, "(max-width") { lk_sheet(open + 1, close, origin, lk_u(lk_num(value, open)), maxh, less) }
+                elif lk_starts(from, open, "(max-height") { lk_sheet(open + 1, close, origin, maxw, lk_u(lk_num(value, open)), less) }
+                elif lk_starts(from, open, "(prefers-reduced-motion") { lk_sheet(open + 1, close, origin, maxw, maxh, 1) }
+                else { lk_report(i, open, "unknown media query") }
+            }
+            elif lk_starts(i, open, "@keyframes") { lk_keyframes(open + 1, close) }
+            elif not lk_starts(i, open, "@font-face") { lk_report(i, open, "unknown at-rule") }
+        }
+        else {
+            let decls = lk_decls(open + 1, close)
+            let mut from = i
+            while from < open {
+                let to = lk_until(from, open, 44)
+                let spec = ar_take(room, 16)
+                let sel = lk_selector(lk_left(from, to), lk_right(from, to), spec, spec + 8)
+                if sel != 0 and read_i64(spec + 8) >= 0 {
+                    let rule = ar_take(room, RU_SIZE)
+                    let order = read_i64(k + LK_ORDER) + 1
+                    write_i64(k + LK_ORDER, order)
+                    write_i64(rule + RU_SEL, sel)
+                    write_i64(rule + RU_DECLS, decls)
+                    write_i64(rule + RU_RANK, (origin << 56) | (read_i64(spec) << 20) | order)
+                    write_i64(rule + RU_PSEUDO, read_i64(spec + 8))
+                    write_i64(rule + RU_MAXW, maxw)
+                    write_i64(rule + RU_MAXH, maxh)
+                    write_i64(rule + RU_LESS, less)
+                    write_i64(rule + RU_NEEDS, lk_needs(sel))
+                    let mut de = decls
+                    while de != 0 {
+                        if read_i64(de + DE_PROP) == P_CONTENT { write_i64(rule + RU_GIVES, 1) }
+                        de = read_i64(de + DE_NEXT)
+                    }
+                    lk_file(rule)
+                }
+                from = to + 1
+            }
+        }
+        i = lk_left(close + 1, b)
+    }
+}
+
+// The stylesheet, once. Gives how many things in it could not be read; each is printed.
+@capabilities(ffi)
+fn lk_load(text: str) -> i64 {
+    lk_start()
+    lk_names()
+    let k = LK
+    let room = read_i64(k + LK_RULES)
+    let ua = LK_UA
+    let ua_n = len(ua)
+    let n = len(text)
+    let own = ar_take(room, ua_n + n + 2)
+    kryos_mem_copy(own, str_to_ptr(ua), ua_n)
+    kryos_mem_copy(own + ua_n + 1, str_to_ptr(text), n)
+    ptr_set_byte(own, ua_n, 32)
+    // blank the comments
+    let mut i = ua_n + 1
+    let end = ua_n + 1 + n
+    while i + 1 < end {
+        if ptr_byte_at(own, i) == 47 and ptr_byte_at(own, i + 1) == 42 {
+            let mut e = i + 2
+            while e + 1 < end and not (ptr_byte_at(own, e) == 42 and ptr_byte_at(own, e + 1) == 47) { e = e + 1 }
+            while i < e + 2 and i < end {
+                ptr_set_byte(own, i, 32)
+                i = i + 1
+            }
+        }
+        else { i = i + 1 }
+    }
+    write_i64(k + LK_CSS, own)
+    lk_sheet(own, own + ua_n, 0, 0, 0, 0)
+    lk_sheet(own + ua_n + 1, own + end, 1, 0, 0, 0)
+    lk_flush()
+    return read_i64(k + LK_ERRORS)
+}
+
+// All styles are computed anew from now on; the ones before stay readable until the
+// next time.
+@capabilities(ffi)
+fn lk_flush() {
+    let k = LK
+    let old = read_i64(k + LK_OLD)
+    write_i64(k + LK_OLD, read_i64(k + LK_ROOM))
+    write_i64(k + LK_ROOM, old)
+    ar_reset(old)
+    write_i64(k + LK_USED, 0)
+    kryos_mem_zero(read_i64(k + LK_CACHE), 32768)
+
+    // the element around the page, and what it inherits
+    let base = ar_take(old, S_SIZE_ALL)
+    write_i64(base + S_COLOR, 255)
+    write_i64(base + S_SIZE, 1024)
+    write_i64(base + S_EM, 16000000)
+    write_i64(base + S_WEIGHT, 400)
+    write_i64(base + S_LINE, L_NORMAL)
+    write_i64(base + S_VISIBLE, 1)
+    write_i64(base + S_POINTER, 1)
+    write_i64(base + S_FILL, 255)
+    write_i64(base + S_STROKE_W, 64)
+    write_i64(k + LK_ROOT, base)
+    let html = ar_take(old, N_SIZE)
+    write_i64(html + N_KIND, 1)
+    write_i64(html + N_TAG, d_id("html"))
+    write_i64(k + LK_HTML, html)
+    write_i64(html + N_STYLE, lk_compute(html, base, lk_matching(html, 0, 0), 0, 0))
+}
+
+// The window the media queries, vw and vh see, in u.
+@capabilities(ffi)
+fn lk_view(w: i64, h: i64, less_motion: bool) {
+    let k = LK
+    let less = if less_motion { 1 } else { 0 }
+    if w == read_i64(k + LK_W) and h == read_i64(k + LK_H) and less == read_i64(k + LK_LESS) { return }
+    write_i64(k + LK_W, w)
+    write_i64(k + LK_H, h)
+    write_i64(k + LK_LESS, less)
+    lk_flush()
+}
+
+// --- matching --------------------------------------------------------------------------------
+@capabilities(ffi)
+fn lk_element_before(n: i64) -> i64 {
+    let mut at = read_i64(n + N_PREV)
+    while at != 0 and read_i64(at) != 1 { at = read_i64(at + N_PREV) }
+    return at
+}
+
+@capabilities(ffi)
+fn lk_element_after(n: i64) -> i64 {
+    let mut at = read_i64(n + N_NEXT)
+    while at != 0 and read_i64(at) != 1 { at = read_i64(at + N_NEXT) }
+    return at
+}
+
+// The element around n; around the page's root stands the html element.
+@capabilities(ffi)
+fn lk_up(n: i64) -> i64 {
+    let p = read_i64(n + N_PARENT)
+    if p != 0 { return p }
+    let html = read_i64(LK + LK_HTML)
+    return if n == html { 0 } else { html }
+}
+
+// Does n pass the tests of one part?
+@capabilities(ffi)
+fn lk_part_fits(n: i64, sel: i64) -> bool {
+    let count = read_i64(sel + SEL_N)
+    let mut i = 0
+    while i < count {
+        let t = sel + SEL_TESTS + i * 32
+        let q = read_i64(t)
+        if q == Q_TAG {
+            if read_i64(n + N_TAG) != read_i64(t + 8) { return false }
+        }
+        elif q == Q_CLASS {
+            if not d_has_id(n, read_i64(t + 8)) { return false }
+        }
+        elif q == Q_STATE {
+            if (read_i64(n + N_FLAGS) & read_i64(t + 8)) == 0 { return false }
+        }
+        elif q == Q_HAS_ATTR or q == Q_ATTR or q == Q_ID {
+            let name = if q == Q_ID { d_id("id") } else { read_i64(t + 8) }
+            let a = d_attr_find(n, name)
+            if a == 0 { return false }
+            if q != Q_HAS_ATTR {
+                let value = if q == Q_ID { read_i64(t + 8) } else { read_i64(t + 16) }
+                let size = if q == Q_ID { read_i64(t + 16) } else { read_i64(t + 24) }
+                if read_i64(a + 24) != size or not mem_same(read_i64(a + 16), value, size) { return false }
+            }
+        }
+        elif q == Q_DISABLED {
+            if d_attr_find(n, d_id("disabled")) == 0 { return false }
+        }
+        elif q == Q_FIRST {
+            if lk_element_before(n) != 0 { return false }
+        }
+        elif q == Q_LAST {
+            if lk_element_after(n) != 0 { return false }
+        }
+        elif q == Q_EMPTY {
+            if read_i64(n + N_FIRST) != 0 { return false }
+        }
+        elif q == Q_ROOT {
+            if n != read_i64(LK + LK_HTML) { return false }
+        }
+        elif q == Q_NOT or q == Q_IS {
+            let list = read_i64(t + 8)
+            let mut any = false
+            let mut j = read_i64(list)
+            while j > 0 and not any {
+                any = lk_match(n, read_i64(list + j * 8))
+                j = j - 1
+            }
+            if any == (q == Q_NOT) { return false }
+        }
+        elif q == Q_HAS {
+            let list = read_i64(t + 8)
+            let mut any = false
+            let mut at = d_after(n, n)
+            while at != 0 and not any {
+                if read_i64(at) == 1 {
+                    let mut j = read_i64(list)
+                    while j > 0 and not any {
+                        any = lk_match(at, read_i64(list + j * 8))
+                        j = j - 1
+                    }
+                }
+                at = d_after(at, n)
+            }
+            if not any { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+@capabilities(ffi)
+fn lk_match(n: i64, sel: i64) -> bool {
+    if not lk_part_fits(n, sel) { return false }
+    let left = read_i64(sel + SEL_LEFT)
+    if left == 0 { return true }
+    let join = read_i64(sel + SEL_JOIN)
+    if join == 2 {
+        let b = lk_element_before(n)
+        return b != 0 and lk_match(b, left)
+    }
+    let mut up = lk_up(n)
+    if join == 1 { return up != 0 and lk_match(up, left) }
+    while up != 0 {
+        if lk_match(up, left) { return true }
+        up = lk_up(up)
+    }
+    return false
+}
+
+// The bits of one element's names.
+@capabilities(ffi)
+fn lk_bits(n: i64) -> i64 {
+    let mut bits = lk_bit(Q_TAG, read_i64(n + N_TAG))
+    let list = read_i64(n + N_CLASSES)
+    if list != 0 {
+        let mut i = read_i64(list)
+        while i > 0 {
+            bits = bits | lk_bit(Q_CLASS, read_i64(list + i * 8))
+            i = i - 1
+        }
+    }
+    let a = d_attr_find(n, d_id("id"))
+    if a != 0 { bits = bits | lk_bit(Q_ID, d_id_at(read_i64(a + 16), read_i64(a + 24))) }
+    return bits
+}
+
+@capabilities(ffi)
+fn lk_above(n: i64) -> i64 {
+    let mut bits = 0
+    let mut at = lk_up(n)
+    while at != 0 {
+        bits = bits | lk_bits(at)
+        at = lk_up(at)
+    }
+    return bits
+}
+
+// Adds the rules of one chain that match to the list, kept in rank order.
+@capabilities(ffi)
+fn lk_try(chain: i64, n: i64, above: i64, pseudo: i64, count: i64) -> i64 {
+    let k = LK
+    let hit = read_i64(k + LK_HIT)
+    let w = read_i64(k + LK_W)
+    let h = read_i64(k + LK_H)
+    let less = read_i64(k + LK_LESS)
+    let mut rule = chain
+    let mut c = count
+    while rule != 0 {
+        let kind = read_i64(rule + RU_PSEUDO)
+        // while matching the element itself, note which parts it will have
+        let gives = pseudo == 0 and read_i64(rule + RU_GIVES) != 0
+        if gives or kind == pseudo {
+            let needs = read_i64(rule + RU_NEEDS)
+            let maxw = read_i64(rule + RU_MAXW)
+            let maxh = read_i64(rule + RU_MAXH)
+            // the cheap tests first: names that are not above, a window that is not this one
+            if (needs & above) == needs and (maxw == 0 or w <= maxw) and (maxh == 0 or h <= maxh) and (read_i64(rule + RU_LESS) <= less) and c < 256 and lk_match(n, read_i64(rule + RU_SEL)) {
+                if gives { write_i64(k + LK_GIVES, read_i64(k + LK_GIVES) | kind) }
+                else {
+                    let rank = read_i64(rule + RU_RANK)
+                    let mut at = c
+                    while at > 0 and read_i64(read_i64(hit + (at - 1) * 8) + RU_RANK) > rank {
+                        write_i64(hit + at * 8, read_i64(hit + (at - 1) * 8))
+                        at = at - 1
+                    }
+                    write_i64(hit + at * 8, rule)
+                    c = c + 1
+                }
+            }
+        }
+        rule = read_i64(rule + RU_NEXT)
+    }
+    return c
+}
+
+@capabilities(ffi)
+fn lk_matching(n: i64, above: i64, pseudo: i64) -> i64 {
+    let k = LK
+    if pseudo == 0 { write_i64(k + LK_GIVES, 0) }
+    let mut c = lk_try(read_i64(k + LK_ANY), n, above, pseudo, 0)
+    c = lk_try(read_i64(read_i64(k + LK_BY_TAG) + read_i64(n + N_TAG) * 8), n, above, pseudo, c)
+    let list = read_i64(n + N_CLASSES)
+    if list != 0 {
+        let by = read_i64(k + LK_BY_CLASS)
+        let mut i = read_i64(list)
+        while i > 0 {
+            // a class written twice must not count twice
+            let name = read_i64(list + i * 8)
+            let mut j = i - 1
+            while j > 0 and read_i64(list + j * 8) != name { j = j - 1 }
+            if j == 0 { c = lk_try(read_i64(by + name * 8), n, above, pseudo, c) }
+            i = i - 1
+        }
+    }
+    let by = read_i64(k + LK_BY_ATTR)
+    let by_id = read_i64(k + LK_BY_ID)
+    let id_name = d_id("id")
+    let mut a = read_i64(n + N_ATTRS)
+    while a != 0 {
+        let name = read_i64(a + 8)
+        c = lk_try(read_i64(by + name * 8), n, above, pseudo, c)
+        if name == id_name { c = lk_try(read_i64(by_id + d_id_at(read_i64(a + 16), read_i64(a + 24)) * 8), n, above, pseudo, c) }
+        a = read_i64(a)
+    }
+    return c
+}
+
+// --- values ----------------------------------------------------------------------------------
+@capabilities(ffi)
+fn lk_var(env: i64, name: i64) -> i64 {
+    let mut at = env
+    while at != 0 and read_i64(at + 8) != name { at = read_i64(at) }
+    return at
+}
+
+// a..b with every var() replaced, added to the text buffer (LK_TEXT_N is its end).
+// False: one of them is not there.
+@capabilities(ffi)
+fn lk_expand(env: i64, a: i64, b: i64) -> bool {
+    let k = LK
+    let out = read_i64(k + LK_TEXT)
+    let mut at = read_i64(k + LK_TEXT_N)
+    let mut i = a
+    let mut all = true
+    while i < b and at - out < 16000 {
+        if lk_starts(i, b, "var(") {
+            let close = lk_until(i + 4, b, 41)
+            let n1 = lk_left(i + 4, close)
+            let v = lk_var(env, d_id_at(n1, lk_right(n1, close) - n1))
+            if v != 0 {
+                let size = read_i64(v + 24)
+                kryos_mem_copy(at, read_i64(v + 16), size)
+                at = at + size
+            }
+            else { all = false }
+            i = close + 1
+        }
+        else {
+            ptr_set_byte(at, 0, lk_byte(i))
+            at = at + 1
+            i = i + 1
+        }
+    }
+    write_i64(k + LK_TEXT_N, at)
+    return all
+}
+
+@capabilities(ffi)
+fn lk_has_var(a: i64, b: i64) -> bool {
+    let mut i = a
+    while i + 4 <= b {
+        if lk_byte(i) == 118 and lk_is(i, i + 4, "var(") { return true }
+        i = i + 1
+    }
+    return false
+}
+
+@capabilities(ffi)
+fn lk_node(kind: i64, a: i64, b: i64) -> i64 {
+    let r = ar_take(read_i64(LK + LK_ROOM), 24)
+    write_i64(r, kind)
+    write_i64(r + 8, a)
+    write_i64(r + 16, b)
+    return r
+}
+
+fn lk_expr(v: i64) -> bool { return v >= L_EXPR and v < L_AUTO }
+
+// A number with its unit as a value: millionths of a px, or an expression.
+@capabilities(ffi)
+fn lk_unit(s: i64, a: i64, b: i64) -> i64 {
+    let k = LK
+    let v = lk_num(a, b)
+    let e = read_i64(k + LK_END)
+    if e == a { return L_NONE }
+    if e == b or lk_is(e, b, "px") { return v }
+    if lk_is(e, b, "em") { return v / 1000 * (read_i64(s + S_EM) / 1000) }
+    if lk_is(e, b, "%") { return L_EXPR + lk_node(2, v, 0) }
+    if lk_is(e, b, "vw") { return v / 100 * read_i64(k + LK_W) / 64 }
+    if lk_is(e, b, "vh") { return v / 100 * read_i64(k + LK_H) / 64 }
+    if lk_is(e, b, "cqw") {
+        let cq = read_i64(k + LK_CQW)
+        return v / 100 * (if cq >= 0 { cq } else { read_i64(k + LK_W) }) / 64
+    }
+    if lk_is(e, b, "ch") {
+        let font = gt_font(read_i64(s + S_SIZE), read_i64(s + S_WEIGHT), read_i64(s + S_SPACING), read_i64(s + S_TABULAR))
+        // (the width of "0" to 1/1024 px: whole u are too coarse for 72ch)
+        return v / 1000000 * (gt_x(gt_run(font, str_to_ptr("0"), 1), 1) * 1000000 / 1024)
+    }
+    return L_NONE
+}
+
+// Inside calc: values are millionths of a px, or L_EXPR + node.
+@capabilities(ffi)
+fn lk_join(op: i64, a: i64, b: i64) -> i64 {
+    if not lk_expr(a) and not lk_expr(b) {
+        if op == 4 { return a + b }
+        if op == 5 { return a - b }
+        if op == 8 { return min(a, b) }
+        if op == 9 { return max(a, b) }
+    }
+    let x = if lk_expr(a) { a - L_EXPR } else { lk_node(1, a, 0) }
+    let y = if lk_expr(b) { b - L_EXPR } else { lk_node(1, b, 0) }
+    return L_EXPR + lk_node(op, x, y)
+}
+
+// A sum: terms joined with + and - (which stand between spaces).
+@capabilities(ffi)
+fn lk_sum(s: i64, a: i64, b: i64) -> i64 {
+    let mut i = b - 1
+    let mut deep = 0
+    while i > a {
+        let c = lk_byte(i)
+        if c == 41 { deep = deep + 1 }
+        elif c == 40 { deep = deep - 1 }
+        elif deep == 0 and (c == 43 or c == 45) and lk_space(lk_byte(i - 1)) and i + 1 < b and lk_space(lk_byte(i + 1)) {
+            return lk_join(if c == 43 { 4 } else { 5 }, lk_sum(s, a, lk_right(a, i)), lk_product(s, lk_left(i + 1, b), b))
+        }
+        i = i - 1
+    }
+    return lk_product(s, a, b)
+}
+
+@capabilities(ffi)
+fn lk_product(s: i64, a: i64, b: i64) -> i64 {
+    let mut i = b - 1
+    let mut deep = 0
+    while i > a {
+        let c = lk_byte(i)
+        if c == 41 { deep = deep + 1 }
+        elif c == 40 { deep = deep - 1 }
+        elif deep == 0 and (c == 42 or c == 47) {
+            let left = lk_product(s, a, lk_right(a, i))
+            let by = lk_num(lk_left(i + 1, b), b)
+            if lk_expr(left) { return L_EXPR + lk_node(if c == 42 { 6 } else { 7 }, left - L_EXPR, by) }
+            if by == 0 { return left }
+            return if c == 42 { left * (by / 1000) / 1000 } else { left * 1000000 / by }
+        }
+        i = i - 1
+    }
+    return lk_factor(s, a, b)
+}
+
+@capabilities(ffi)
+fn lk_factor(s: i64, a: i64, b: i64) -> i64 {
+    let open = lk_until(a, b, 40)
+    if open >= b { return lk_unit(s, a, b) }
+    let close = b - 1
+    if lk_is(a, open, "calc") or open == a { return lk_sum(s, lk_left(open + 1, close), lk_right(open + 1, close)) }
+    let comma = lk_until(open + 1, close, 44)
+    let x = lk_sum(s, lk_left(open + 1, comma), lk_right(open + 1, comma))
+    let y = lk_sum(s, lk_left(comma + 1, close), lk_right(comma + 1, close))
+    if lk_is(a, open, "min") { return lk_join(8, x, y) }
+    if lk_is(a, open, "max") { return lk_join(9, x, y) }
+    lk_report(a, b, "unknown function")
+    return 0
+}
+
+// A length as the record holds it.
+@capabilities(ffi)
+fn lk_length(s: i64, a: i64, b: i64) -> i64 {
+    if lk_is(a, b, "auto") { return L_AUTO }
+    if lk_is(a, b, "none") { return L_NONE }
+    if lk_is(a, b, "normal") { return L_NORMAL }
+    if lk_is(a, b, "max-content") { return L_MAX }
+    let v = lk_factor(s, a, b)
+    if lk_expr(v) { return v }
+    if v == L_NONE {
+        lk_report(a, b, "not a length")
+        return 0
+    }
+    return lk_u(v)
+}
+
+// What kind of length: 0 a number, 1 an expression, 2 auto, 3 none, 4 normal, 5 max-content.
+fn lk_len(v: i64) -> i64 {
+    return if v < L_EXPR { 0 } elif v < L_AUTO { 1 } else { v - L_AUTO + 2 }
+}
+
+@capabilities(ffi)
+fn lk_eval(node: i64, basis: i64) -> i64 {
+    let op = read_i64(node)
+    let a = read_i64(node + 8)
+    let b = read_i64(node + 16)
+    if op == 1 { return a }
+    if op == 2 { return basis * 15625 * (a / 1000) / 100000 }
+    if op == 6 { return lk_eval(a, basis) / 1000 * b / 1000 }
+    if op == 7 { return if b == 0 { 0 } else { lk_eval(a, basis) * 1000 / (b / 1000) } }
+    let x = lk_eval(a, basis)
+    let y = lk_eval(b, basis)
+    if op == 4 { return x + y }
+    if op == 5 { return x - y }
+    return if op == 8 { min(x, y) } else { max(x, y) }
+}
+
+// The length in u when percentages count from `basis` (u). auto and the other words give 0.
+@capabilities(ffi)
+fn ln(value: i64, basis: i64) -> i64 {
+    if value < L_EXPR { return value }
+    if value >= L_AUTO { return 0 }
+    return lk_u(lk_eval(value - L_EXPR, basis))
+}
+
+@capabilities(ffi)
+fn lk_hex(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    return (c | 32) - 87
+}
+
+// 0xRRGGBBAA; 0 is "none", -1 currentColor.
+@capabilities(ffi)
+fn lk_color(a: i64, b: i64) -> i64 {
+    if a < b and lk_byte(a) == 35 {
+        let mut v = 0
+        let mut i = a + 1
+        while i < b {
+            v = v * 16 + lk_hex(lk_byte(i))
+            if b - a == 4 { v = v * 16 + lk_hex(lk_byte(i)) }
+            i = i + 1
+        }
+        return v * 256 + 255
+    }
+    if lk_is(a, b, "none") or lk_is(a, b, "transparent") { return 0 }
+    if lk_is(a, b, "currentColor") { return -1 }
+    if lk_starts(a, b, "rgb") {
+        let mut i = lk_until(a, b, 40) + 1
+        let mut v = 0
+        let mut n = 0
+        let mut alpha = 255
+        while i < b - 1 and n < 4 {
+            let to = lk_until(i, b - 1, 44)
+            let x = lk_num(lk_left(i, to), to)
+            if n < 3 { v = v * 256 + x / 1000000 } else { alpha = (x * 255 + 500000) / 1000000 }
+            n = n + 1
+            i = to + 1
+        }
+        return v * 256 + alpha
+    }
+    lk_report(a, b, "not a colour")
+    return 0
+}
+
+@capabilities(ffi)
+fn lk_is_color(a: i64, b: i64) -> bool {
+    return lk_byte(a) == 35 or lk_starts(a, b, "rgb") or lk_is(a, b, "transparent") or lk_is(a, b, "currentColor")
+}
+
+// --- applying --------------------------------------------------------------------------------
+// The words of the last lk_words.
+@capabilities(ffi)
+fn lk_w1(i: i64) -> i64 { return read_i64(read_i64(LK + LK_WORDS) + i * 16) }
+@capabilities(ffi)
+fn lk_w2(i: i64) -> i64 { return read_i64(read_i64(LK + LK_WORDS) + i * 16 + 8) }
+
+// The properties of fonts, which the others count with.
+@capabilities(ffi)
+fn lk_font(s: i64, up: i64, prop: i64, a: i64, b: i64) {
+    if prop == P_FONT {
+        if lk_is(a, b, "inherit") {
+            kryos_mem_copy(s + S_SIZE, up + S_SIZE, 40)
+            write_i64(s + S_TABULAR, read_i64(up + S_TABULAR))
+            return
+        }
+        let n = lk_words(a, b)
+        write_i64(s + S_WEIGHT, 400)
+        write_i64(s + S_TABULAR, 0)
+        write_i64(s + S_LINE, L_NORMAL)
+        write_i64(s + S_LINE_F, 0)
+        let mut i = 0
+        if n > 1 and lk_starts(lk_w1(0) + 1, lk_w2(0), "00") {
+            lk_font(s, up, P_FONT_WEIGHT, lk_w1(0), lk_w2(0))
+            i = 1
+        }
+        lk_font(s, up, P_FONT_SIZE, lk_w1(i), lk_w2(i))
+        if i + 2 < n and lk_is(lk_w1(i + 1), lk_w2(i + 1), "/") { lk_font(s, up, P_LINE, lk_w1(i + 2), lk_w2(i + 2)) }
+    }
+    elif prop == P_FONT_SIZE {
+        let parent = read_i64(up + S_EM)
+        let mut em = 0
+        if lk_is(a, b, "inherit") { em = parent }
+        elif lk_is(a, b, "smaller") { em = parent * 5 / 6 }
+        else {
+            // em in a font size counts from the parent's
+            let own = read_i64(s + S_EM)
+            write_i64(s + S_EM, parent)
+            let v = lk_factor(s, a, b)
+            write_i64(s + S_EM, own)
+            em = if lk_expr(v) { lk_eval(v - L_EXPR, read_i64(up + S_SIZE)) } else { v }
+        }
+        write_i64(s + S_EM, em)
+        write_i64(s + S_SIZE, lk_u(em))
+    }
+    elif prop == P_FONT_WEIGHT {
+        let above = read_i64(up + S_WEIGHT)
+        let w = if lk_is(a, b, "bold") { 700 } elif lk_is(a, b, "normal") { 400 } elif lk_is(a, b, "bolder") { if above < 350 { 400 } elif above < 550 { 700 } else { 900 } } elif lk_is(a, b, "inherit") { above } else { lk_num(a, b) / 1000000 }
+        write_i64(s + S_WEIGHT, w)
+    }
+    elif prop == P_LINE {
+        let v = lk_num(a, b)
+        if read_i64(LK + LK_END) == b {
+            write_i64(s + S_LINE_F, v)
+        } else {
+            write_i64(s + S_LINE_F, 0)
+            write_i64(s + S_LINE, lk_length(s, a, b))
+        }
+    }
+    elif prop == P_NUMERIC { write_i64(s + S_TABULAR, if lk_is(a, b, "tabular-nums") { 1 } else { 0 }) }
+    elif prop == P_COLOR {
+        let c = if lk_is(a, b, "inherit") { -1 } else { lk_color(a, b) }
+        write_i64(s + S_COLOR, if c == -1 { read_i64(up + S_COLOR) } else { c })
+    }
+}
+
+fn lk_is_font(prop: i64) -> bool { return prop == P_FONT or prop == P_FONT_SIZE or prop == P_FONT_WEIGHT or prop == P_LINE or prop == P_NUMERIC or prop == P_COLOR }
+
+// One to four lengths as CSS writes them for the sides: top right bottom left.
+@capabilities(ffi)
+fn lk_sides(s: i64, at: i64, a: i64, b: i64) {
+    let n = lk_words(a, b)
+    let t = lk_length(s, lk_w1(0), lk_w2(0))
+    let r = if n > 1 { lk_length(s, lk_w1(1), lk_w2(1)) } else { t }
+    let bo = if n > 2 { lk_length(s, lk_w1(2), lk_w2(2)) } else { t }
+    let l = if n > 3 { lk_length(s, lk_w1(3), lk_w2(3)) } else { r }
+    write_i64(s + at, t)
+    write_i64(s + at + 8, r)
+    write_i64(s + at + 16, bo)
+    write_i64(s + at + 24, l)
+}
+
+// "1px solid red" for one side (0 top .. 3 left); also "0" and "none".
+@capabilities(ffi)
+fn lk_border(s: i64, side: i64, a: i64, b: i64) {
+    let n = lk_words(a, b)
+    let mut width = 192
+    let mut style = 0
+    let mut color = -1
+    let mut i = 0
+    while i < n {
+        let x = lk_w1(i)
+        let y = lk_w2(i)
+        if lk_is(x, y, "solid") { style = 1 }
+        elif lk_is(x, y, "dashed") { style = 2 }
+        elif lk_is(x, y, "none") { style = 0 }
+        elif lk_is_color(x, y) { color = lk_color(x, y) }
+        else { width = lk_length(s, x, y) }
+        i = i + 1
+    }
+    write_i64(s + S_BT + side * 8, width)
+    write_i64(s + S_BT_STYLE + side * 8, style)
+    write_i64(s + S_BT_COLOR + side * 8, color)
+}
+
+// "a b c" of a background: a colour, or a gradient of two colours with its size.
+@capabilities(ffi)
+fn lk_background(s: i64, a: i64, b: i64) {
+    let n = lk_words(a, b)
+    write_i64(s + S_BACK, 0)
+    write_i64(s + S_IMAGE, 0)
+    let mut i = 0
+    while i < n {
+        let x = lk_w1(i)
+        let y = lk_w2(i)
+        if lk_is_color(x, y) { write_i64(s + S_BACK, lk_color(x, y)) }
+        elif lk_starts(x, y, "linear-gradient(") {
+            let open = x + 16
+            let comma = lk_until(open, y - 1, 44)
+            let im = ar_take(read_i64(LK + LK_ROOM), 32)
+            write_i64(im, lk_color(lk_left(open, comma), lk_right(open, comma)))
+            write_i64(im + 8, lk_color(lk_left(comma + 1, y - 1), lk_right(comma + 1, y - 1)))
+            write_i64(s + S_IMAGE, im)
+        }
+        elif lk_is(x, y, "/") and i + 2 < n and read_i64(s + S_IMAGE) != 0 {
+            let im = read_i64(s + S_IMAGE)
+            write_i64(im + 16, lk_length(s, lk_w1(i + 1), lk_w2(i + 1)))
+            write_i64(im + 24, lk_length(s, lk_w1(i + 2), lk_w2(i + 2)))
+            i = i + 2
+        }
+        elif not (lk_is(x, y, "none") or lk_is(x, y, "center") or lk_is(x, y, "no-repeat")) { lk_report(x, y, "a background the window cannot paint") }
+        i = i + 1
+    }
+}
+
+// "inset 0 1px 0 red, ..."
+@capabilities(ffi)
+fn lk_shadow(s: i64, a: i64, b: i64) {
+    if lk_is(a, b, "none") {
+        write_i64(s + S_SHADOW, 0)
+        return
+    }
+    let count = lk_commas(a, b)
+    let parts = read_i64(LK + LK_PARTS)
+    let r = ar_take(read_i64(LK + LK_ROOM), 8 + count * 40)
+    write_i64(r, count)
+    let mut p = 0
+    while p < count {
+        let at = r + 8 + p * 40
+        let n = lk_words(read_i64(parts + p * 16), read_i64(parts + p * 16 + 8))
+        let mut i = 0
+        let mut lengths = 0
+        while i < n {
+            let x = lk_w1(i)
+            let y = lk_w2(i)
+            if lk_is(x, y, "inset") { write_i64(at, 1) }
+            elif lk_is_color(x, y) { write_i64(at + 32, lk_color(x, y)) }
+            else {
+                // x, y, blur, spread: there is no blur on this page
+                let v = lk_length(s, x, y)
+                if lengths == 0 { write_i64(at + 8, v) }
+                elif lengths == 1 { write_i64(at + 16, v) }
+                elif lengths == 3 { write_i64(at + 24, v) }
+                elif v != 0 { lk_report(x, y, "a blurred shadow") }
+                lengths = lengths + 1
+            }
+            i = i + 1
+        }
+        p = p + 1
+    }
+    write_i64(s + S_SHADOW, r)
+}
+
+@capabilities(ffi)
+fn lk_track(s: i64, a: i64, b: i64, at: i64) {
+    let mut lo = lk_left(a, b)
+    let mut lo2 = lk_right(a, b)
+    let mut hi = lo
+    let mut hi2 = lo2
+    if lk_starts(a, b, "minmax(") {
+        let comma = lk_until(a + 7, b - 1, 44)
+        lo = lk_left(a + 7, comma)
+        lo2 = lk_right(a + 7, comma)
+        hi = lk_left(comma + 1, b - 1)
+        hi2 = lk_right(comma + 1, b - 1)
+    }
+    lk_track_side(s, lo, lo2, at)
+    // a bare 1fr is minmax(auto, 1fr)
+    if read_i64(at) == T_FR { write_i64(at, T_AUTO) }
+    lk_track_side(s, hi, hi2, at + 16)
+}
+
+@capabilities(ffi)
+fn lk_track_side(s: i64, a: i64, b: i64, at: i64) {
+    if lk_is(a, b, "auto") { write_i64(at, T_AUTO) }
+    elif lk_is(a, b, "max-content") { write_i64(at, T_MAX) }
+    elif b - a > 2 and lk_is(b - 2, b, "fr") {
+        write_i64(at, T_FR)
+        write_i64(at + 8, lk_num(a, b) / 1000)
+    }
+    else {
+        write_i64(at, T_PX)
+        write_i64(at + 8, lk_length(s, a, b))
+    }
+}
+
+// grid-template-columns: "196px minmax(0,1fr)", "repeat(3, minmax(0,1fr))",
+// "repeat(auto-fill, minmax(190px, 1fr))".
+@capabilities(ffi)
+fn lk_tracks(s: i64, a: i64, b: i64) -> i64 {
+    let n = lk_words(a, b)
+    if n == 0 or lk_is(a, b, "none") { return 0 }
+    // the words are copied: a repeat has words of its own
+    let r = ar_take(read_i64(LK + LK_ROOM), 16 + 32 * 32)
+    let copy = ar_take(read_i64(LK + LK_ROOM), n * 16)
+    kryos_mem_copy(copy, read_i64(LK + LK_WORDS), n * 16)
+    let mut count = 0
+    let mut i = 0
+    while i < n {
+        let x = read_i64(copy + i * 16)
+        let y = read_i64(copy + i * 16 + 8)
+        if lk_starts(x, y, "repeat(") {
+            let comma = lk_until(x + 7, y - 1, 44)
+            let how = lk_left(x + 7, comma)
+            let mut times = 1
+            if lk_is(how, lk_right(how, comma), "auto-fill") { write_i64(r + 8, 1) }
+            else { times = lk_num(how, comma) / 1000000 }
+            while times > 0 and count < 32 {
+                lk_track(s, lk_left(comma + 1, y - 1), lk_right(comma + 1, y - 1), r + 16 + count * 32)
+                count = count + 1
+                times = times - 1
+            }
+        }
+        elif count < 32 {
+            lk_track(s, x, y, r + 16 + count * 32)
+            count = count + 1
+        }
+        i = i + 1
+    }
+    write_i64(r, count)
+    return r
+}
+
+// "1", "1 / -1", "span 2"
+@capabilities(ffi)
+fn lk_grid_line(s: i64, at: i64, a: i64, b: i64) {
+    let n = lk_words(a, b)
+    write_i64(s + at, 0)
+    write_i64(s + at + 8, 0)
+    write_i64(s + at + 16, 1)
+    if n == 2 and lk_is(lk_w1(0), lk_w2(0), "span") { write_i64(s + at + 16, lk_num(lk_w1(1), lk_w2(1)) / 1000000) }
+    else {
+        write_i64(s + at, lk_num(lk_w1(0), lk_w2(0)) / 1000000)
+        if n == 3 { write_i64(s + at + 8, lk_num(lk_w1(2), lk_w2(2)) / 1000000) }
+    }
+}
+
+@capabilities(ffi)
+fn lk_align(a: i64, b: i64) -> i64 {
+    if lk_is(a, b, "stretch") { return A_STRETCH }
+    if lk_is(a, b, "flex-start") { return A_FLEX_START }
+    if lk_is(a, b, "start") { return A_START }
+    if lk_is(a, b, "center") { return A_CENTER }
+    if lk_is(a, b, "flex-end") { return A_FLEX_END }
+    if lk_is(a, b, "end") { return A_END }
+    if lk_is(a, b, "baseline") { return A_BASELINE }
+    if lk_is(a, b, "space-between") { return A_BETWEEN }
+    return A_NORMAL
+}
+
+fn lk_ms(micro: i64, seconds: bool) -> i64 { return if seconds { micro / 1000 } else { micro / 1000000 } }
+
+@capabilities(ffi)
+fn lk_time(a: i64, b: i64) -> i64 {
+    let v = lk_num(a, b)
+    return lk_ms(v, not lk_is(read_i64(LK + LK_END), b, "ms"))
+}
+
+@capabilities(ffi)
+fn lk_ease(a: i64, b: i64) -> i64 {
+    if lk_is(a, b, "ease") { return E_EASE }
+    if lk_is(a, b, "linear") { return E_LINEAR }
+    if lk_is(a, b, "ease-in-out") { return E_IN_OUT }
+    if lk_starts(a, b, "cubic-bezier(") { return E_OUT }
+    return 0
+}
+
+@capabilities(ffi)
+fn lk_animation(s: i64, a: i64, b: i64) {
+    write_i64(s + S_ANIM, 0)
+    write_i64(s + S_ANIM_MS, 0)
+    write_i64(s + S_ANIM_EASE, E_EASE)
+    write_i64(s + S_ANIM_LOOP, 0)
+    write_i64(s + S_ANIM_BACK, 0)
+    if lk_is(a, b, "none") { return }
+    let n = lk_words(a, b)
+    let mut i = 0
+    while i < n {
+        let x = lk_w1(i)
+        let y = lk_w2(i)
+        if lk_is(x, y, "infinite") { write_i64(s + S_ANIM_LOOP, 1) }
+        elif lk_is(x, y, "backwards") { write_i64(s + S_ANIM_BACK, 1) }
+        elif lk_ease(x, y) != 0 { write_i64(s + S_ANIM_EASE, lk_ease(x, y)) }
+        elif lk_byte(x) >= 48 and lk_byte(x) <= 57 { write_i64(s + S_ANIM_MS, lk_time(x, y)) }
+        else { write_i64(s + S_ANIM, if lk_is(x, y, "breathe") { 1 } elif lk_is(x, y, "round") { 2 } elif lk_is(x, y, "roll") { 3 } elif lk_is(x, y, "pop") { 4 } else { 0 }) }
+        i = i + 1
+    }
+}
+
+@capabilities(ffi)
+fn lk_transition(s: i64, a: i64, b: i64) {
+    kryos_mem_zero(s + S_TRANS_BACK, 32)
+    if lk_is(a, b, "none") { return }
+    let count = lk_commas(a, b)
+    let parts = read_i64(LK + LK_PARTS)
+    let mut p = 0
+    while p < count {
+        let n = lk_words(read_i64(parts + p * 16), read_i64(parts + p * 16 + 8))
+        if n >= 2 {
+            let x = lk_w1(0)
+            let y = lk_w2(0)
+            let at = if lk_is(x, y, "background") { S_TRANS_BACK } elif lk_is(x, y, "color") { S_TRANS_COLOR } elif lk_is(x, y, "transform") { S_TRANS_MOVE } elif lk_is(x, y, "width") { S_TRANS_WIDTH } else { 0 }
+            if at == 0 { lk_report(x, y, "a transition the window cannot play") }
+            else { write_i64(s + at, lk_time(lk_w1(1), lk_w2(1))) }
+        }
+        p = p + 1
+    }
+}
+
+@capabilities(ffi)
+fn lk_transform(s: i64, a: i64, b: i64) {
+    write_i64(s + S_MOVE_X, 0)
+    write_i64(s + S_MOVE_Y, 0)
+    write_i64(s + S_SCALE_X, 1000)
+    if lk_is(a, b, "none") { return }
+    let open = lk_until(a, b, 40)
+    let x = open + 1
+    let y = b - 1
+    if lk_is(a, open, "translateX") { write_i64(s + S_MOVE_X, lk_length(s, x, y)) }
+    elif lk_is(a, open, "translateY") { write_i64(s + S_MOVE_Y, lk_length(s, x, y)) }
+    elif lk_is(a, open, "scaleX") { write_i64(s + S_SCALE_X, lk_num(x, y) / 1000) }
+    else { lk_report(a, b, "a transform the window cannot do") }
+}
+
+// Everything that places a box.
+@capabilities(ffi)
+fn lk_box(s: i64, up: i64, prop: i64, a: i64, b: i64) {
+    if prop == P_DISPLAY {
+        let d = if lk_is(a, b, "none") { D_NONE } elif lk_is(a, b, "block") { D_BLOCK } elif lk_is(a, b, "inline") { D_INLINE } elif lk_is(a, b, "inline-block") { D_INLINE_BLOCK } elif lk_is(a, b, "flex") { D_FLEX } elif lk_is(a, b, "inline-flex") { D_INLINE_FLEX } elif lk_is(a, b, "grid") { D_GRID } elif lk_is(a, b, "table") { D_TABLE } elif lk_is(a, b, "table-row") { D_ROW } elif lk_is(a, b, "table-cell") { D_CELL } elif lk_is(a, b, "list-item") { D_ITEM } elif lk_is(a, b, "table-caption") { D_CAPTION } else { -1 }
+        if d < 0 { lk_report(a, b, "unknown display") } else { write_i64(s + S_DISPLAY, d) }
+    }
+    elif prop == P_POSITION { write_i64(s + S_POSITION, if lk_is(a, b, "relative") { 1 } elif lk_is(a, b, "absolute") { 2 } elif lk_is(a, b, "fixed") { 3 } elif lk_is(a, b, "sticky") { 4 } else { 0 }) }
+    elif prop >= P_TOP and prop <= P_LEFT { write_i64(s + S_TOP + (prop - P_TOP) * 8, lk_length(s, a, b)) }
+    elif prop == P_INSET { lk_sides(s, S_TOP, a, b) }
+    elif prop == P_Z { write_i64(s + S_Z, if lk_is(a, b, "auto") { L_AUTO } else { lk_num(a, b) / 1000000 }) }
+    elif prop >= P_OVERFLOW and prop <= P_OVER_Y {
+        let n = lk_words(a, b)
+        let x = if lk_is(lk_w1(0), lk_w2(0), "hidden") { 1 } elif lk_is(lk_w1(0), lk_w2(0), "auto") { 2 } elif lk_is(lk_w1(0), lk_w2(0), "clip") { 3 } else { 0 }
+        let y = if n < 2 { x } elif lk_is(lk_w1(1), lk_w2(1), "hidden") { 1 } elif lk_is(lk_w1(1), lk_w2(1), "auto") { 2 } else { 0 }
+        if prop != P_OVER_Y { write_i64(s + S_OVER_X, x) }
+        if prop != P_OVER_X { write_i64(s + S_OVER_Y, y) }
+    }
+    elif prop == P_GUTTER { write_i64(s + S_GUTTER, if lk_is(a, b, "stable") { 1 } else { 0 }) }
+    elif prop >= P_WIDTH and prop <= P_MAX_H { write_i64(s + S_WIDTH + (prop - P_WIDTH) * 8, lk_length(s, a, b)) }
+    elif prop == P_MARGIN { lk_sides(s, S_MT, a, b) }
+    elif prop >= P_MT and prop <= P_ML { write_i64(s + S_MT + (prop - P_MT) * 8, lk_length(s, a, b)) }
+    elif prop == P_PADDING { lk_sides(s, S_PT, a, b) }
+    elif prop >= P_PT and prop <= P_PL { write_i64(s + S_PT + (prop - P_PT) * 8, lk_length(s, a, b)) }
+    elif prop == P_FLEX {
+        let n = lk_words(a, b)
+        let still = lk_is(a, b, "none")
+        write_i64(s + S_GROW, if still { 0 } else { lk_num(lk_w1(0), lk_w2(0)) / 1000 })
+        write_i64(s + S_SHRINK, if still { 0 } elif n > 1 { lk_num(lk_w1(1), lk_w2(1)) / 1000 } else { 1000 })
+        // "flex: 1" starts from nothing: 0%
+        write_i64(s + S_BASIS, if still { L_AUTO } elif n > 2 { lk_length(s, lk_w1(2), lk_w2(2)) } else { L_EXPR + lk_node(2, 0, 0) })
+    }
+    elif prop == P_FLEX_DIR { write_i64(s + S_FLEX_DIR, if lk_is(a, b, "column") { 1 } else { 0 }) }
+    elif prop == P_FLEX_WRAP { write_i64(s + S_FLEX_WRAP, if lk_is(a, b, "wrap") { 1 } else { 0 }) }
+    elif prop == P_ALIGN_ITEMS { write_i64(s + S_ALIGN_ITEMS, lk_align(a, b)) }
+    elif prop == P_ALIGN_SELF { write_i64(s + S_ALIGN_SELF, lk_align(a, b)) }
+    elif prop == P_ALIGN_CONTENT { write_i64(s + S_ALIGN_CONTENT, lk_align(a, b)) }
+    elif prop == P_JUSTIFY { write_i64(s + S_JUSTIFY, lk_align(a, b)) }
+    elif prop == P_JUSTIFY_ITEMS { write_i64(s + S_JUSTIFY_ITEMS, lk_align(a, b)) }
+    elif prop == P_PLACE {
+        write_i64(s + S_ALIGN_ITEMS, lk_align(a, b))
+        write_i64(s + S_JUSTIFY_ITEMS, lk_align(a, b))
+    }
+    elif prop == P_GAP {
+        let n = lk_words(a, b)
+        let y = lk_length(s, lk_w1(0), lk_w2(0))
+        write_i64(s + S_GAP_Y, y)
+        write_i64(s + S_GAP_X, if n > 1 { lk_length(s, lk_w1(1), lk_w2(1)) } else { y })
+    }
+    elif prop == P_COL_GAP { write_i64(s + S_GAP_X, lk_length(s, a, b)) }
+    elif prop == P_ROW_GAP { write_i64(s + S_GAP_Y, lk_length(s, a, b)) }
+    elif prop == P_GRID_COLS { write_i64(s + S_COLS, lk_tracks(s, a, b)) }
+    elif prop == P_GRID_ROWS { write_i64(s + S_ROWS, lk_tracks(s, a, b)) }
+    elif prop == P_GRID_COL { lk_grid_line(s, S_COL_FROM, a, b) }
+    elif prop == P_GRID_ROW { lk_grid_line(s, S_ROW_FROM, a, b) }
+    elif prop == P_COLUMNS { write_i64(s + S_COLUMN_W, lk_length(s, a, b)) }
+    elif prop == P_BREAK { write_i64(s + S_BREAK_IN, if lk_is(a, b, "avoid") { 1 } else { 0 }) }
+    else { lk_paint(s, up, prop, a, b) }
+}
+
+// Everything that is painted, and the text.
+@capabilities(ffi)
+fn lk_paint(s: i64, up: i64, prop: i64, a: i64, b: i64) {
+    let inherit = lk_is(a, b, "inherit")
+    if prop >= P_BORDER and prop <= P_BORDER_L {
+        if prop == P_BORDER {
+            lk_border(s, 0, a, b)
+            lk_border(s, 1, a, b)
+            lk_border(s, 2, a, b)
+            lk_border(s, 3, a, b)
+        }
+        else { lk_border(s, prop - P_BORDER_T, a, b) }
+    }
+    elif prop == P_BORDER_COLOR or prop == P_BORDER_T_COLOR {
+        let c = lk_color(a, b)
+        write_i64(s + S_BT_COLOR, c)
+        if prop == P_BORDER_COLOR {
+            write_i64(s + S_BT_COLOR + 8, c)
+            write_i64(s + S_BT_COLOR + 16, c)
+            write_i64(s + S_BT_COLOR + 24, c)
+        }
+    }
+    elif prop == P_RADIUS { lk_sides(s, S_R1, a, b) }
+    elif prop == P_BACKGROUND { lk_background(s, a, b) }
+    elif prop == P_OPACITY { write_i64(s + S_OPACITY, lk_num(a, b) / 1000) }
+    elif prop == P_VISIBILITY { write_i64(s + S_VISIBLE, if inherit { read_i64(up + S_VISIBLE) } elif lk_is(a, b, "hidden") { 0 } else { 1 }) }
+    elif prop == P_CURSOR { write_i64(s + S_CURSOR, if lk_is(a, b, "pointer") { 2 } elif lk_is(a, b, "default") { 1 } elif lk_is(a, b, "text") { 3 } else { 0 }) }
+    elif prop == P_POINTER { write_i64(s + S_POINTER, if lk_is(a, b, "none") { 0 } else { 1 }) }
+    elif prop == P_SELECT { write_i64(s + S_SELECT, if lk_is(a, b, "none") { 1 } elif lk_is(a, b, "all") { 2 } else { 0 }) }
+    elif prop == P_SPACING { write_i64(s + S_SPACING, if inherit { read_i64(up + S_SPACING) } elif lk_is(a, b, "normal") { 0 } else { lk_length(s, a, b) }) }
+    elif prop == P_TEXT_ALIGN { write_i64(s + S_ALIGN, if inherit { read_i64(up + S_ALIGN) } elif lk_is(a, b, "center") { 1 } elif lk_is(a, b, "right") { 2 } else { 0 }) }
+    elif prop == P_WHITE { write_i64(s + S_WHITE, if inherit { read_i64(up + S_WHITE) } elif lk_is(a, b, "nowrap") { 1 } else { 0 }) }
+    elif prop == P_TEXT_WRAP { write_i64(s + S_WRAP, if lk_is(a, b, "balance") { 1 } elif lk_is(a, b, "pretty") { 2 } else { 0 }) }
+    elif prop == P_ANYWHERE { write_i64(s + S_ANYWHERE, if lk_is(a, b, "anywhere") { 1 } else { 0 }) }
+    elif prop == P_TEXT_OVER { write_i64(s + S_ELLIPSIS, if lk_is(a, b, "ellipsis") { 1 } else { 0 }) }
+    elif prop == P_DECORATION { write_i64(s + S_UNDERLINE, if lk_is(a, b, "underline") { 1 } else { 0 }) }
+    elif prop == P_UNDER_OFF { write_i64(s + S_UNDER_OFF, lk_length(s, a, b)) }
+    elif prop == P_VALIGN {
+        let word = lk_byte(a) >= 97
+        write_i64(s + S_VALIGN, if inherit { read_i64(up + S_VALIGN) } elif lk_is(a, b, "middle") { 1 } elif lk_is(a, b, "top") { 2 } else { 0 })
+        write_i64(s + S_VSHIFT, if word { 0 } else { lk_length(s, a, b) })
+    }
+    elif prop == P_TRANSFORM { lk_transform(s, a, b) }
+    elif prop == P_OUTLINE {
+        lk_words(a, b)
+        let n = lk_words(a, b)
+        write_i64(s + S_OUT_STYLE, 0)
+        write_i64(s + S_OUT_W, 192)
+        write_i64(s + S_OUT_COLOR, -1)
+        let mut i = 0
+        while i < n {
+            let x = lk_w1(i)
+            let y = lk_w2(i)
+            if lk_is(x, y, "solid") { write_i64(s + S_OUT_STYLE, 1) }
+            elif lk_is_color(x, y) { write_i64(s + S_OUT_COLOR, lk_color(x, y)) }
+            elif not lk_is(x, y, "none") { write_i64(s + S_OUT_W, lk_length(s, x, y)) }
+            i = i + 1
+        }
+    }
+    elif prop == P_OUT_OFF { write_i64(s + S_OUT_OFF, lk_length(s, a, b)) }
+    elif prop == P_SHADOW { lk_shadow(s, a, b) }
+    elif prop == P_FILL or prop == P_STROKE {
+        let c = lk_color(a, b)
+        write_i64(s + (if prop == P_FILL { S_FILL } else { S_STROKE }), if c == -1 { read_i64(s + S_COLOR) } else { c })
+    }
+    elif prop == P_STROKE_W { write_i64(s + S_STROKE_W, lk_length(s, a, b)) }
+    elif prop == P_CAP { write_i64(s + S_CAP, if lk_is(a, b, "round") { 1 } else { 0 }) }
+    elif prop == P_JOIN { write_i64(s + S_JOIN, if lk_is(a, b, "round") { 1 } else { 0 }) }
+    elif prop == P_DASH {
+        let n = lk_words(a, b)
+        let on = lk_length(s, lk_w1(0), lk_w2(0))
+        write_i64(s + S_DASH, on)
+        write_i64(s + S_DASH_GAP, if n > 1 { lk_length(s, lk_w1(1), lk_w2(1)) } else { on })
+    }
+    elif prop == P_DASH_OFF { write_i64(s + S_DASH_OFF, lk_length(s, a, b)) }
+    elif prop == P_COUNTER_NEW { write_i64(s + S_COUNTER_NEW, 1) }
+    elif prop == P_COUNTER_ADD { write_i64(s + S_COUNTER_ADD, 1) }
+    elif prop == P_CLIP { write_i64(s + S_CLIPPED, if lk_starts(a, b, "inset(") { 1 } else { 0 }) }
+    elif prop == P_CONTAINER { write_i64(s + S_CONTAINER, 1) }
+    elif prop == P_ANIMATION { lk_animation(s, a, b) }
+    elif prop == P_DELAY { write_i64(s + S_ANIM_DELAY, lk_time(a, b)) }
+    elif prop == P_TRANSITION { lk_transition(s, a, b) }
+    elif prop == P_COLLAPSE { write_i64(s + S_COLLAPSE, if lk_is(a, b, "collapse") { 1 } else { 0 }) }
+    elif prop != P_CONTENT and prop != P_LIST { lk_report(a, b, "a property nothing applies") }
+}
+
+// One declaration, into the record. pass 1: fonts and colour, 2: the rest.
+@capabilities(ffi)
+fn lk_apply(s: i64, up: i64, prop: i64, from: i64, to: i64, pass: i64, counter: i64) {
+    if prop == P_CUSTOM or lk_is_font(prop) != (pass == 1) { return }
+    let k = LK
+    let mut a = from
+    let mut b = to
+    if lk_has_var(a, b) {
+        let start = read_i64(k + LK_TEXT)
+        write_i64(k + LK_TEXT_N, start)
+        // a variable that is not there makes the declaration say nothing
+        if not lk_expand(read_i64(s + S_VARS), a, b) { return }
+        a = lk_left(start, read_i64(k + LK_TEXT_N))
+        b = lk_right(a, read_i64(k + LK_TEXT_N))
+    }
+    if pass == 1 { lk_font(s, up, prop, a, b) }
+    elif prop == P_CONTENT {
+        let room = read_i64(k + LK_ROOM)
+        if lk_starts(a, b, "counter(") {
+            let text = to_string(counter)
+            write_i64(s + S_CONTENT_N, len(text))
+            write_i64(s + S_CONTENT, lk_keep_text(room, text))
+        }
+        elif lk_is(a, b, "none") or lk_is(a, b, "normal") { write_i64(s + S_CONTENT, 0) }
+        else {
+            write_i64(s + S_CONTENT_N, b - a - 2)
+            write_i64(s + S_CONTENT, ar_text(room, a + 1, b - a - 2))
+        }
+    }
+    else { lk_box(s, up, prop, a, b) }
+}
+
+@capabilities(ffi)
+fn lk_keep_text(room: i64, text: str) -> i64 { return ar_text(room, str_to_ptr(text), len(text)) }
+
+// A custom property of this element: added in front of what it inherits.
+@capabilities(ffi)
+fn lk_custom(s: i64, name: i64, from: i64, to: i64) {
+    let k = LK
+    let room = read_i64(k + LK_ROOM)
+    let start = read_i64(k + LK_TEXT)
+    write_i64(k + LK_TEXT_N, start)
+    lk_expand(read_i64(s + S_VARS), from, to)
+    let size = read_i64(k + LK_TEXT_N) - start
+    let v = ar_take(room, 32)
+    write_i64(v, read_i64(s + S_VARS))
+    write_i64(v + 8, name)
+    write_i64(v + 16, ar_text(room, start, size))
+    write_i64(v + 24, size)
+    write_i64(s + S_VARS, v)
+}
+
+// The record from the rules in the list (`hits` of them) and the element's own style.
+@capabilities(ffi)
+fn lk_compute(n: i64, up: i64, hits: i64, pseudo: i64, counter: i64) -> i64 {
+    let k = LK
+    let room = read_i64(k + LK_ROOM)
+    let s = ar_take(room, S_SIZE_ALL)
+    write_i64(k + LK_USED, read_i64(k + LK_USED) + S_SIZE_ALL)
+    kryos_mem_copy(s, up, S_INHERITED)
+
+    // what every property is when nothing says otherwise
+    write_i64(s + S_DISPLAY, D_INLINE)
+    write_i64(s + S_TOP, L_AUTO)
+    write_i64(s + S_RIGHT, L_AUTO)
+    write_i64(s + S_BOTTOM, L_AUTO)
+    write_i64(s + S_LEFT, L_AUTO)
+    write_i64(s + S_Z, L_AUTO)
+    write_i64(s + S_WIDTH, L_AUTO)
+    write_i64(s + S_HEIGHT, L_AUTO)
+    write_i64(s + S_MIN_W, L_AUTO)
+    write_i64(s + S_MIN_H, L_AUTO)
+    write_i64(s + S_MAX_W, L_NONE)
+    write_i64(s + S_MAX_H, L_NONE)
+    write_i64(s + S_BT, 192)
+    write_i64(s + S_BR, 192)
+    write_i64(s + S_BB, 192)
+    write_i64(s + S_BL, 192)
+    write_i64(s + S_BT_COLOR, -1)
+    write_i64(s + S_BT_COLOR + 8, -1)
+    write_i64(s + S_BT_COLOR + 16, -1)
+    write_i64(s + S_BT_COLOR + 24, -1)
+    write_i64(s + S_OPACITY, 1000)
+    write_i64(s + S_SHRINK, 1000)
+    write_i64(s + S_BASIS, L_AUTO)
+    write_i64(s + S_GAP_Y, L_NORMAL)
+    write_i64(s + S_GAP_X, L_NORMAL)
+    write_i64(s + S_COL_SPAN, 1)
+    write_i64(s + S_ROW_SPAN, 1)
+    write_i64(s + S_COLUMN_W, L_AUTO)
+    write_i64(s + S_SCALE_X, 1000)
+    write_i64(s + S_OUT_W, 192)
+    write_i64(s + S_OUT_COLOR, -1)
+    write_i64(s + S_ANIM_EASE, E_EASE)
+
+    // the cascade: what is marked !important comes after everything else
+    let hit = read_i64(k + LK_HIT)
+    let own = if pseudo == 0 { read_i64(n + N_INLINE) } else { 0 }
+    let mut pass = 0
+    while pass < 3 {
+        let mut bang = 0
+        while bang < 2 {
+            let mut i = 0
+            while i < hits {
+                let mut de = read_i64(read_i64(hit + i * 8) + RU_DECLS)
+                while de != 0 {
+                    if read_i64(de + DE_BANG) == bang {
+                        let prop = read_i64(de + DE_PROP)
+                        if pass > 0 { lk_apply(s, up, prop, read_i64(de + DE_FROM), read_i64(de + DE_TO), pass, counter) }
+                        elif prop == P_CUSTOM { lk_custom(s, read_i64(de + DE_NAME), read_i64(de + DE_FROM), read_i64(de + DE_TO)) }
+                    }
+                    de = read_i64(de + DE_NEXT)
+                }
+                i = i + 1
+            }
+            if bang == 0 {
+                let mut o = own
+                while o != 0 {
+                    let name = read_i64(o + 8)
+                    let v = read_i64(o + 16)
+                    let e = v + read_i64(o + 24)
+                    let prop = lk_prop_of(name)
+                    if pass == 0 {
+                        if prop < 0 and lk_starts(str_of_name(name), str_of_name(name) + 2, "--") { lk_custom(s, name, v, e) }
+                    }
+                    elif prop >= 0 { lk_apply(s, up, prop, v, e, pass, counter) }
+                    o = read_i64(o)
+                }
+            }
+            bang = bang + 1
+        }
+        pass = pass + 1
+    }
+    lk_finish(n, s, up, pseudo)
+    return s
+}
+
+// The address of a name's text.
+@capabilities(ffi)
+fn str_of_name(id: i64) -> i64 { return read_i64(read_i64(DN + 65536 + id * 8)) }
+
+// Lines are drawn in whole px: cut off, and never thinner than one.
+fn lk_line(width: i64) -> i64 { return if width <= 0 { 0 } elif width < 64 { 64 } else { width / 64 * 64 } }
+
+// What follows from other properties.
+@capabilities(ffi)
+fn lk_finish(n: i64, s: i64, up: i64, pseudo: i64) {
+    let factor = read_i64(s + S_LINE_F)
+    if factor != 0 { write_i64(s + S_LINE, lk_u(read_i64(s + S_EM) / 1000 * (factor / 1000))) }
+    let color = read_i64(s + S_COLOR)
+    let mut side = 0
+    while side < 4 {
+        write_i64(s + S_BT + side * 8, if read_i64(s + S_BT_STYLE + side * 8) == 0 { 0 } else { lk_line(read_i64(s + S_BT + side * 8)) })
+        if read_i64(s + S_BT_COLOR + side * 8) == -1 { write_i64(s + S_BT_COLOR + side * 8, color) }
+        side = side + 1
+    }
+    write_i64(s + S_OUT_W, lk_line(read_i64(s + S_OUT_W)))
+    if read_i64(s + S_OUT_COLOR) == -1 { write_i64(s + S_OUT_COLOR, color) }
+    if read_i64(s + S_STROKE) == -1 { write_i64(s + S_STROKE, color) }
+    // one scrolling direction makes the other one scroll too
+    let ox = read_i64(s + S_OVER_X)
+    let oy = read_i64(s + S_OVER_Y)
+    if (ox == 1 or ox == 2) and oy == 0 { write_i64(s + S_OVER_Y, 2) }
+    if (oy == 1 or oy == 2) and ox == 0 { write_i64(s + S_OVER_X, 2) }
+    // the browser holds this one fast, whatever a font shorthand says
+    if pseudo == 0 and read_i64(n + N_TAG) == d_id("select") {
+        write_i64(s + S_LINE, L_NORMAL)
+        write_i64(s + S_LINE_F, 0)
+    }
+    // flex and grid children, and what is taken out of the flow, are blocks
+    let d = read_i64(s + S_DISPLAY)
+    let pos = read_i64(s + S_POSITION)
+    let pd = read_i64(up + S_DISPLAY)
+    let outer = pos == 2 or pos == 3
+    if outer or pd == D_FLEX or pd == D_INLINE_FLEX or pd == D_GRID {
+        if d == D_INLINE or d == D_INLINE_BLOCK or d == D_CAPTION { write_i64(s + S_DISPLAY, D_BLOCK) }
+        elif d == D_INLINE_FLEX { write_i64(s + S_DISPLAY, D_FLEX) }
+    }
+}
+
+// --- the cache ---------------------------------------------------------------------------------
+@capabilities(ffi)
+fn lk_hash_in(h: i64, v: i64) -> i64 {
+    let low = ((h ^ (v & 4294967295)) * 16777619) & 4294967295
+    return ((low ^ ((v >> 32) & 4294967295)) * 16777619) & 4294967295
+}
+
+// The style for the rules in the list, taken from an element that came out the same
+// or computed now. What goes into it: the parent's style, the rules, the element's
+// own style, and the little else that lk_compute looks at.
+@capabilities(ffi)
+fn lk_shared(n: i64, up: i64, hits: i64, pseudo: i64, counter: i64) -> i64 {
+    let k = LK
+    let sig = read_i64(k + LK_SIG)
+    let hit = read_i64(k + LK_HIT)
+    write_i64(sig, up)
+    write_i64(sig + 8, pseudo)
+    write_i64(sig + 16, counter)
+    write_i64(sig + 24, read_i64(k + LK_CQW))
+    let mut count = 4
+    let mut o = if pseudo == 0 { read_i64(n + N_INLINE) } else { 0 }
+    while o != 0 and count < 200 {
+        write_i64(sig + count * 8, read_i64(o + 8))
+        write_i64(sig + count * 8 + 8, d_hash(read_i64(o + 16), read_i64(o + 24)) * 1048576 + read_i64(o + 24))
+        count = count + 2
+        o = read_i64(o)
+    }
+    let mut i = 0
+    while i < hits {
+        write_i64(sig + count * 8, read_i64(hit + i * 8))
+        count = count + 1
+        i = i + 1
+    }
+    let mut h = count
+    i = 0
+    while i < count {
+        h = lk_hash_in(h, read_i64(sig + i * 8))
+        i = i + 1
+    }
+    let slot = read_i64(k + LK_CACHE) + ((h ^ (h >> 17)) & 4095) * 8
+    let mut e = read_i64(slot)
+    while e != 0 {
+        if read_i64(e + 8) == h and read_i64(e + 16) == count and mem_same(e + 32, sig, count * 8) { return read_i64(e + 24) }
+        e = read_i64(e)
+    }
+    let s = lk_compute(n, up, hits, pseudo, counter)
+    let room = read_i64(k + LK_ROOM)
+    e = ar_take(room, 32 + count * 8)
+    write_i64(e, read_i64(slot))
+    write_i64(e + 8, h)
+    write_i64(e + 16, count)
+    write_i64(e + 24, s)
+    // lk_compute used the signature's room for nothing else
+    kryos_mem_copy(e + 32, sig, count * 8)
+    write_i64(slot, e)
+    return s
+}
+
+// --- elements ----------------------------------------------------------------------------------
+// The style of ::before (1) or ::after (2) of n, 0 when it has none.
+@capabilities(ffi)
+fn lk_pseudo(n: i64, above: i64, s: i64, which: i64) -> i64 {
+    let hits = lk_matching(n, above, which)
+    if hits == 0 { return 0 }
+    let counter = if which == 1 { lk_counter(n) } else { 0 }
+    let part = lk_shared(n, s, hits, which, counter)
+    return if which <= 2 and read_i64(part + S_CONTENT) == 0 { 0 } else { part }
+}
+
+@capabilities(ffi)
+fn lk_one(n: i64, above: i64) -> i64 {
+    let up = lk_up(n)
+    let hits = lk_matching(n, above, 0)
+    let gives = read_i64(LK + LK_GIVES)
+    let s = lk_shared(n, read_i64(up + N_STYLE), hits, 0, 0)
+    write_i64(n + N_STYLE, s)
+    write_i64(n + N_BEFORE, if (gives & 1) != 0 { lk_pseudo(n, above, s, 1) } else { 0 })
+    write_i64(n + N_AFTER, if (gives & 2) != 0 { lk_pseudo(n, above, s, 2) } else { 0 })
+    return s
+}
+
+// Computes N_STYLE of n; the parent's must be there. Words take their parent's.
+@capabilities(ffi)
+fn lk_style(n: i64) -> i64 {
+    if read_i64(n + N_KIND) != 1 {
+        let s = read_i64(lk_up(n) + N_STYLE)
+        write_i64(n + N_STYLE, s)
+        return s
+    }
+    return lk_one(n, lk_above(n))
+}
+
+@capabilities(ffi)
+fn lk_walk(n: i64, above: i64) {
+    let s = lk_one(n, above)
+    let inner = above | lk_bits(n)
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c + N_KIND) == 1 { lk_walk(c, inner) }
+        else { write_i64(c + N_STYLE, s) }
+        c = read_i64(c + N_NEXT)
+    }
+}
+
+// Every element from root down.
+@capabilities(ffi)
+fn lk_all(root: i64) {
+    if read_i64(LK + LK_USED) > 4194304 { lk_flush() }
+    let html = read_i64(LK + LK_HTML)
+    if read_i64(root + N_PARENT) == 0 { lk_walk(root, lk_bits(html)) }
+    else { lk_walk(root, lk_above(root)) }
+}
+
+// The elements inside n again, now that the width of n, a container, is known.
+@capabilities(ffi)
+fn lk_container(n: i64, width: i64) {
+    let k = LK
+    let before = read_i64(k + LK_CQW)
+    write_i64(k + LK_CQW, width)
+    let above = lk_above(n) | lk_bits(n)
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c + N_KIND) == 1 { lk_walk(c, above) }
+        else { write_i64(c + N_STYLE, read_i64(n + N_STYLE)) }
+        c = read_i64(c + N_NEXT)
+    }
+    write_i64(k + LK_CQW, before)
+}
+
+// The number a counter has at n: the siblings up to it that count one up.
+@capabilities(ffi)
+fn lk_counter(n: i64) -> i64 {
+    let mut at = n
+    let mut c = 0
+    while at != 0 {
+        if read_i64(at) == 1 {
+            let s = read_i64(at + N_STYLE)
+            if s != 0 and read_i64(s + S_COUNTER_ADD) != 0 { c = c + 1 }
+        }
+        at = read_i64(at + N_PREV)
+    }
+    return c
+}
+
+// The style of a part of n: ::before 1, ::after 2, ::placeholder 3, the thumb of its
+// scrollbar 4, the filled piece of a progress bar 5. 0: there is none (before and
+// after need content).
+@capabilities(ffi)
+fn lk_part(n: i64, which: i64) -> i64 {
+    if which == 1 { return read_i64(n + N_BEFORE) }
+    if which == 2 { return read_i64(n + N_AFTER) }
+    return lk_pseudo(n, lk_above(n), read_i64(n + N_STYLE), which)
+}

@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Drives the WireGuard core for test/wg/run.py. No adapter and no real clock:
+// the script says when time passes.
+//
+//   wgtest serve <port>     one command per UDP datagram, answers to the sender
+//   wgtest confs <file>     each line a .conf in hex; says what the reader made
+//   wgtest prims <file>     each line "op hex..."; says what the runtime made
+//   wgtest overrun          reads past a guarded buffer: must die
+use mem
+use addr
+use wg
+use std::ffi::{open, sym, call3, call4, read_i32, read_i64, write_i32, write_i64}
+
+extern {
+    fn kryos_udp_open(addr: i64, port: i64) -> i64
+    fn kryos_udp_send(fd: i64, addr: i64, port: i64, data: i64, len: i64) -> i64
+    fn kryos_udp_recv(fd: i64, buf: i64, room: i64, from: i64, ms: i64) -> i64
+    fn kryos_file_open(path: i64, len: i64, mode: i64) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+}
+
+// A block that ends where memory ends: one byte past it kills the program.
+@capabilities(ffi)
+fn guarded() -> i64 {
+    let k = open("kernel32.dll")
+    let base = call4(sym(k, "VirtualAlloc"), 0, 131072, 12288, 4)
+    let old = mem_new(8)
+    call4(sym(k, "VirtualProtect"), base + 65536, 65536, 1, old)
+    return base + 65536
+}
+
+// n bytes copied from p so that they end at the guard.
+@capabilities(ffi)
+fn edge(end: i64, p: i64, n: i64) -> i64 {
+    if n > 0 { mem_copy(end - n, p, n) }
+    return end - n
+}
+
+// --- the served state --------------------------------------------------------
+
+// 0 state, 8 now, 16 wall seconds offset, 24 socket, 32 sender, 40 guard for
+// input, 48 guard for output, 56 reply buffer, 64 random state
+let T_S = 0
+let T_NOW = 8
+let T_WALL = 16
+let T_FD = 24
+let T_FROM = 32
+let T_IN = 40
+let T_OUT = 48
+let T_REPLY = 56
+let T_SEED = 64
+
+@capabilities(all)
+fn reply(t: i64, tag: i64, p: i64, n: i64) {
+    let b = read_i64(t + T_REPLY)
+    put8(b, tag)
+    if n > 0 { mem_copy(b + 1, p, n) }
+    let from = read_i64(t + T_FROM)
+    kryos_udp_send(read_i64(t + T_FD), from, read_i64(from + 16), b, n + 1)
+}
+
+@capabilities(all)
+fn drain(t: i64) {
+    let s = read_i64(t + T_S)
+    if s == 0 { return }
+    let out = read_i64(t + T_OUT) - WG_OUT
+    let mut i = 0
+    while i < 100 {
+        let n = wg_tick(s, read_i64(t + T_NOW), time_now() + read_i64(t + T_WALL), 0, out)
+        if n == 0 { return }
+        reply(t, 110, out, n)
+        i = i + 1
+    }
+    reply(t, 33, 0, 0)
+}
+
+@capabilities(all)
+fn status(t: i64) {
+    let s = read_i64(t + T_S)
+    let v = mem_new(64)
+    if s != 0 {
+        let now = read_i64(t + T_NOW)
+        write_i64(v, if wg_up(s, now) { 1 } else { 0 })
+        write_i64(v + 8, wg_handshake_at(s))
+        write_i64(v + 16, wg_tx(s))
+        write_i64(v + 24, wg_rx(s))
+        write_i64(v + 32, wg_dropped(s))
+        write_i64(v + 40, now)
+    }
+    reply(t, 101, v, 48)
+    free_bytes(v, 64)
+}
+
+@capabilities(all)
+fn random(t: i64, most: i64) -> i64 {
+    // xorshift, so that a seed gives the same run again
+    let mut x = read_i64(t + T_SEED)
+    x = x ^ (x << 13)
+    x = x ^ ((x >> 7) & 144115188075855871)
+    x = x ^ (x << 17)
+    write_i64(t + T_SEED, x)
+    return ((x >> 16) & 281474976710655) % most
+}
+
+// Changes d (n bytes, room 65535) into something else. The new length.
+@capabilities(all)
+fn mutate(t: i64, d: i64, n: i64) -> i64 {
+    let how = random(t, 6)
+    let mut m = n
+    if how == 0 and n > 0 {
+        // flip bits
+        let mut i = 0
+        let times = 1 + random(t, 4)
+        while i < times {
+            let at = random(t, n)
+            put8(d + at, get8(d + at) ^ (1 << random(t, 8)))
+            i = i + 1
+        }
+    } elif how == 1 and n > 0 {
+        m = random(t, n)
+    } elif how == 2 {
+        let more = 1 + random(t, 64)
+        let mut i = 0
+        while i < more {
+            put8(d + n + i, random(t, 256))
+            i = i + 1
+        }
+        m = n + more
+    } elif how == 3 and n >= 4 {
+        // the header words
+        write_i32(d + 4 * random(t, if n >= 16 { 4 } else { 1 }), random(t, 4294967296))
+    } elif how == 4 and n >= 8 {
+        write_i64(d + random(t, n - 7), if random(t, 2) == 0 { -1 } else { random(t, 1000000) })
+    } else {
+        m = random(t, 200)
+        let mut i = 0
+        while i < m {
+            put8(d + i, random(t, 256))
+            i = i + 1
+        }
+        if m >= 4 and random(t, 2) == 0 { write_i32(d, 1 + random(t, 4)) }
+    }
+    return m
+}
+
+// count mutations of the sample into from_network. Answers how many gave a
+// packet or (for a response) a session, which must be none.
+@capabilities(all)
+fn fuzz_network(t: i64, sample: i64, n: i64, count: i64) -> i64 {
+    let s = read_i64(t + T_S)
+    let now = read_i64(t + T_NOW)
+    let work = mem_new(131072)
+    let mut accepted = 0
+    let mut i = 0
+    while i < count {
+        mem_copy(work, sample, n)
+        let m = mutate(t, work, n)
+        // nobody signs mac2 of a response for us: a change there alone is no change
+        let mut same = m == n and mem_same(work, sample, n)
+        if m == 92 and n == 92 and get8(sample) == 2 and mem_same(work, sample, 76) { same = true }
+        if not same {
+            let d = edge(read_i64(t + T_IN), work, m)
+            let before = wg_handshake_at(s)
+            if wg_from_network(s, d, m, read_i64(t + T_OUT) - m, now + i % 7) != 0 { accepted = accepted + 1 }
+            if wg_handshake_at(s) != before { accepted = accepted + 1 }
+        }
+        i = i + 1
+    }
+    free_bytes(work, 131072)
+    return accepted
+}
+
+// count mutations of an IP packet into from_adapter. Nothing to check but that
+// the program lives; the datagrams are thrown away.
+@capabilities(all)
+fn fuzz_adapter(t: i64, sample: i64, n: i64, count: i64) {
+    let s = read_i64(t + T_S)
+    let work = mem_new(131072)
+    let mut i = 0
+    while i < count {
+        mem_copy(work, sample, n)
+        let m = mutate(t, work, n)
+        let d = edge(read_i64(t + T_IN), work, m)
+        wg_from_adapter(s, d, m, read_i64(t + T_OUT) - WG_OUT, read_i64(t + T_NOW))
+        i = i + 1
+    }
+    free_bytes(work, 131072)
+}
+
+// Packets of n bytes through the session in use, turned into a mirror of
+// itself. Microseconds cannot be had, so the count is large.
+@capabilities(all)
+fn bench(t: i64, packet: i64, n: i64, count: i64) {
+    let s = read_i64(t + T_S)
+    let now = read_i64(t + T_NOW)
+    let k = wg_session(s, read_i64(s + W_CUR))
+    mem_copy(k + WS_RECV, k + WS_SEND, 32)
+    write_i64(k + WS_LOCAL, read_i64(k + WS_REMOTE))
+    let out = mem_new(4096)
+    let back = mem_new(4096)
+    let a = mem_ms()
+    let mut i = 0
+    while i < count {
+        wg_from_adapter(s, packet, n, out, now)
+        i = i + 1
+    }
+    let b = mem_ms()
+    i = 0
+    let mut got = 0
+    while i < count {
+        let m = wg_from_adapter(s, packet, n, out, now)
+        if wg_from_network(s, out, m, back, now) == n { got = got + 1 }
+        i = i + 1
+    }
+    let c = mem_ms()
+    let v = mem_new(32)
+    write_i64(v, b - a)
+    write_i64(v + 8, c - b)
+    write_i64(v + 16, got)
+    reply(t, 98, v, 24)
+    free_bytes(v, 32)
+    free_bytes(out, 4096)
+    free_bytes(back, 4096)
+}
+
+@capabilities(all)
+fn serve(port: i64) {
+    let lo = mem_new(16)
+    addr_read("127.0.0.1", lo)
+    let fd = kryos_udp_open(lo, port)
+    if fd < 0 {
+        println("FAIL cannot open the port")
+        exit(1)
+    }
+    let t = mem_new(128)
+    write_i64(t + T_NOW, 1000000)
+    write_i64(t + T_FD, fd)
+    write_i64(t + T_FROM, mem_new(32))
+    write_i64(t + T_IN, guarded())
+    write_i64(t + T_OUT, guarded())
+    write_i64(t + T_REPLY, mem_new(65600))
+    let got = mem_new(65600)
+    println("ready")
+    loop {
+        let n = kryos_udp_recv(fd, got, 65535, read_i64(t + T_FROM), 30000)
+        if n <= 0 {
+            println("FAIL nothing more came")
+            exit(1)
+        }
+        let cmd = get8(got)
+        let p = got + 1
+        let len_ = n - 1
+        let mut s = read_i64(t + T_S)
+        let now = read_i64(t + T_NOW)
+        if cmd == 81 {
+            wg_free(s)
+            reply(t, 46, 0, 0)
+            return
+        } elif cmd == 99 {
+            wg_free(s)
+            let conf = wg_conf_read(p, len_)
+            s = 0
+            if conf.error == "" { s = wg_new(conf) }
+            write_i64(t + T_S, s)
+            wg_conf_free(conf)
+        } elif cmd == 84 {
+            write_i64(t + T_NOW, now + read_i64(p))
+        } elif cmd == 87 {
+            write_i64(t + T_WALL, read_i64(p))
+        } elif s == 0 {
+            reply(t, 63, 0, 0)
+        } elif cmd == 65 {
+            let d = edge(read_i64(t + T_IN), p, len_)
+            let out = read_i64(t + T_OUT) - WG_OUT
+            let m = wg_from_adapter(s, d, len_, out, now)
+            if m > 0 { reply(t, 110, out, m) }
+        } elif cmd == 78 {
+            let d = edge(read_i64(t + T_IN), p, len_)
+            let out = read_i64(t + T_OUT) - len_
+            let m = wg_from_network(s, d, len_, out, now)
+            if m > 0 { reply(t, 112, out, m) }
+        } elif cmd == 67 {
+            wg_want(s)
+        } elif cmd == 76 {
+            wg_message_limits(s, read_i64(p), read_i64(p + 8))
+        } elif cmd == 70 or cmd == 71 {
+            // count, seed, sample
+            let count = read_i32(p)
+            write_i64(t + T_SEED, read_i32(p + 4) | 1099511627776)
+            if cmd == 70 {
+                let v = mem_new(8)
+                write_i64(v, fuzz_network(t, p + 8, len_ - 8, count))
+                reply(t, 102, v, 8)
+                free_bytes(v, 8)
+            } else {
+                fuzz_adapter(t, p + 8, len_ - 8, count)
+            }
+        } elif cmd == 66 {
+            bench(t, p + 4, len_ - 4, read_i32(p))
+        }
+        // 75 is only the tick
+        drain(t)
+        status(t)
+    }
+}
+
+// --- the .conf reader --------------------------------------------------------
+
+// The whole file in memory, its length at len_at.
+@capabilities(all)
+fn slurp(path: str, len_at: i64) -> i64 {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 {
+        println("FAIL cannot read the case file")
+        exit(1)
+    }
+    let room = 16777216
+    let buf = mem_new(room)
+    let mut got = 0
+    loop {
+        let n = kryos_file_read(fd, buf + got, room - got)
+        if n <= 0 { break }
+        got = got + n
+    }
+    kryos_file_close(fd)
+    write_i64(len_at, got)
+    return buf
+}
+
+// Hex from a to b into out. The number of bytes.
+@capabilities(ffi)
+fn unhex(a: i64, b: i64, out: i64) -> i64 {
+    let mut i = 0
+    while a + i * 2 + 1 < b {
+        put8(out + i, hex_digit(get8(a + i * 2)) * 16 + hex_digit(get8(a + i * 2 + 1)))
+        i = i + 1
+    }
+    return i
+}
+
+@capabilities(ffi)
+fn said(conf: WgConf) -> str {
+    if conf.error != "" { return "error " + conf.error }
+    let A = alloc(16)
+    let mut s = "ok host=" + conf.host + " port=" + to_string(conf.port) + " mtu=" + to_string(conf.mtu) + " keepalive=" + to_string(conf.keepalive)
+    s = s + " address="
+    let mut i = 0
+    while i < wg_conf_addresses(conf) {
+        let bits = wg_conf_address(conf, i, A)
+        s = s + addr_text(A) + "/" + to_string(bits) + ","
+        i = i + 1
+    }
+    s = s + " dns="
+    i = 0
+    while i < wg_conf_dns_count(conf) {
+        wg_conf_dns(conf, i, A)
+        s = s + addr_text(A) + ","
+        i = i + 1
+    }
+    s = s + " allowed=" + to_string(read_i64(conf.mem + WC_ALLOWED_N))
+    s = s + " psk=" + (if read_i64(conf.mem + WC_PSK) != 0 { "yes" } else { "no" })
+    s = s + " state=" + (if state_from(conf) { "yes" } else { "no" })
+    s = s + " ignored=" + conf.ignored
+    free_bytes(A, 16)
+    return s
+}
+
+@capabilities(ffi)
+fn state_from(conf: WgConf) -> bool {
+    let s = wg_new(conf)
+    wg_free(s)
+    return s != 0
+}
+
+@capabilities(all)
+fn confs(path: str) {
+    let len_at = mem_new(8)
+    let buf = slurp(path, len_at)
+    let end = buf + read_i64(len_at)
+    let guard = guarded()
+    let raw = mem_new(8388608)
+    let mut a = buf
+    while a < end {
+        let mut b = a
+        while b < end and get8(b) != 10 { b = b + 1 }
+        let n = unhex(a, b, raw)
+        // the reader sees exactly its bytes, then nothing (longer ones are
+        // refused by their length alone)
+        let at = if n <= 65536 { edge(guard, raw, n) } else { raw }
+        let conf = wg_conf_read(at, n)
+        println(said(conf))
+        wg_conf_free(conf)
+        a = b + 1
+    }
+}
+
+// --- the runtime's functions -------------------------------------------------
+
+@capabilities(all)
+fn prims(path: str) {
+    let len_at = mem_new(8)
+    let buf = slurp(path, len_at)
+    let end = buf + read_i64(len_at)
+    let x = mem_new(65536)
+    let y = mem_new(65536)
+    let out = mem_new(64)
+    let mut a = buf
+    while a < end {
+        let mut b = a
+        while b < end and get8(b) != 10 { b = b + 1 }
+        // one letter, a space, hex, a space, hex ("-" for nothing)
+        let op = get8(a)
+        let mut c = a + 2
+        while c < b and get8(c) != 32 { c = c + 1 }
+        let xn = unhex(a + 2, c, x)
+        let yn = unhex(c + 1, b, y)
+        if op == 104 {
+            kryos_wg_hash(x, xn, y, yn, out)
+            println(hex_of(out, 32))
+        } elif op == 109 {
+            let ok = kryos_wg_mac(x, xn, y, yn, out)
+            println(if ok == 1 { hex_of(out, 16) } else { "refused" })
+        } elif op == 72 {
+            kryos_wg_hmac(x, xn, y, yn, out)
+            println(hex_of(out, 32))
+        } elif op == 112 {
+            kryos_wg_public_key(x, out)
+            println(hex_of(out, 32))
+        } elif op == 120 {
+            let ok = kryos_wg_shared(x, y, out)
+            println(if ok == 1 { hex_of(out, 32) } else { "zero" })
+        } elif op == 105 {
+            // RFC 7748: xn holds k = u, repeated yn[0..1] times
+            let times = get16(y)
+            let k = mem_new(32)
+            let u = mem_new(32)
+            mem_copy(k, x, 32)
+            mem_copy(u, x, 32)
+            let mut i = 0
+            while i < times {
+                kryos_wg_shared(k, u, out)
+                mem_copy(u, k, 32)
+                mem_copy(k, out, 32)
+                i = i + 1
+            }
+            println(hex_of(k, 32))
+        } elif op == 116 {
+            // a TAI64N stamp for (seconds, nanos), 8 bytes each
+            wg_stamp(read_i64(x), read_i64(y), out)
+            println(hex_of(out, 12))
+        }
+        a = b + 1
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    if len(a) >= 3 and a[1] == "serve" {
+        let mut n = 0
+        let mut i = 0
+        while i < len(a[2]) {
+            n = n * 10 + (byte_at(a[2], i) - 48)
+            i = i + 1
+        }
+        serve(n)
+    } elif len(a) >= 3 and a[1] == "confs" {
+        confs(a[2])
+    } elif len(a) >= 3 and a[1] == "prims" {
+        prims(a[2])
+    } elif len(a) >= 2 and a[1] == "overrun" {
+        let end = guarded()
+        println("guarded")
+        println(to_string(get8(end)))
+        println("NOT guarded")
+    }
+}

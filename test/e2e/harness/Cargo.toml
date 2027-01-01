@@ -1,0 +1,13 @@
+[package]
+name = "linkharness"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-tcp-reno", "iface-max-addr-count-4", "assembler-max-segment-count-32", "proto-ipv4-fragmentation", "reassembly-buffer-size-4096"] }
+socket2 = "0.6"
+
+[profile.release]
+debug = false
+
+[workspace]

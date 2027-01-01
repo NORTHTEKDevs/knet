@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// A small server for run.py: prints where it listens and what the code is,
+// then serves until /api/quit.
+use mem
+use win
+use json
+use http
+
+@capabilities(ffi, crypto)
+fn handler(req: i64, out: i64) -> i64 {
+    let path = http_path(req)
+    if path == "/api/state" {
+        json_obj(out)
+        json_kstr(out, "status", "off")
+        json_key(out, "rows")
+        json_arr(out)
+        let mut i = 0
+        while i < 300 {
+            json_obj(out)
+            json_knum(out, "id", i)
+            json_kstr(out, "program", "browser.exe")
+            json_obj_end(out)
+            i = i + 1
+        }
+        json_arr_end(out)
+        json_obj_end(out)
+        return 200
+    }
+    if path == "/api/echo" {
+        let d = http_json(req)
+        if d == 0 { return http_fail(out, 400, "That was not JSON.") }
+        json_obj(out)
+        json_kstr(out, "method", http_method(req))
+        json_kstr(out, "query", http_query(req))
+        json_kstr(out, "text", json_text(d, json_get(d, 0, "text")))
+        json_obj_end(out)
+        json_done(d)
+        return 200
+    }
+    if path == "/api/slow" {
+        sleep(1500)
+        return 200
+    }
+    if path == "/api/boom" { throw "secret.example.org went wrong" }
+    if path == "/api/empty" { return 404 }
+    if path == "/api/newcode" {
+        json_obj(out)
+        json_kstr(out, "url", http_url(http_server_of(req)))
+        json_obj_end(out)
+        return 200
+    }
+    if path == "/api/quit" {
+        http_stop(http_server_of(req))
+        return 200
+    }
+    return http_fail(out, 404, "There is no such thing.")
+}
+
+@capabilities(ffi, net, crypto, process)
+fn main() {
+    let srv = http_open()
+    if srv == 0 { println("cannot listen")  exit(1) }
+    http_set_wake(srv, "wake-me-please-0123456789")
+    println(to_string(http_port(srv)) + " " + http_url(srv))
+    http_run(srv, handler)
+    println("stopped")
+}

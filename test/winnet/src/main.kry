@@ -1,0 +1,1157 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Tests for wintun, netcfg, guard and helper. winnet.exe <mode>:
+//   layout   sizes and offsets, to compare with the Rust program
+//   bytes    structures built here, as hex, to compare with the Rust program
+//   plan     every dry run, to be checked by check.py
+//   parser   the helper's words with hostile input
+//   real     calls that only read
+//   link     the hello between program and helper over loopback
+use mem
+use win
+use netcfg
+use wintun
+use guard
+use helper
+use service
+use stand
+use std::ffi::{open, sym, call0, call1, call3, read_i32, read_i64, write_i32, write_i64}
+
+fn check(name: str, ok: bool) { println((if ok { "ok   " } else { "FAIL " }) + name) }
+
+// --- layout ------------------------------------------------------------------
+
+fn at(s: str, v: i64) { println(s + " " + to_string(v)) }
+
+@capabilities(ffi, net)
+fn key_line(name: str, text: str) {
+    let p = mem_new(16)
+    guard_put_guid(p, text)
+    println("key " + name + " " + hex_of(p, 16))
+}
+
+@capabilities(ffi, net)
+fn layout() {
+    at("FWPM_SESSION0.size", GUARD_SESSION_SIZE)
+    at("FWPM_SESSION0.displayData.name", GUARD_SESSION_NAME)
+    at("FWPM_SESSION0.flags", GUARD_SESSION_FLAGS)
+    at("FWPM_SESSION0.txnWaitTimeoutInMSec", GUARD_SESSION_WAIT)
+    at("FWPM_PROVIDER0.size", GUARD_PROVIDER_SIZE)
+    at("FWPM_PROVIDER0.providerKey", GUARD_PROVIDER_KEY)
+    at("FWPM_PROVIDER0.displayData.name", GUARD_PROVIDER_NAME)
+    at("FWPM_SUBLAYER0.size", GUARD_SUBLAYER_SIZE)
+    at("FWPM_SUBLAYER0.subLayerKey", GUARD_SUBLAYER_KEY)
+    at("FWPM_SUBLAYER0.displayData.name", GUARD_SUBLAYER_NAME)
+    at("FWPM_SUBLAYER0.providerKey", GUARD_SUBLAYER_PROVIDER)
+    at("FWPM_SUBLAYER0.weight", GUARD_SUBLAYER_WEIGHT_AT)
+    at("FWPM_FILTER0.size", GUARD_FILTER_SIZE)
+    at("FWPM_FILTER0.displayData.name", GUARD_FILTER_NAME)
+    at("FWPM_FILTER0.flags", GUARD_FILTER_FLAGS)
+    at("FWPM_FILTER0.providerKey", GUARD_FILTER_PROVIDER)
+    at("FWPM_FILTER0.layerKey", GUARD_FILTER_LAYER)
+    at("FWPM_FILTER0.subLayerKey", GUARD_FILTER_SUBLAYER)
+    at("FWPM_FILTER0.weight", GUARD_FILTER_WEIGHT)
+    at("FWPM_FILTER0.numFilterConditions", GUARD_FILTER_COUNT)
+    at("FWPM_FILTER0.filterCondition", GUARD_FILTER_CONDS)
+    at("FWPM_FILTER0.action", GUARD_FILTER_ACTION)
+    at("FWPM_FILTER_CONDITION0.size", GUARD_COND_SIZE)
+    at("FWPM_FILTER_CONDITION0.fieldKey", GUARD_COND_FIELD)
+    at("FWPM_FILTER_CONDITION0.matchType", GUARD_COND_MATCH)
+    at("FWPM_FILTER_CONDITION0.conditionValue.type", GUARD_COND_TYPE)
+    at("FWPM_FILTER_CONDITION0.conditionValue.value", GUARD_COND_VALUE)
+    at("MIB_IPFORWARD_ROW2.size", NET_ROUTE_SIZE)
+    at("MIB_IPFORWARD_ROW2.InterfaceLuid", NET_ROUTE_LUID)
+    at("MIB_IPFORWARD_ROW2.InterfaceIndex", NET_ROUTE_INDEX)
+    at("MIB_IPFORWARD_ROW2.DestinationPrefix.Prefix", NET_ROUTE_DEST)
+    at("MIB_IPFORWARD_ROW2.DestinationPrefix.PrefixLength", NET_ROUTE_DEST_LEN)
+    at("MIB_IPFORWARD_ROW2.NextHop", NET_ROUTE_HOP)
+    at("MIB_IPFORWARD_ROW2.Metric", NET_ROUTE_METRIC)
+    at("MIB_IPFORWARD_ROW2.Protocol", NET_ROUTE_PROTOCOL)
+    at("MIB_UNICASTIPADDRESS_ROW.size", NET_ADDR_SIZE)
+    at("MIB_UNICASTIPADDRESS_ROW.Address", NET_ADDR_ADDRESS)
+    at("MIB_UNICASTIPADDRESS_ROW.InterfaceLuid", NET_ADDR_LUID)
+    at("MIB_UNICASTIPADDRESS_ROW.PrefixOrigin", NET_ADDR_PREFIX_ORIGIN)
+    at("MIB_UNICASTIPADDRESS_ROW.ValidLifetime", NET_ADDR_VALID)
+    at("MIB_UNICASTIPADDRESS_ROW.PreferredLifetime", NET_ADDR_PREFERRED)
+    at("MIB_UNICASTIPADDRESS_ROW.OnLinkPrefixLength", NET_ADDR_PREFIX_LEN)
+    at("MIB_UNICASTIPADDRESS_ROW.SkipAsSource", NET_ADDR_SKIP)
+    at("MIB_UNICASTIPADDRESS_ROW.DadState", NET_ADDR_DAD)
+    at("MIB_IPFORWARD_TABLE2.Table", NET_TABLE_FIRST)
+    at("MIB_UNICASTIPADDRESS_TABLE.Table", NET_TABLE_FIRST)
+    at("MIB_IPINTERFACE_ROW.size", NET_IF_SIZE)
+    at("MIB_IPINTERFACE_ROW.Family", NET_IF_FAMILY)
+    at("MIB_IPINTERFACE_ROW.InterfaceLuid", NET_IF_LUID)
+    at("MIB_IPINTERFACE_ROW.UseAutomaticMetric", NET_IF_AUTO_METRIC)
+    at("MIB_IPINTERFACE_ROW.DadTransmits", NET_IF_DAD_TRANSMITS)
+    at("MIB_IPINTERFACE_ROW.SitePrefixLength", NET_IF_SITE_PREFIX)
+    at("MIB_IPINTERFACE_ROW.Metric", NET_IF_METRIC)
+    at("MIB_IPINTERFACE_ROW.NlMtu", NET_IF_MTU)
+    at("MIB_IPINTERFACE_ROW.Connected", NET_IF_CONNECTED)
+    at("MIB_IF_ROW2.size", NET_ROW2_SIZE)
+    at("MIB_IF_ROW2.OperStatus", NET_ROW2_STATE)
+    at("DNS_INTERFACE_SETTINGS.size", NET_DNS_SIZE)
+    at("DNS_INTERFACE_SETTINGS.Version", NET_DNS_VERSION)
+    at("DNS_INTERFACE_SETTINGS.Flags", NET_DNS_FLAGS)
+    at("DNS_INTERFACE_SETTINGS.NameServer", NET_DNS_SERVERS)
+    at("JOBOBJECT_EXTENDED_LIMIT_INFORMATION.size", HELPER_JOB_SIZE)
+    at("JOBOBJECT_EXTENDED_LIMIT_INFORMATION.LimitFlags", HELPER_JOB_FLAGS)
+    at("STARTUPINFOW.size", HELPER_STARTUP_SIZE)
+    at("PROCESS_INFORMATION.size", HELPER_PROCESS_SIZE)
+    at("PROCESS_INFORMATION.hThread", HELPER_PROCESS_THREAD)
+    key_line("flags", guard_field(GUARD_LOOPBACK))
+    key_line("app", guard_field(GUARD_APP))
+    key_line("interface", guard_field(GUARD_ADAPTER))
+    key_line("protocol", guard_field(GUARD_PROTOCOL))
+    key_line("local_port", guard_field(GUARD_LOCAL_PORT))
+    key_line("remote_port", guard_field(GUARD_REMOTE_PORT))
+    key_line("remote_address", guard_field(GUARD_NET4))
+    key_line("connect4", guard_layer_key(0))
+    key_line("accept4", guard_layer_key(1))
+    key_line("connect6", guard_layer_key(2))
+    key_line("accept6", guard_layer_key(3))
+}
+
+// --- byte for byte -----------------------------------------------------------
+
+// The structure with its pointers zeroed, so two builds can be compared; what
+// they point to is printed after it.
+@capabilities(ffi, net)
+fn flat(p: i64, n: i64, pointers: [i64]) -> str {
+    let c = mem_new(n)
+    mem_copy(c, p, n)
+    let mut i = 0
+    while i < len(pointers) {
+        write_i64(c + pointers[i], 0)
+        i = i + 1
+    }
+    let s = hex_of(c, n)
+    free_bytes(c, n)
+    return s
+}
+
+@capabilities(ffi, net)
+fn wide_hex(p: i64) -> str {
+    let mut n = 0
+    while get8(p + n) != 0 or get8(p + n + 1) != 0 { n = n + 2 }
+    return hex_of(p, n)
+}
+
+@capabilities(ffi, net)
+fn filter_line(buf: i64) -> str {
+    let mut s = flat(buf, GUARD_FILTER_SIZE, [GUARD_FILTER_NAME, GUARD_FILTER_PROVIDER, GUARD_FILTER_CONDS])
+    s = s + " name=" + wide_hex(read_i64(buf + GUARD_FILTER_NAME))
+    s = s + " provider=" + hex_of(read_i64(buf + GUARD_FILTER_PROVIDER), 16)
+    let n = read_i32(buf + GUARD_FILTER_COUNT)
+    let mut i = 0
+    while i < n {
+        let c = read_i64(buf + GUARD_FILTER_CONDS) + i * GUARD_COND_SIZE
+        let kind = read_i32(c + GUARD_COND_TYPE)
+        let pointer = kind == 4 or kind == 12 or kind == 256 or kind == 257
+        let mut zero: [i64] = []
+        if pointer { zero = push(zero, GUARD_COND_VALUE) }
+        s = s + " cond=" + flat(c, GUARD_COND_SIZE, zero)
+        if pointer {
+            let v = read_i64(c + GUARD_COND_VALUE)
+            if kind == 4 or kind == 256 { s = s + "+" + hex_of(v, 8) }
+            elif kind == 257 { s = s + "+" + hex_of(v, 17) }
+            else { s = s + "+" + to_string(read_i32(v)) + ":" + hex_of(read_i64(v + 8), read_i32(v)) }
+        }
+        i = i + 1
+    }
+    return s
+}
+
+@capabilities(ffi, net)
+fn bytes_mode() {
+    let key = mem_new(16)
+    let sub = mem_new(16)
+    let mut i = 0
+    while i < 16 {
+        put8(key + i, 16 + i)
+        put8(sub + i, 64 + i)
+        i = i + 1
+    }
+    // a made-up app id blob: size, pointer to the bytes
+    let app = mem_new(16)
+    let id = mem_new(8)
+    put8(id, 107)
+    put8(id + 2, 110)
+    write_i64(app, 6)
+    write_i64(app + 8, id)
+
+    let buf = mem_new(256)
+    guard_session(buf)
+    println("session " + flat(buf, GUARD_SESSION_SIZE, [GUARD_SESSION_NAME]) + " name=" + wide_hex(read_i64(buf + GUARD_SESSION_NAME)))
+    guard_provider(buf, key)
+    println("provider " + flat(buf, GUARD_PROVIDER_SIZE, [GUARD_PROVIDER_NAME]) + " name=" + wide_hex(read_i64(buf + GUARD_PROVIDER_NAME)))
+    guard_sublayer(buf, sub, key)
+    println("sublayer " + flat(buf, GUARD_SUBLAYER_SIZE, [GUARD_SUBLAYER_NAME, GUARD_SUBLAYER_PROVIDER]) + " name=" + wide_hex(read_i64(buf + GUARD_SUBLAYER_NAME)) + " provider=" + hex_of(read_i64(buf + GUARD_SUBLAYER_PROVIDER), 16))
+
+    let filters = guard_filters(true, true, true, true)
+    let f = mem_new(GUARD_BUF)
+    i = 0
+    while i < len(filters) {
+        guard_filter(f, filters[i], key, sub, app, 1688849860263936)
+        println("filter " + filter_line(f))
+        i = i + 1
+    }
+    at("filters_kill", len(filters))
+    at("filters_no_kill", len(guard_filters(false, true, true, true)))
+
+    let a = mem_new(16)
+    let h = mem_new(16)
+    let row = mem_new(NET_ROUTE_SIZE)
+    let empty: [i64] = []
+    let luid = 1688849860263936
+    let dests = ["203.0.113.7", "2001:db8::7", "0.0.0.0", "::"]
+    let bits = [32, 128, 0, 0]
+    let hops = ["192.0.2.1", "fe80::1", "", ""]
+    i = 0
+    while i < 4 {
+        net_parse(dests[i], a)
+        mem_zero(h, 16)
+        if len(hops[i]) > 0 { net_parse(hops[i], h) }
+        net_route_row(row, luid, a, bits[i], h, 5)
+        println("route " + flat(row, NET_ROUTE_SIZE, empty))
+        i = i + 1
+    }
+    let ads = ["10.99.0.2", "fd6b:6e65:7400::2", "2001:db8:1:2:8d1f:22c0:4be7:90aa"]
+    let lens = [24, 64, 128]
+    i = 0
+    while i < 3 {
+        net_parse(ads[i], a)
+        net_address_row(row, luid, a, lens[i], i == 2)
+        println("address " + flat(row, NET_ADDR_SIZE, empty))
+        i = i + 1
+    }
+    let servers = ["10.99.0.1", "fd6b:6e65:7400::1", ""]
+    let s = mem_new(NET_DNS_SIZE)
+    i = 0
+    while i < 3 {
+        let w = win_wide(servers[i])
+        net_dns_struct(s, i == 1, w)
+        println("dns " + flat(s, NET_DNS_SIZE, [NET_DNS_SERVERS]) + " servers=" + wide_hex(read_i64(s + NET_DNS_SERVERS)))
+        win_wfree(w)
+        i = i + 1
+    }
+}
+
+// --- plan --------------------------------------------------------------------
+
+@capabilities(ffi, net)
+fn begin(name: str, fail_at: i64) {
+    println("== " + name)
+    net_dry_start(fail_at)
+    helper_reset()
+}
+
+@capabilities(ffi, process, net)
+fn say(line: str) -> bool {
+    println("GOT " + line)
+    return helper_handle(line)
+}
+
+// A scenario that starts with this "up" in place.
+@capabilities(ffi, process, net)
+fn begin_up(name: str, line: str) {
+    begin(name, 0)
+    say(line)
+    println("MARK up-done")
+}
+
+@capabilities(ffi, process, net)
+fn plan() {
+    let up_all = "up 203.0.113.7,2001:db8::7 443 1 1 1 0"
+    let up_open = "up 203.0.113.7 443 0 1 0 0"
+    let up_local = "up local 443 1 0 0 0"
+    let up_other = "up 198.51.100.9 8443 1 1 1 0"
+    let up_trial = "up 203.0.113.7,2001:db8::7 443 1 1 1 1"
+
+    begin_up("up-down", up_all)
+    say("down")
+
+    begin_up("up-down-no-kill-switch", up_open)
+    say("down")
+
+    let both = [up_all, up_open, up_local]
+    let mut v = 0
+    while v < 3 {
+        begin("count-" + to_string(v), 0)
+        say(both[v])
+        let total = net_dry_calls()
+        say("down")
+        let mut k = 1
+        while k <= total {
+            begin("fail-" + to_string(v) + "-at-" + to_string(k), k)
+            say(both[v])
+            k = k + 1
+        }
+        println("== total-" + to_string(v) + " " + to_string(total))
+        v = v + 1
+    }
+
+    // up while something is in place
+    begin_up("change-server", up_all)
+    say(up_other)
+    println("MARK off")
+    say("up 198.51.100.9 8443 0 1 1 0")
+    println("MARK lan")
+    say("up 198.51.100.9 8443 1 0 1 0")
+    println("MARK quic")
+    say("up 198.51.100.9 8443 1 0 0 0")
+    println("MARK local")
+    say(up_local)
+    println("MARK back")
+    say(up_all)
+    println("MARK down")
+    say("down")
+
+    begin_up("change-no-way", up_all)
+    helper_set(HELPER_FAKE_NET, 0)
+    say(up_other)
+    println("MARK ticked")
+    helper_tick(1000)
+    println("MARK network")
+    helper_set(HELPER_FAKE_NET, 2)
+    helper_tick(3000)
+    println("MARK down")
+    say("down")
+
+    begin_up("change-no-way-same-server", up_all)
+    helper_set(HELPER_FAKE_NET, 0)
+    say("up 203.0.113.7,2001:db8::7 443 0 1 1 0")
+    helper_set(HELPER_FAKE_NET, 1)
+    say("down")
+
+    // every step of a change fails once: nothing may open
+    let changes = ["up 198.51.100.9 8443 0 0 0 0", "up 198.51.100.9,2001:db8::9 8443 1 1 1 0"]
+    v = 0
+    while v < 2 {
+        begin("count-change-" + to_string(v), 0)
+        say(up_all)
+        let before = net_dry_calls()
+        say(changes[v])
+        let total = net_dry_calls() - before
+        say("down")
+        let mut k = 1
+        while k <= total {
+            begin("change-fail-" + to_string(v) + "-at-" + to_string(k), before + k)
+            say(up_all)
+            println("MARK change")
+            say(changes[v])
+            // what is in place must not reach into the next scenario
+            println("MARK cleanup")
+            say("down")
+            k = k + 1
+        }
+        println("== total-change-" + to_string(v) + " " + to_string(total))
+        v = v + 1
+    }
+
+    begin_up("local", up_local)
+    helper_tick(1000)
+    println("MARK no network")
+    helper_set(HELPER_FAKE_NET, 0)
+    helper_tick(3000)
+    println("MARK network 2")
+    helper_set(HELPER_FAKE_NET, 2)
+    helper_tick(5000)
+    println("MARK down")
+    say("down")
+
+    begin("local-no-network-at-first", 0)
+    helper_set(HELPER_FAKE_NET, 0)
+    say(up_local)
+    println("MARK network")
+    helper_set(HELPER_FAKE_NET, 1)
+    helper_tick(1000)
+    say("down")
+
+    begin("remote-no-network-at-first", 0)
+    helper_set(HELPER_FAKE_NET, 0)
+    say(up_all)
+
+    // the trial minute
+    begin_up("trial-over", up_trial)
+    check("a minute is not over after 59 s", helper_trial_check(helper_ms() + 59000) and helper_get(HELPER_DONE) != 0)
+    println("MARK over")
+    check("trial ends cleanly", helper_trial_check(helper_ms() + 61000))
+    println("MARK after")
+    say("keep")
+
+    begin_up("trial-keep", up_trial)
+    say("keep")
+    println("MARK kept")
+    check("kept stays", helper_trial_check(helper_ms() + 600000))
+    println("MARK down")
+    say("down")
+
+    begin_up("trial-down", up_trial)
+    say("down")
+
+    begin_up("trial-bye", up_trial)
+    check("bye ends during a trial", not say("bye"))
+
+    begin_up("trial-lost", up_trial)
+    println("MARK lost")
+    check("lost during a trial never keeps blocking", not helper_lost())
+
+    begin_up("trial-change", up_trial)
+    say("up 198.51.100.9 8443 1 1 1 1")
+    println("MARK over")
+    helper_trial_check(helper_ms() + 61000)
+
+    begin_up("trial-asked-when-up", up_all)
+    say(up_trial)
+    check("no trial with something in place", helper_get(HELPER_TRIAL_END) == 0)
+    say("down")
+
+    begin("trial-up-fails", 8)
+    say(up_trial)
+    check("a failed up leaves no trial", helper_get(HELPER_TRIAL_END) == 0)
+
+    begin("count-trial", 0)
+    say(up_trial)
+    let trial_calls = net_dry_calls()
+    say("down")
+    begin("trial-over-undo-fails", trial_calls + 1)
+    say(up_trial)
+    println("MARK over")
+    check("an undo that fails ends the helper", not helper_trial_check(helper_ms() + 61000))
+
+    // what a killed helper left
+    begin("leftovers", 0)
+    text_put(helper_at(HELPER_FAKE_ROUTES), 4096, "203.0.113.200 101 192.0.2.1;2001:db8::200 101 2001:db8:1::1;nonsense;1.2.3.4 x 5;")
+    text_put(helper_at(HELPER_FAKE_MADE), 4096, "101 2001:db8:1:1::99 rubbish")
+    println("MARK start")
+    helper_clean_addresses()
+    println("MARK up")
+    say(up_open)
+    println("MARK down")
+    say("down")
+
+    begin("leftovers-down", 0)
+    text_put(helper_at(HELPER_FAKE_ROUTES), 4096, "203.0.113.200 101 192.0.2.1;")
+    say("down")
+
+    begin_up("network-change", up_all)
+    println("MARK same network")
+    helper_tick(1000)
+    println("MARK network 2")
+    helper_set(HELPER_FAKE_NET, 2)
+    helper_tick(3000)
+    println("MARK no network")
+    helper_set(HELPER_FAKE_NET, 0)
+    helper_tick(5000)
+    helper_tick(7000)
+    println("MARK network 3")
+    helper_set(HELPER_FAKE_NET, 3)
+    helper_tick(9000)
+    println("MARK down")
+    say("down")
+
+    begin("pump-crash", 0)
+    say(up_all)
+    let mut now = helper_ms()
+    let mut n = 1
+    while n <= 3 {
+        println("MARK crash " + to_string(n))
+        helper_set(HELPER_FAKE_DEAD, 1)
+        helper_tick(now)
+        helper_tick(now + 500)
+        println("MARK waited " + to_string(n))
+        helper_tick(now + 6000)
+        now = now + 10000
+        n = n + 1
+    }
+    say("down")
+
+    begin("addresses", 0)
+    say("addresses 3")
+    println("MARK same network")
+    helper_tick(1000)
+    println("MARK network 2")
+    helper_set(HELPER_FAKE_NET, 2)
+    helper_tick(3000)
+    say("addresses 2")
+    say("addresses 0")
+    helper_set(HELPER_FAKE_NET, 0)
+    say("addresses 1")
+
+    begin("addresses-fail", 2)
+    say("addresses 3")
+
+    begin("lost-kill-restore", 0)
+    say(up_all)
+    say("addresses 2")
+    println("MARK lost")
+    check("lost keeps blocking", helper_lost())
+    println("MARK open")
+    check("open keeps running", not helper_answer(1))
+    println("MARK restore")
+    check("restore ends", helper_answer(2))
+
+    // the next knet calls the service that still blocks: nothing is ever lifted
+    begin("lost-kill-called", 0)
+    say(up_all)
+    println("MARK lost")
+    check("lost keeps blocking until it is called", helper_lost())
+    println("MARK waiting")
+    helper_set(HELPER_FAKE_NET, 2)
+    helper_tick(5000)
+    println("MARK bye")
+    check("one that only came to leave again", not say("bye"))
+    check("leaves what stood before it", helper_get(HELPER_LEFT) == 1 and helper_did(HELPER_D_GUARD))
+    println("MARK called")
+    say("up 198.51.100.9 8443 1 1 1 0")
+    check("after up it is the new program's", helper_get(HELPER_LEFT) == 0)
+    helper_tick(9000)
+    println("MARK down")
+    say("down")
+
+    begin("lost-kill-called-same", 0)
+    say(up_all)
+    check("lost again", helper_lost())
+    println("MARK called")
+    say(up_all)
+    println("MARK bye")
+    check("its own block goes with bye", not say("bye"))
+
+    begin("lost-kill-called-down", 0)
+    say(up_all)
+    check("lost, then restored through knet", helper_lost())
+    println("MARK down")
+    say("down")
+    check("nothing is left over", helper_get(HELPER_LEFT) == 0)
+
+    // the question of before is still on the screen when the next knet has come
+    begin("lost-kill-called-restored", 0)
+    say(up_all)
+    check("lost, and called by the next knet", helper_lost())
+    helper_set(HELPER_ANSWER, 4)
+    helper_late_answer()
+    check("stay blocked: it does", helper_get(HELPER_LEFT) == 1 and helper_get(HELPER_ANSWER) == 0)
+    println("MARK restore")
+    helper_set(HELPER_ANSWER, 2)
+    helper_late_answer()
+    check("restore: the block is gone", helper_get(HELPER_LEFT) == 0 and helper_get(HELPER_DONE) == 0)
+    println("MARK up")
+    say(up_all)
+    helper_set(HELPER_ANSWER, 2)
+    helper_late_answer()
+    check("a later answer is not about the new program's", helper_did(HELPER_D_GUARD) and helper_get(HELPER_ANSWER) == 0)
+    println("MARK bye")
+    say("bye")
+
+    // the user signed out before knet could turn itself off
+    begin("lost-signed-out", 0)
+    say(up_all)
+    helper_as_service("S-1-5-21-1-2-3-1001", "Software\\knet-test\\nothing")
+    helper_set(HELPER_SESSION, 99)
+    check("lost by a sign-out", helper_lost())
+    println("MARK waiting")
+    check("nobody is left to ask, so it ends", not helper_wait_blocked())
+
+    begin("lost-no-kill", 0)
+    say(up_open)
+    println("MARK lost")
+    check("lost without kill switch restores", not helper_lost())
+
+    begin("down-while-idle", 0)
+    say("down")
+
+    begin("bye-while-idle", 0)
+    check("bye ends when idle", not say("bye"))
+
+    begin("no-program", 0)
+    text_put(helper_at(HELPER_PROGRAM), 2048, "")
+    say(up_all)
+
+    begin("twice-and-bye", 0)
+    say(up_all)
+    println("MARK again")
+    say(up_all)
+    println("MARK bad words")
+    say("up 127.0.0.1 443 1 1 1 0")
+    say("open sesame")
+    println("MARK bye")
+    check("bye ends", not say("bye"))
+    // the watching threads of the trials above end with this
+    helper_reset()
+}
+
+// --- parser ------------------------------------------------------------------
+
+@capabilities(ffi, net)
+fn refused(line: str) -> bool {
+    let w = helper_parse(line)
+    return w.kind == "" and len(w.error) > 10 and w.error.ends_with(".")
+}
+
+@capabilities(ffi, net)
+fn parser() {
+    let w = helper_parse("up 203.0.113.7,2001:db8::7 443 1 0 1 0")
+    check("up", w.kind == "up" and len(w.servers) == 2 and w.port == 443 and w.kill and not w.lan and w.quic and not w.trial)
+    let l = helper_parse("up local 1 0 1 0 1")
+    check("up local with a trial", l.kind == "up" and len(l.servers) == 0 and not l.kill and l.lan and l.trial)
+    check("keep", helper_parse("keep").kind == "keep")
+    check("down and bye", helper_parse("down").kind == "down" and helper_parse("bye").kind == "bye")
+    let a = helper_parse("addresses 64")
+    check("addresses", a.kind == "addresses" and a.count == 64 and helper_parse("addresses 0").count == 0)
+    check("a server on the local network", helper_parse("up 192.168.1.10 1 0 0 0 0").kind == "up")
+    let bad = ["", " ", "down ", " down", "down now", "DOWN", "Down", "bye bye", "up", "up 1.2.3.4", "up 1.2.3.4 443 1 1", "up 1.2.3.4 443 1 1 1", "up  1.2.3.4 443 1 1 1 0", "up 1.2.3.4  443 1 1 1 0", "up 1.2.3.4 0 1 1 1 0", "up 1.2.3.4 65536 1 1 1 0", "up 1.2.3.4 -1 1 1 1 0", "up 1.2.3.4 +1 1 1 1 0", "up 1.2.3.4 0443 1 1 1 0", "up 1.2.3.4 443x 1 1 1 0", "up 1.2.3.4 99999999999999999999 1 1 1 0", "up 1.2.3.4 443 2 1 1 0", "up 1.2.3.4 443 1 yes 1 0", "up 1.2.3.4 443 1 1 01 0", "up example.com 443 1 1 1 0", "up 1.2.3 443 1 1 1 0", "up 1.2.3.4.5 443 1 1 1 0", "up 999.1.1.1 443 1 1 1 0", "up 1.2.3.4, 443 1 1 1 0", "up ,1.2.3.4 443 1 1 1 0", "up 127.0.0.1 443 1 1 1 0", "up 127.9.9.9 443 1 1 1 0", "up ::1 443 1 1 1 0", "up :: 443 1 1 1 0", "up ::ffff:127.0.0.1 443 1 1 1 0", "up 0.0.0.0 443 1 1 1 0", "up 224.0.0.1 443 1 1 1 0", "up 255.255.255.255 443 1 1 1 0", "up 169.254.1.1 443 1 1 1 0", "up fe80::1 443 1 1 1 0", "up ff02::1 443 1 1 1 0", "up 10.99.0.1 443 1 1 1 0", "up fd6b:6e65:7400::1 443 1 1 1 0", "up [2001:db8::1] 443 1 1 1 0", "up fe80::1%12 443 1 1 1 0", "up 1.1.1.1,2.2.2.2,3.3.3.3,4.4.4.4,5.5.5.5,6.6.6.6,7.7.7.7,8.8.8.8,9.9.9.9 443 1 1 1 0", "up 1.2.3.4;calc 443 1 1 1 0", "up C:\\evil.exe 443 1 1 1 0", "addresses", "addresses -1", "addresses 65", "addresses 1e3", "addresses 1 2", "addresses 007", "run calc.exe", "load C:\\x.dll", "down\r", "down\n", "down\tx", "dówn", "keep now", "Keep", "up 1.2.3.4 443 1 1 1", "up 1.2.3.4 443 1 1 1 2", "up 1.2.3.4 443 1 1 1 0 0", "up LOCAL 443 1 1 1 0", "up local,1.2.3.4 443 1 1 1 0", "up 1.2.3.4,local 443 1 1 1 0", "up local 0 1 1 1 0", "trial 60", "done", "state up"]
+    let mut i = 0
+    let mut through = 0
+    while i < len(bad) {
+        if not refused(bad[i]) {
+            println("FAIL accepted: " + bad[i])
+            through = through + 1
+        }
+        i = i + 1
+    }
+    check("refuses " + to_string(len(bad)) + " bad lines", through == 0)
+    check("loopback says why", helper_parse("up 127.0.0.1 443 1 1 1 0").error.starts_with("The practice server"))
+    let mut long = "up 1.2.3.4 443 1 1 1 0"
+    while len(long) < 3000 { long = long + long }
+    check("very long", refused(long))
+    // random lines must never be taken for a word out of range, nor crash it
+    let mut seed = 12345
+    let mut n = 0
+    let mut wrong = 0
+    let mut taken = 0
+    let pieces = ["up", "down", "addresses", "bye", " ", " ", " ", ",", ".", ":", "1", "0", "443", "64", "a", "f", "::", "%s", "\\", "\"", "-", "10.99.", "127.", "local", "keep", "up local 1 1 1 1 ", " 1 0 1 0"]
+    while n < 20000 {
+        let mut line = if n % 2 == 0 { "" } else { "up " }
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        let parts = (seed >> 16) % 12
+        let mut p = 0
+        while p < parts {
+            seed = (seed * 1103515245 + 12345) & 2147483647
+            line = line + pieces[(seed >> 16) % len(pieces)]
+            p = p + 1
+        }
+        let r = helper_parse(line)
+        if r.kind != "" { taken = taken + 1 }
+        if r.kind == "up" and (r.port < 1 or r.port > 65535 or len(r.servers) > 8 or (len(r.servers) == 0 and not line.starts_with("up local "))) { wrong = wrong + 1 }
+        if r.kind == "addresses" and (r.count < 0 or r.count > 64) { wrong = wrong + 1 }
+        n = n + 1
+    }
+    check("20000 random lines, " + to_string(taken) + " of them words, none out of range", wrong == 0)
+}
+
+// --- real calls that only read -----------------------------------------------
+
+// ghost: an adapter Windows knows and does not have, or "" when there is none
+@capabilities(ffi)
+fn here(present: str, ghost: str) {
+    check("an adapter that is there", net_here(present))
+    check("a name nobody has", not net_here("no such adapter") and net_luid_of("no such adapter") == 0)
+    if ghost != "" { check("one that is only registered: its name is known, it is not there", net_luid_of(ghost) != 0 and not net_here(ghost)) }
+}
+
+@capabilities(ffi, net)
+fn way_line(name: str, way: i64) {
+    println(name + " luid=" + to_string(read_i64(way + NET_WAY_LUID)) + " index=" + to_string(read_i64(way + NET_WAY_INDEX)) + " via=" + net_text(way + NET_WAY_HOP) + " from=" + net_text(way + NET_WAY_SOURCE))
+}
+
+@capabilities(ffi, process, net, fs:read)
+fn real(dll: str) {
+    check("Program Files from the known folder", win_program_files() == "C:\\Program Files")
+    check("the system folder", win_system_dir().to_lower().ends_with("\\system32"))
+    check("DLLs only from the system folder", win_dlls_only_system())
+    let a = mem_new(16)
+    let best = mem_new(NET_WAY_SIZE)
+    let table = mem_new(NET_WAY_SIZE)
+    let targets = ["1.1.1.1", "2606:4700:4700::1111"]
+    let mut i = 0
+    while i < 2 {
+        net_parse(targets[i], a)
+        let c1 = net_best_route(a, 0, best)
+        let c2 = net_real_route(a, 0, table)
+        way_line("GetBestRoute2 " + targets[i] + " code=" + to_string(c1), best)
+        way_line("route table   " + targets[i] + " code=" + to_string(c2), table)
+        check("both ways agree for " + targets[i], c1 == 0 and c2 == 0 and mem_same(best, table, NET_WAY_SIZE))
+        i = i + 1
+    }
+    net_parse("203.0.113.7", a)
+    net_real_route(a, 0, table)
+    check("skipping the interface in use gives another one or none", net_real_route(a, read_i64(table + NET_WAY_LUID), best) != 0 or read_i64(best + NET_WAY_LUID) != read_i64(table + NET_WAY_LUID))
+    net_parse("2606:4700:4700::1111", a)
+    net_real_route(a, 0, table)
+    let pre = mem_new(24)
+    let found = net_announced_prefix(0, pre)
+    println("announced prefix: " + (if found { net_text(pre + 8) + "/64 on luid " + to_string(read_i64(pre)) } else { "none" }))
+    let wifi = net_luid_of("Wi-Fi")
+    println("luid of Wi-Fi: " + to_string(wifi) + ", of knet: " + to_string(net_luid_of("knet")))
+    check("interface metric", net_interface_metric(read_i64(table + NET_WAY_LUID), true) >= 0)
+    let row = mem_new(NET_IF_SIZE)
+    check("interface row", net_interface(read_i64(table + NET_WAY_LUID), false, row) == 0 and read_i32(row + NET_IF_MTU) >= 1280)
+    println("mtu " + to_string(read_i32(row + NET_IF_MTU)) + " metric " + to_string(read_i32(row + NET_IF_METRIC)))
+    let guid = mem_new(16)
+    check("luid to guid", net_luid_guid(read_i64(table + NET_WAY_LUID), guid) == 0)
+    check("source for a direct connection", net_direct_source(a, 0, best) and not net_is_zero(best))
+    check("an address we hold is seen", net_has_address(read_i64(table + NET_WAY_LUID), best))
+    net_parse("2001:db8::99", a)
+    check("one we do not hold is not", not net_has_address(read_i64(table + NET_WAY_LUID), a))
+
+    // every function the writing code calls exists on this Windows
+    let names = ["CreateUnicastIpAddressEntry", "DeleteUnicastIpAddressEntry", "CreateIpForwardEntry2", "DeleteIpForwardEntry2", "SetIpInterfaceEntry", "SetInterfaceDnsSettings", "InitializeIpInterfaceEntry", "GetUnicastIpAddressEntry"]
+    let mut missing = 0
+    i = 0
+    while i < len(names) {
+        if net_fn("iphlpapi.dll", names[i]) == 0 { missing = missing + 1 }
+        i = i + 1
+    }
+    let wfp = ["FwpmEngineOpen0", "FwpmEngineClose0", "FwpmTransactionBegin0", "FwpmTransactionCommit0", "FwpmTransactionAbort0", "FwpmProviderAdd0", "FwpmSubLayerAdd0", "FwpmFilterAdd0", "FwpmFilterDeleteById0", "FwpmFilterCreateEnumHandle0", "FwpmFilterEnum0", "FwpmFilterDestroyEnumHandle0", "FwpmFreeMemory0", "FwpmGetAppIdFromFileName0"]
+    i = 0
+    while i < len(wfp) {
+        if net_fn("fwpuclnt.dll", wfp[i]) == 0 { missing = missing + 1 }
+        i = i + 1
+    }
+    check("all " + to_string(len(names) + len(wfp)) + " Windows functions found", missing == 0)
+
+    let exe = wintun_own_exe()
+    println("own exe: " + exe)
+    let blob = guard_app_id(exe)
+    check("app id of this program", blob != 0 and read_i32(blob) > 20)
+    if blob != 0 {
+        println("app id: " + win_narrow(read_i64(blob + 8), read_i32(blob) / 2))
+        guard_app_free(blob)
+    }
+    println("elevated: " + to_string(call1(net_fn("shell32.dll", "IsUserAnAdmin"), 0) & 4294967295))
+    // the filter engine opens without rights; adding to it must fail
+    let opened = guard_open()
+    println("guard_open without rights: " + to_string(opened))
+    check("guard refuses without rights", opened != 0 and g_get(153) == 0)
+    check("helper_main refuses without rights", helper_main("40000", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff") == 3)
+    check("helper_main refuses bad arguments", helper_main("0", "00") == 2 and helper_main("40000", "zz") == 2)
+
+    // wintun.dll: only from our folder, only with the right hash
+    let dir = wintun_folder(exe)
+    check("refuses a DLL elsewhere", not wintun_load(dll) and wintun_error() == 5)
+    check("refuses another name", not wintun_load(dir + "\\other.dll"))
+    check("refuses a relative path", not wintun_load(".\\wintun.dll") and not wintun_load("sub\\wintun.dll"))
+    if file_exists(dir + "\\wintun.dll") == 1 {
+        let ok = wintun_load(dir + "\\wintun.dll")
+        println("load from own folder: " + to_string(ok) + " error " + to_string(wintun_error()))
+        check("loads the checked DLL and finds all functions", ok)
+        check("the bare name means the same file", wintun_load("wintun.dll"))
+        check("ring size must be a power of two", wintun_start(1, 200000) == 0 and wintun_error() == 87)
+        check("creating an adapter needs rights", wintun_adapter("knet-test-no-rights") == 0)
+        println("adapter error " + to_string(wintun_error()))
+    }
+}
+
+// Names of its own, and Everyone as the boundary: we have no rights, and a real
+// helper must never hear the test.
+@capabilities(ffi, net)
+fn test_names() {
+    net_dry_start(0)
+    helper_reset()
+    g_set(150, 0)
+    text_put(helper_at(HELPER_NS_NAME), 64, "knet-test-fix-helper")
+    text_put(helper_at(HELPER_NS_SID), 64, "S-1-1-0")
+    text_put(helper_at(HELPER_SECRET), 96, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+    helper_set(HELPER_PORT, 40000)
+}
+
+// Starting the packet process and telling an older helper to leave need no
+// rights, so they run for real: this program is the "pump" and the older helper.
+@capabilities(ffi, process, net)
+fn processes(elsewhere: str) {
+    net_dry_start(0)
+    helper_reset()
+    g_set(150, 0)
+    let admin = helper_namespace("knet-test-fix-helper", text_get(helper_at(HELPER_NS_SID)))
+    println("namespace with the Administrators boundary: " + to_string(admin))
+    check("without rights, an Administrators namespace is refused (access denied)", admin == -5)
+    let all = helper_namespace("knet-test-fix-helper", "S-1-1-0")
+    check("the same code with the Everyone boundary works", all > 0)
+    net_call("kernel32.dll", "ClosePrivateNamespace", [all, 0])
+
+    // an ordinary program cannot get at names kept for administrators
+    test_names()
+    text_put(helper_at(HELPER_NS_SID), 64, "S-1-5-32-544")
+    check("up would fail when the namespace cannot be made", not helper_take_over())
+
+    test_names()
+    text_put(helper_at(HELPER_EXE), 2048, wintun_own_exe())
+    helper_set(HELPER_QUIC, 1)
+    let code = helper_pump_start()
+    check("starts its own file as pump, in a job (error " + to_string(code) + ")", code == 0)
+    sleep(300)
+    check("the pump runs", helper_pump_alive())
+    helper_pump_stop()
+    check("and is stopped", helper_get(HELPER_PUMP) == 0 and not helper_pump_alive())
+
+    let other = helper_pump_start_as("older")
+    sleep(700)
+    check("an older helper is running", not win_wait(other, 0))
+    check("it leaves when told to, and we take its place", helper_take_over())
+    check("it is gone", win_wait(other, 3000) and win_exit_code(other) == 0)
+    check("we are not asked to quit by our own call", not helper_asked_to_quit())
+    win_close(other)
+
+    program_and_helper(elsewhere)
+    trial_kills()
+    trial_kept()
+}
+
+@capabilities(ffi, process, net)
+fn helper_pump_start_as(mode: str) -> i64 {
+    return helper_start(wintun_own_exe(), win_quote(wintun_own_exe()) + " " + mode)
+}
+
+@capabilities(ffi, net)
+fn older() {
+    test_names()
+    if not helper_take_over() { exit(1) }
+    let mut waited = 0
+    while waited < 20000 and not helper_asked_to_quit() {
+        sleep(50)
+        waited = waited + 50
+    }
+    exit(if helper_asked_to_quit() { 0 } else { 2 })
+}
+
+// Becomes "the one" at once or not at all.
+@capabilities(ffi, net)
+fn taker() {
+    test_names()
+    let started = helper_ms()
+    let ok = helper_take_over()
+    exit(if ok and helper_ms() - started < 3000 { 0 } else { 1 })
+}
+
+@capabilities(ffi, net)
+fn line_from(fd: i64) -> str {
+    let buf = mem_new(4096)
+    let n = mem_new(8)
+    let line = helper_line(fd, buf, n, 5000)
+    return if len(line) > 1 { substr(line, 1, len(line)) } else { "" }
+}
+
+// The program and the helper in two different folders: the helper must find
+// the program's file, not its own.
+@capabilities(ffi, process, net)
+fn program_and_helper(elsewhere: str) {
+    let both = stand_listen()
+    let port = both % 65536
+    let child = helper_start(elsewhere, win_quote(elsewhere) + " find " + to_string(port))
+    let fd = stand_accept(both / 65536)
+    let found = line_from(fd)
+    let own = line_from(fd)
+    stand_close(fd)
+    stand_close(both / 65536)
+    println("program: " + wintun_own_exe())
+    println("helper:  " + own)
+    println("helper found the program at: " + found)
+    check("the helper in another folder finds the program's file", found == wintun_own_exe() and own != found and len(own) > 0)
+    win_wait(child, 3000)
+    win_close(child)
+}
+
+@capabilities(ffi, net)
+fn find(port: i64) {
+    let local = mem_new(16)
+    net_parse("127.0.0.1", local)
+    let fd = stand_connect(local, port)
+    helper_send(fd, helper_find_program(fd, port))
+    helper_send(fd, wintun_own_exe())
+    sleep(300)
+    stand_close(fd)
+}
+
+// A helper in a trial whose main thread never comes back: the watching thread
+// ends the process, and the job ends its packet process.
+@capabilities(ffi, process, net)
+fn hang(port: i64) {
+    test_names()
+    helper_set(HELPER_PORT, port)
+    text_put(helper_at(HELPER_EXE), 2048, wintun_own_exe())
+    helper_set(HELPER_TRIAL_SETUP, 800)
+    helper_set(HELPER_TRIAL_GRACE, 700)
+    helper_trial_start()
+    helper_pump_start()
+    let local = mem_new(16)
+    net_parse("127.0.0.1", local)
+    let fd = stand_connect(local, port)
+    helper_send(fd, to_string(call1(sym(open("kernel32.dll"), "GetProcessId"), helper_get(HELPER_PUMP)) & 4294967295))
+    // stuck for good, holding a lock the rest of the program uses
+    let lock = lock_new()
+    lock_take(lock)
+    sleep(30000)
+    exit(0)
+}
+
+@capabilities(ffi, process, net)
+fn trial_kills() {
+    let both = stand_listen()
+    let child = helper_start(wintun_own_exe(), win_quote(wintun_own_exe()) + " hang " + to_string(both % 65536))
+    let fd = stand_accept(both / 65536)
+    let pump = helper_luid_text(line_from(fd))
+    let started = helper_ms()
+    check("its pump runs", pump > 0 and win_running(pump))
+    let ended = win_wait(child, 6000)
+    let took = helper_ms() - started
+    println("the stuck helper ended after " + to_string(took) + " ms with code " + to_string(win_exit_code(child)))
+    check("a stuck helper ends itself when the trial is over", ended and win_exit_code(child) == 7 and took > 700 and took < 4000)
+    check("and its packet process goes with it", win_wait_pid(pump, 3000))
+    stand_close(fd)
+    stand_close(both / 65536)
+    if not ended { net_call("kernel32.dll", "TerminateProcess", [child, 1]) }
+    win_close(child)
+}
+
+@capabilities(ffi, process, net)
+fn trial_kept() {
+    test_names()
+    helper_set(HELPER_TRIAL_SETUP, 200)
+    helper_set(HELPER_TRIAL_GRACE, 200)
+    helper_trial_start()
+    helper_trial_stop(false)
+    sleep(900)
+    check("a kept trial is left alone", helper_get(HELPER_TRIAL_END) == 0)
+}
+
+// The note of leftovers in a real registry key of the test.
+@capabilities(ffi, net)
+fn note() {
+    test_names()
+    // HKEY_CURRENT_USER; the parent stays an ordinary key
+    helper_set(HELPER_NOTE_ROOT, 2147483649)
+    win_reg_set_text("Software\\knet-test\\helper-left", "made-by", "winnet")
+    text_put(helper_at(HELPER_NOTE_KEY), 256, "Software\\knet-test\\helper-left\\note")
+    check("nothing noted at first", helper_noted("routes") == "")
+    helper_note("routes", "203.0.113.7 101 192.0.2.1;")
+    helper_note("addresses", "101 2001:db8:1:1::10")
+    check("the note is read back", helper_noted("routes") == "203.0.113.7 101 192.0.2.1;" and helper_noted("addresses") == "101 2001:db8:1:1::10")
+    helper_note("routes", "")
+    check("and emptied", helper_noted("routes") == "")
+    check("the test key is removed", win_reg_delete_tree("Software\\knet-test\\helper-left"))
+}
+
+// --- the protected part -------------------------------------------------------
+
+@capabilities(ffi, net)
+fn flip(path: str) {
+    let w = win_wide(path)
+    // GENERIC_WRITE, OPEN_EXISTING; one byte changes at the start of the file
+    let h = net_call("kernel32.dll", "CreateFileW", [w, 1073741824, 7, 0, 3, 128, 0])
+    let b = mem_new(16)
+    put8(b, 90)
+    net_call("kernel32.dll", "WriteFile", [h, b, 1, b + 8, 0])
+    win_close(h)
+    win_wfree(w)
+    free_bytes(b, 16)
+}
+
+// base stands for Program Files. Nothing outside it is written.
+@capabilities(ffi, process, net)
+fn part(base: str, linked: str, secret: str) {
+    net_dry_start(0)
+    helper_reset()
+    helper_dry_folder(base)
+    let copy = helper_copy()
+    let own = wintun_own_exe()
+    println("copy: " + copy)
+    check("the copy is in <folder>\\knet", copy == base + "\\knet\\knet.exe")
+    check("missing at first", helper_part() == "missing")
+    println("MARK launch-missing")
+    helper_launch(40000, secret)
+    println("MARK install")
+    check("the installer works", helper_part_main("40000", secret) == 0)
+    check("then both files are there and ready", helper_part() == "ready")
+    check("no half file is left", helper_attributes(base + "\\knet\\knet.new") < 0 and helper_attributes(base + "\\knet\\wintun.new") < 0)
+    println("MARK launch-ready")
+    helper_launch(40000, secret)
+    println("MARK changed")
+    flip(copy)
+    check("a changed copy is seen", helper_part() == "other")
+    check("and replaced", helper_part_main("40000", secret) == 0 and helper_part() == "ready")
+    let running = helper_start(copy, win_quote(copy) + " wait")
+    sleep(500)
+    check("an old copy still runs", not win_wait(running, 0))
+    check("it is moved aside and replaced", helper_part_main("40000", secret) == 0 and helper_part() == "ready")
+    net_call("kernel32.dll", "TerminateProcess", [running, 0])
+    win_wait(running, 3000)
+    win_close(running)
+    check("bad arguments are refused", helper_part_main("0", secret) == 2 and helper_part_main("40000", "zz") == 2)
+
+    helper_dry_folder(linked)
+    check("a folder that is a link is seen", (helper_attributes(linked + "\\knet") & 1024) != 0)
+    check("and refused", helper_part_main("40000", secret) == 11)
+    check("nothing was written through it", helper_attributes(linked + "\\knet\\knet.exe") < 0)
+    check("own file as source", len(own) > 0)
+}
+
+// The installer with a wintun.dll that is missing or not ours.
+@capabilities(ffi, process, net)
+fn part_refuses(base: str, want: i64, secret: str) {
+    net_dry_start(0)
+    helper_reset()
+    helper_dry_folder(base)
+    let code = helper_part_main("40000", secret)
+    println("code " + to_string(code))
+    check("refused with code " + to_string(want), code == want)
+    check("nothing is put in place", helper_attributes(base + "\\knet\\knet.exe") < 0 and helper_attributes(base + "\\knet\\wintun.dll") < 0)
+}
+
+// What the helper does every two seconds, many times over: memory must stay put.
+@capabilities(ffi, net)
+fn private_kb() -> i64 {
+    let k = open("kernel32.dll")
+    let c = mem_new(80)
+    write_i32(c, 80)
+    call3(sym(k, "K32GetProcessMemoryInfo"), call0(sym(k, "GetCurrentProcess")), c, 80)
+    // PagefileUsage
+    let v = read_i64(c + 56) / 1024
+    free_bytes(c, 80)
+    return v
+}
+
+@capabilities(ffi, net)
+fn soak_round(n: i64) {
+    let a = mem_new(16)
+    let way = mem_new(NET_WAY_SIZE)
+    let pre = mem_new(24)
+    let mut i = 0
+    while i < n {
+        net_parse("1.1.1.1", a)
+        net_real_route(a, 0, way)
+        net_announced_prefix(0, pre)
+        net_has_address(read_i64(way + NET_WAY_LUID), a)
+        helper_parse("up 203.0.113.7,2001:db8::7 443 1 1 1 0")
+        helper_mac("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", net_text(a) + "x")
+        helper_send(-1, "state " + to_string(i))
+        service_called("S-1-5-21-1-2-3-1001", "Software\\knet-test\\nothing")
+        service_session_there(i % 3)
+        i = i + 1
+    }
+    free_bytes(a, 16)
+    free_bytes(way, NET_WAY_SIZE)
+    free_bytes(pre, 24)
+}
+
+@capabilities(ffi, net)
+fn soak() {
+    helper_reset()
+    soak_round(300)
+    let before = private_kb()
+    soak_round(3000)
+    let after = private_kb()
+    println("private KB before " + to_string(before) + " after " + to_string(after))
+    check("3000 ticks' worth of reads do not grow memory", after - before < 1500)
+}
+
+// A damaged copy next to the program must not be loaded.
+@capabilities(ffi, net)
+fn bad_dll() {
+    let path = wintun_folder(wintun_own_exe()) + "\\wintun.dll"
+    check("refuses a changed DLL", not wintun_load(path) and wintun_error() == 577)
+}
+
+// --- the hello ---------------------------------------------------------------
+
+@capabilities(ffi, net)
+fn program_side(l: i64, right: bool, result: i64) {
+    let secret = if right { "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" } else { "ff112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" }
+    let fd = stand_accept(l)
+    // as the program does it: what follows the proof stays in the same buffer
+    let buf = mem_new(4096)
+    let n = mem_new(8)
+    let ok = helper_welcome(fd, secret, "", buf, n)
+    write_i64(result + 8, if ok { 1 } else { 0 })
+    if ok {
+        helper_send(fd, "down")
+        write_i64(result + 16, if helper_line(fd, buf, n, 3000) == "Lstate off x" { 1 } else { 0 })
+    }
+    stand_close(fd)
+    write_i64(result, 1)
+}
+
+@capabilities(ffi, net)
+fn hello(right: bool) {
+    let both = stand_listen()
+    let result = mem_new(24)
+    spawn program_side(both / 65536, right, result)
+    let local = mem_new(16)
+    net_parse("127.0.0.1", local)
+    let fd = stand_connect(local, both % 65536)
+    let buf = mem_new(4096)
+    let n = mem_new(8)
+    let ok = helper_greet(fd, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", buf, n)
+    let mut got = false
+    if ok {
+        got = helper_line(fd, buf, n, 3000) == "Ldown"
+        helper_send(fd, "state off x")
+    }
+    stand_close(fd)
+    let mut waited = 0
+    while read_i64(result) == 0 and waited < 8000 {
+        sleep(20)
+        waited = waited + 20
+    }
+    if right {
+        check("hello both ways, then a word each way", ok and got and read_i64(result + 8) == 1 and read_i64(result + 16) == 1)
+    } else {
+        check("a program without the secret is refused by both", read_i64(result) == 1 and not ok and read_i64(result + 8) == 0)
+    }
+}
+
+// Words and events in any order (walk.py), "@..." what happens around the helper.
+@capabilities(ffi, process, net)
+fn walk(a: [str]) {
+    begin("walk", parse_int(a[2]))
+    let mut now = helper_ms()
+    let mut i = 3
+    while i < len(a) {
+        let w = a[i]
+        if w.starts_with("@") {
+            println("MARK " + w)
+            if w.starts_with("@net ") { helper_set(HELPER_FAKE_NET, parse_int(substr(w, 5, len(w))))  now = now + 2000  helper_tick(now) }
+            elif w == "@tick" { now = now + 12000  helper_tick(now) }
+            elif w == "@dead" { helper_set(HELPER_FAKE_DEAD, 1)  helper_tick(now)  now = now + 500  helper_tick(now) }
+            elif w == "@trialover" { helper_trial_check(helper_ms() + 61000) }
+            elif w == "@lost" { if helper_lost() { println("MARK lost-blocking") } else { println("MARK lost-restored") } }
+        } else {
+            say(w)
+        }
+        i = i + 1
+    }
+    println("MARK end")
+    helper_reset()
+}
+
+@capabilities(ffi, net, process, fs:read)
+fn main() {
+    let a = args()
+    let mode = if len(a) > 1 { a[1] } else { "" }
+    if mode == "walk" { walk(a) }
+    elif mode == "layout" { layout() }
+    elif mode == "bytes" { bytes_mode() }
+    elif mode == "plan" { plan() }
+    elif mode == "parser" { parser() }
+    elif mode == "real" { real(if len(a) > 2 { a[2] } else { "C:\\x\\wintun.dll" }) }
+    elif mode == "here" { here(a[2], if len(a) > 3 { a[3] } else { "" }) }
+    elif mode == "bad-dll" { bad_dll() }
+    elif mode == "processes" { processes(if len(a) > 2 { a[2] } else { "" }) }
+    elif mode == "taker" { taker() }
+    elif mode == "find" { find(helper_number(a[2], 65535)) }
+    elif mode == "hang" { hang(helper_number(a[2], 65535)) }
+    elif mode == "note" { note() }
+    elif mode == "wait" { sleep(20000) }
+    elif mode == "part" { part(a[2], a[3], "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff") }
+    elif mode == "part-refuses" { part_refuses(a[2], helper_number(a[3], 99), "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff") }
+    elif mode == "soak" { soak() }
+    elif mode == "older" { older() }
+    elif mode == "pump" {
+        println("args " + to_string(len(a)))
+        sleep(20000)
+    }
+    elif mode == "link" {
+        hello(true)
+        hello(false)
+    }
+    else { println("modes: layout bytes plan parser real bad-dll link") }
+}

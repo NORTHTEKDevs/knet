@@ -1,0 +1,578 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The window's page as a tree of elements and words. A view builds a fresh tree
+// every time; what has to last (the keyboard's place, scrolling, typing, a switch
+// on its way) is kept elsewhere under a node's identity, N_KEY, which stays the
+// same from one drawing to the next.
+//
+// One thread only: the window's. Nodes live in a room (ar_*) that is given back
+// all at once, so nothing here is freed one by one.
+use mem
+use json
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+}
+
+// --- a room ------------------------------------------------------------------
+// Block in use, bytes used in it, first block. A block: the next one, its size.
+let AR_BLOCK = 262144
+
+@capabilities(ffi)
+fn ar_new() -> i64 {
+    let a = mem_new(32)
+    let b = alloc(AR_BLOCK)
+    write_i64(b, 0)
+    write_i64(b + 8, AR_BLOCK)
+    write_i64(a, b)
+    write_i64(a + 8, 16)
+    write_i64(a + 16, b)
+    return a
+}
+
+// n zeroed bytes.
+@capabilities(ffi)
+fn ar_take(a: i64, n: i64) -> i64 {
+    let need = (n + 7) / 8 * 8
+    let mut b = read_i64(a)
+    let mut used = read_i64(a + 8)
+    while used + need > read_i64(b + 8) {
+        let mut next = read_i64(b)
+        if next == 0 or need + 16 > read_i64(next + 8) {
+            let size = max(AR_BLOCK, need + 16)
+            let fresh = alloc(size)
+            write_i64(fresh, next)
+            write_i64(fresh + 8, size)
+            write_i64(b, fresh)
+            next = fresh
+        }
+        b = next
+        used = 16
+        write_i64(a, b)
+    }
+    write_i64(a + 8, used + need)
+    kryos_mem_zero(b + used, need)
+    return b + used
+}
+
+// Everything taken so far is free again; the blocks stay.
+@capabilities(ffi)
+fn ar_reset(a: i64) {
+    write_i64(a, read_i64(a + 16))
+    write_i64(a + 8, 16)
+}
+
+@capabilities(ffi)
+fn ar_free(a: i64) {
+    let mut b = read_i64(a + 16)
+    while b != 0 {
+        let next = read_i64(b)
+        free_bytes(b, read_i64(b + 8))
+        b = next
+    }
+    free_bytes(a, 32)
+}
+
+@capabilities(ffi)
+fn ar_text(a: i64, p: i64, n: i64) -> i64 {
+    let to = ar_take(a, n + 1)
+    kryos_mem_copy(to, p, n)
+    return to
+}
+
+// --- names as numbers ----------------------------------------------------------
+// Tags, classes and attribute names. Never given back: there are a few hundred.
+// 8192 places by hash (address of an entry), then 8192 by number. Entry: address,
+// length, number.
+let DN: i64 = mem_new(131088)
+let DN_COUNT = 131072
+
+@capabilities(ffi)
+fn d_hash(p: i64, n: i64) -> i64 {
+    let mut h = 2166136261
+    let mut i = 0
+    while i < n {
+        h = ((h ^ (ptr_byte_at(p, i) & 255)) * 16777619) & 4294967295
+        i = i + 1
+    }
+    return h
+}
+
+@capabilities(ffi)
+fn d_id_at(p: i64, n: i64) -> i64 {
+    let mut at = d_hash(p, n) & 8191
+    loop {
+        let e = read_i64(DN + at * 8)
+        if e == 0 { break }
+        if read_i64(e + 8) == n and mem_same(read_i64(e), p, n) { return read_i64(e + 16) }
+        at = (at + 1) & 8191
+    }
+    let id = read_i64(DN + DN_COUNT) + 1
+    if id > 8000 { throw "Too many names on the page." }
+    write_i64(DN + DN_COUNT, id)
+    let e = mem_new(24)
+    let keep = mem_new(n + 1)
+    kryos_mem_copy(keep, p, n)
+    write_i64(e, keep)
+    write_i64(e + 8, n)
+    write_i64(e + 16, id)
+    write_i64(DN + at * 8, e)
+    write_i64(DN + 65536 + id * 8, e)
+    return id
+}
+
+@capabilities(ffi)
+fn d_id(s: str) -> i64 { return d_id_at(str_to_ptr(s), len(s)) }
+
+@capabilities(ffi)
+fn d_name(id: i64) -> str {
+    let e = if id > 0 { read_i64(DN + 65536 + id * 8) } else { 0 }
+    return if e == 0 { "" } else { buf_to_str(read_i64(e), read_i64(e + 8)) }
+}
+
+// --- nodes -----------------------------------------------------------------------
+let N_KIND = 0        // 1 element, 2 words, 3 a bundle (only while building)
+let N_TAG = 8
+let N_PARENT = 16
+let N_FIRST = 24
+let N_LAST = 32
+let N_NEXT = 40
+let N_PREV = 48
+let N_CLASSES = 56    // how many, then their numbers
+let N_ATTRS = 64      // next, name, value address, value length
+let N_TEXT = 72       // of words
+let N_TEXT_N = 80
+let N_KEY = 88        // the same thing in the next drawing has the same number here
+let N_FLAGS = 96      // 1 hover, 2 has the keyboard and shows it, 4 has it, 8 it is inside, 16 pressed
+let N_INLINE = 104    // own style from the view: next, name, value address, value length
+let N_NEW = 112       // 1: was not there in the last drawing
+let N_STYLE = 120     // look.kry: the computed style
+let N_LAY = 128       // lay.kry: from here to 384 its own fields, and the two behind N_NOW
+let N_NOW = 384       // pane.kry: what lasts of it from one drawing to the next (R_.. in draw.kry), 0: nothing
+let N_SIZE = 408
+
+// The room new nodes come from, and what is drawn now.
+let DOC: i64 = doc_new()
+
+@capabilities(ffi)
+fn doc_new() -> i64 {
+    let d = mem_new(64)
+    write_i64(d, ar_new())
+    write_i64(d + 8, ar_new())
+    write_i64(d + 16, ar_new())
+    return d
+}
+
+// Starts a new drawing: from now on nodes come from another room. The tree drawn before
+// and the one before that stay readable: whoever holds a node of it may still look.
+@capabilities(ffi)
+fn doc_begin() {
+    let last = read_i64(DOC + 16)
+    write_i64(DOC + 16, read_i64(DOC + 8))
+    write_i64(DOC + 8, read_i64(DOC))
+    write_i64(DOC, last)
+    ar_reset(last)
+}
+
+// The new drawing is not wanted: the one before is the drawing again.
+@capabilities(ffi)
+fn doc_back() {
+    let new = read_i64(DOC)
+    write_i64(DOC, read_i64(DOC + 8))
+    write_i64(DOC + 8, read_i64(DOC + 16))
+    write_i64(DOC + 16, new)
+}
+
+@capabilities(ffi)
+fn doc_room() -> i64 { return read_i64(DOC) }
+
+// An attribute that is not there: el("button", ["disabled", flag(p == "gone")], ...)
+let NOT = "(no such attribute)"
+
+fn flag(yes: bool) -> str { return if yes { "" } else { NOT } }
+fn opt(yes: bool, value: str) -> str { return if yes { value } else { NOT } }
+
+@capabilities(ffi)
+fn d_link(parent: i64, kid: i64) {
+    let last = read_i64(parent + N_LAST)
+    write_i64(kid + N_PARENT, parent)
+    write_i64(kid + N_PREV, last)
+    write_i64(kid + N_NEXT, 0)
+    if last == 0 { write_i64(parent + N_FIRST, kid) } else { write_i64(last + N_NEXT, kid) }
+    write_i64(parent + N_LAST, kid)
+}
+
+// 0 is nothing; a bundle hands over what it holds.
+@capabilities(ffi)
+fn d_add(parent: i64, kid: i64) {
+    if kid == 0 { return }
+    if read_i64(kid + N_KIND) != 3 {
+        d_link(parent, kid)
+        return
+    }
+    let mut c = read_i64(kid + N_FIRST)
+    while c != 0 {
+        let next = read_i64(c + N_NEXT)
+        d_link(parent, c)
+        c = next
+    }
+}
+
+@capabilities(ffi)
+fn d_new(kind: i64) -> i64 {
+    let n = ar_take(read_i64(DOC), N_SIZE)
+    write_i64(n, kind)
+    return n
+}
+
+// More classes, in words: "wide on".
+@capabilities(ffi)
+fn d_classes_at(n: i64, p: i64, size: i64, gap: i64) {
+    let had = read_i64(n + N_CLASSES)
+    let old = if had == 0 { 0 } else { read_i64(had) }
+    let mut more = 1
+    let mut i = 0
+    while i < size {
+        if ptr_byte_at(p, i) == gap { more = more + 1 }
+        i = i + 1
+    }
+    let list = ar_take(read_i64(DOC), (old + more + 1) * 8)
+    let mut count = old
+    if old > 0 { kryos_mem_copy(list + 8, had + 8, old * 8) }
+    let mut from = 0
+    i = 0
+    while i <= size {
+        if i == size or ptr_byte_at(p, i) == gap {
+            if i > from {
+                count = count + 1
+                write_i64(list + count * 8, d_id_at(p + from, i - from))
+            }
+            from = i + 1
+        }
+        i = i + 1
+    }
+    write_i64(list, count)
+    write_i64(n + N_CLASSES, list)
+}
+
+// "button.btn.pri"; without a tag it is a div.
+@capabilities(ffi)
+fn d_head(n: i64, tag: str) {
+    let p = str_to_ptr(tag)
+    let size = len(tag)
+    let mut cut = 0
+    while cut < size and ptr_byte_at(p, cut) != 46 { cut = cut + 1 }
+    write_i64(n + N_TAG, if cut == 0 { d_id("div") } else { d_id_at(p, cut) })
+    if cut + 1 < size { d_classes_at(n, p + cut + 1, size - cut - 1, 46) }
+}
+
+@capabilities(ffi)
+fn d_attr_find(n: i64, name: i64) -> i64 {
+    let mut a = read_i64(n + N_ATTRS)
+    while a != 0 and read_i64(a + 8) != name { a = read_i64(a) }
+    return a
+}
+
+@capabilities(ffi)
+fn d_attr_put(n: i64, slot: i64, name: i64, value: str) {
+    let room = read_i64(DOC)
+    let mut a = read_i64(n + slot)
+    let mut last = 0
+    while a != 0 and read_i64(a + 8) != name {
+        last = a
+        a = read_i64(a)
+    }
+    if a == 0 {
+        a = ar_take(room, 32)
+        write_i64(a + 8, name)
+        if last == 0 { write_i64(n + slot, a) } else { write_i64(last, a) }
+    }
+    write_i64(a + 16, ar_text(room, str_to_ptr(value), len(value)))
+    write_i64(a + 24, len(value))
+}
+
+// Sets an attribute and gives the node back. "class" adds to the classes.
+@capabilities(ffi)
+fn put(n: i64, name: str, value: str) -> i64 {
+    if n == 0 or value == NOT { return n }
+    if name == "class" { d_classes_at(n, str_to_ptr(value), len(value), 32) }
+    else { d_attr_put(n, N_ATTRS, d_id(name), value) }
+    return n
+}
+
+// One line of the element's own style: css(n, "width", "120px").
+@capabilities(ffi)
+fn css(n: i64, name: str, value: str) -> i64 {
+    if n != 0 and value != NOT { d_attr_put(n, N_INLINE, d_id(name), value) }
+    return n
+}
+
+// An element: el("div.card.wide", ["role", "group", "aria-label", name], [kids]).
+@capabilities(ffi)
+fn el(tag: str, attrs: [str], kids: [i64]) -> i64 {
+    let n = d_new(1)
+    d_head(n, tag)
+    let c = len(attrs)
+    let mut i = 0
+    while i + 1 < c {
+        put(n, attrs[i], attrs[i + 1])
+        i = i + 2
+    }
+    for k in kids { d_add(n, k) }
+    return n
+}
+
+// Several nodes where one is expected.
+@capabilities(ffi)
+fn bundle(kids: [i64]) -> i64 {
+    let n = d_new(3)
+    for k in kids { d_add(n, k) }
+    return n
+}
+
+// Words. Names come from outside, so the marks that reorder letters are left out:
+// U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069.
+@capabilities(ffi)
+fn say(text: str) -> i64 {
+    let size = len(text)
+    if size == 0 { return 0 }
+    let n = d_new(2)
+    let p = str_to_ptr(text)
+    let to = ar_take(read_i64(DOC), size + 1)
+    let mut o = 0
+    let mut i = 0
+    while i < size {
+        let c = ptr_byte_at(p, i) & 255
+        if c == 226 and i + 2 < size {
+            let v = ((ptr_byte_at(p, i + 1) & 63) << 6) | (ptr_byte_at(p, i + 2) & 63)
+            if v == 14 or v == 15 or (v >= 42 and v <= 46) or (v >= 102 and v <= 105) {
+                i = i + 3
+                continue
+            }
+        }
+        ptr_set_byte(to, o, c)
+        o = o + 1
+        i = i + 1
+    }
+    if o == 0 { return 0 }
+    write_i64(n + N_TEXT, to)
+    write_i64(n + N_TEXT_N, o)
+    return n
+}
+
+// --- reading -----------------------------------------------------------------------
+@capabilities(ffi)
+fn d_first(n: i64) -> i64 { return if n == 0 { 0 } else { read_i64(n + N_FIRST) } }
+@capabilities(ffi)
+fn d_next(n: i64) -> i64 { return if n == 0 { 0 } else { read_i64(n + N_NEXT) } }
+@capabilities(ffi)
+fn d_parent(n: i64) -> i64 { return if n == 0 { 0 } else { read_i64(n + N_PARENT) } }
+@capabilities(ffi)
+fn d_kind(n: i64) -> i64 { return if n == 0 { 0 } else { read_i64(n) } }
+
+// The node after n in reading order, without leaving `top`.
+@capabilities(ffi)
+fn d_after(n: i64, top: i64) -> i64 {
+    if read_i64(n + N_FIRST) != 0 { return read_i64(n + N_FIRST) }
+    return d_past(n, top)
+}
+
+// The same, but not into n.
+@capabilities(ffi)
+fn d_past(n: i64, top: i64) -> i64 {
+    let mut at = n
+    while at != 0 and at != top {
+        if read_i64(at + N_NEXT) != 0 { return read_i64(at + N_NEXT) }
+        at = read_i64(at + N_PARENT)
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn d_tag(n: i64) -> str { return if n == 0 { "" } else { d_name(read_i64(n + N_TAG)) } }
+
+@capabilities(ffi)
+fn d_is(n: i64, tag: str) -> bool { return n != 0 and read_i64(n) == 1 and read_i64(n + N_TAG) == d_id(tag) }
+
+@capabilities(ffi)
+fn d_has_id(n: i64, id: i64) -> bool {
+    let list = read_i64(n + N_CLASSES)
+    if list == 0 { return false }
+    let mut i = read_i64(list)
+    while i > 0 {
+        if read_i64(list + i * 8) == id { return true }
+        i = i - 1
+    }
+    return false
+}
+
+@capabilities(ffi)
+fn d_has(n: i64, class: str) -> bool { return n != 0 and d_has_id(n, d_id(class)) }
+
+// "" when it is not there; d_there tells the two apart.
+@capabilities(ffi)
+fn d_get(n: i64, name: str) -> str {
+    let a = if n == 0 { 0 } else { d_attr_find(n, d_id(name)) }
+    return if a == 0 { "" } else { buf_to_str(read_i64(a + 16), read_i64(a + 24)) }
+}
+
+@capabilities(ffi)
+fn d_there(n: i64, name: str) -> bool { return n != 0 and d_attr_find(n, d_id(name)) != 0 }
+
+// All its words together.
+@capabilities(ffi)
+fn d_words(n: i64) -> str {
+    if n == 0 { return "" }
+    if read_i64(n) == 2 { return buf_to_str(read_i64(n + N_TEXT), read_i64(n + N_TEXT_N)) }
+    let mut out = ""
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        out = out + d_words(c)
+        c = read_i64(c + N_NEXT)
+    }
+    return out
+}
+
+// n or the nearest one around it with this attribute; 0 when there is none.
+@capabilities(ffi)
+fn d_near(n: i64, name: str) -> i64 {
+    let id = d_id(name)
+    let mut at = n
+    while at != 0 {
+        if read_i64(at) == 1 and d_attr_find(at, id) != 0 { return at }
+        at = read_i64(at + N_PARENT)
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn d_near_class(n: i64, class: str) -> i64 {
+    let id = d_id(class)
+    let mut at = n
+    while at != 0 {
+        if read_i64(at) == 1 and d_has_id(at, id) { return at }
+        at = read_i64(at + N_PARENT)
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn d_inside(n: i64, top: i64) -> bool {
+    let mut at = n
+    while at != 0 {
+        if at == top { return true }
+        at = read_i64(at + N_PARENT)
+    }
+    return false
+}
+
+// The first one below top whose attribute has this value; `past` goes on after an earlier one.
+@capabilities(ffi)
+fn d_find(top: i64, name: str, value: str, past: i64) -> i64 {
+    if top == 0 { return 0 }
+    let id = d_id(name)
+    let p = str_to_ptr(value)
+    let size = len(value)
+    let mut n = if past == 0 { top } else { d_after(past, top) }
+    while n != 0 {
+        if read_i64(n) == 1 {
+            let a = d_attr_find(n, id)
+            if a != 0 and read_i64(a + 24) == size and mem_same(read_i64(a + 16), p, size) { return n }
+        }
+        n = d_after(n, top)
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn d_find_class(top: i64, class: str, past: i64) -> i64 {
+    if top == 0 { return 0 }
+    let id = d_id(class)
+    let mut n = if past == 0 { top } else { d_after(past, top) }
+    while n != 0 {
+        if read_i64(n) == 1 and d_has_id(n, id) { return n }
+        n = d_after(n, top)
+    }
+    return 0
+}
+
+// --- the same thing in the next drawing -----------------------------------------------
+@capabilities(ffi)
+fn d_mix(key: i64, h: i64) -> i64 {
+    let a = ((key >> 30) * 1000003 + h) % 1073741789
+    let b = ((key & 1073741823) * 998244353 % 1073741827 + (h * 31) % 1073741827) % 1073741827
+    return (a << 30) | b
+}
+
+// Gives every node below n its identity: by its data-k among its brothers, without
+// one by its tag and place.
+@capabilities(ffi)
+fn d_identify(n: i64, key: i64) {
+    write_i64(n + N_KEY, key)
+    let name = d_id("data-k")
+    let mut at = 0
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        let a = if read_i64(c) == 1 { d_attr_find(c, name) } else { 0 }
+        let h = if a != 0 { d_hash(read_i64(a + 16), read_i64(a + 24)) + 4294967296 } else { read_i64(c + N_TAG) * 65536 + at }
+        d_identify(c, d_mix(key, h))
+        at = at + 1
+        c = read_i64(c + N_NEXT)
+    }
+}
+
+// --- as text, for the tests ---------------------------------------------------------------
+// {"t": tag, "a": {attributes}, "c": [kids]}, words as a string. The classes are the
+// attribute "class", the element's own style "style": "width: 3px; left: 4px".
+@capabilities(ffi)
+fn d_write(w: i64, n: i64) {
+    if read_i64(n) == 2 {
+        json_str(w, d_words(n))
+        return
+    }
+    json_obj(w)
+    json_kstr(w, "t", d_tag(n))
+    json_key(w, "a")
+    json_obj(w)
+    let list = read_i64(n + N_CLASSES)
+    if list != 0 {
+        let mut all = ""
+        let mut i = 1
+        while i <= read_i64(list) {
+            all = all + (if i > 1 { " " } else { "" }) + d_name(read_i64(list + i * 8))
+            i = i + 1
+        }
+        json_kstr(w, "class", all)
+    }
+    let mut a = read_i64(n + N_ATTRS)
+    while a != 0 {
+        json_kstr(w, d_name(read_i64(a + 8)), buf_to_str(read_i64(a + 16), read_i64(a + 24)))
+        a = read_i64(a)
+    }
+    let mut own = ""
+    a = read_i64(n + N_INLINE)
+    while a != 0 {
+        own = own + (if own == "" { "" } else { "; " }) + d_name(read_i64(a + 8)) + ": " + buf_to_str(read_i64(a + 16), read_i64(a + 24))
+        a = read_i64(a)
+    }
+    if own != "" { json_kstr(w, "style", own) }
+    json_obj_end(w)
+    json_key(w, "c")
+    json_arr(w)
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        d_write(w, c)
+        c = read_i64(c + N_NEXT)
+    }
+    json_arr_end(w)
+    json_obj_end(w)
+}
+
+@capabilities(ffi)
+fn d_dump(n: i64) -> str {
+    let w = json_new()
+    d_write(w, n)
+    return json_take(w)
+}

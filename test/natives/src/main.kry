@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Every runtime function knet adds, declared once and checked once.
+use mem
+use std::ffi::{open, sym, call1, call4, cstr, read_i64, write_i64}
+
+extern {
+    // memory
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+    fn kryos_mem_add64(p: i64, v: i64) -> i64
+    fn kryos_mem_cas64(p: i64, expect: i64, value: i64) -> i64
+    fn kryos_inet_sum(p: i64, n: i64, start: i64) -> i64
+    // calling Windows
+    fn kryos_ffi_calln(f: i64, argv: i64, argc: i64) -> i64
+    fn kryos_ffi_last_error() -> i64
+    // addresses and secrets
+    fn kryos_net_parse_ip(text: i64, len: i64, out: i64) -> i64
+    fn kryos_net_ip_text(addr: i64, out: i64, room: i64) -> i64
+    fn kryos_hmac_sha256_raw(key: i64, key_len: i64, data: i64, data_len: i64, out: i64) -> i64
+    fn kryos_net_resolve(host: i64, host_len: i64, out: i64, max: i64) -> i64
+    // TCP
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_listen_addr(addr: i64, port: i64, backlog: i64) -> i64
+    fn kryos_tcp_names(fd: i64, local: i64, peer: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_finish(fd: i64) -> i64
+    fn kryos_tcp_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    // TLS
+    fn kryos_tls_identity(dir: i64, dir_len: i64) -> i64
+    fn kryos_tls_fingerprint(cert_path: i64, len: i64, out: i64) -> i64
+    fn kryos_tls_connect_pin(addr: i64, port: i64, pin: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tls_wrap(tcp_fd: i64, host: i64, host_len: i64, limit_ms: i64) -> i64
+    fn kryos_tls_accept_within(tcp_fd: i64, cfg: i64, limit_ms: i64) -> i64
+    fn kryos_tls_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tls_finish(fd: i64) -> i64
+    fn kryos_tls_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    // UDP
+    fn kryos_udp_open(addr: i64, port: i64) -> i64
+    fn kryos_udp_send(fd: i64, addr: i64, port: i64, data: i64, len: i64) -> i64
+    fn kryos_udp_recv(fd: i64, buf: i64, room: i64, from: i64, ms: i64) -> i64
+    fn kryos_udp_close(fd: i64) -> i64
+    // hidden window for Windows messages
+    fn kryos_msgwin_open(title: i64, len: i64) -> i64
+    fn kryos_msgwin_next(hwnd: i64, out: i64, ms: i64) -> i64
+    // existing ones used together with the new ones
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tls_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tls_close(fd: i64) -> i32
+}
+
+@capabilities(ffi)
+fn check(ok: bool, what: str) {
+    if ok { println("ok   " + what) } else {
+        println("FAIL " + what)
+        g_add(0, 1)
+    }
+}
+
+@capabilities(ffi)
+fn test_memory() {
+    let a = mem_new(64)
+    let b = mem_new(64)
+    put32(a, 305419896)
+    check(kryos_mem_copy(b, a, 4) == 4 and get32(b) == 305419896, "mem_copy")
+    check(kryos_mem_zero(b, 4) == 4 and get32(b) == 0, "mem_zero")
+    check(kryos_mem_add64(b, 5) == 0 and kryos_mem_add64(b, 2) == 5, "mem_add64")
+    check(kryos_mem_cas64(b, 1, 9) == 0 and kryos_mem_cas64(b, 7, 9) == 1, "mem_cas64")
+    // words 0x1234, 0x5678 and the odd byte 0x9a as a high byte
+    put32(a, 305419896)
+    put8(a + 4, 154)
+    check(kryos_inet_sum(a, 5, 0) == 4660 + 22136 + 39424 - 65535, "inet_sum")
+    free_bytes(a, 64)
+    free_bytes(b, 64)
+}
+
+@capabilities(ffi)
+fn test_windows() {
+    let k = open("kernel32.dll")
+    let argv = mem_new(128)
+    // MulDiv(6, 7, 2)
+    g_set(1, 0)
+    let muldiv = sym(k, "MulDiv")
+    write_i64(argv, 6)
+    write_i64(argv + 8, 7)
+    write_i64(argv + 16, 2)
+    check((kryos_ffi_calln(muldiv, argv, 3) & 4294967295) == 21, "ffi_calln")
+    // CloseHandle(12345) fails with ERROR_INVALID_HANDLE (6)
+    let r = call1(sym(k, "CloseHandle"), 12345)
+    check(r == 0 and kryos_ffi_last_error() == 6, "ffi_last_error")
+    free_bytes(argv, 128)
+}
+
+@capabilities(ffi)
+fn test_addresses() {
+    let text = "[2001:DB8:0:0::1]"
+    let addr = mem_new(16)
+    let out = mem_new(64)
+    check(kryos_net_parse_ip(str_to_ptr(text), len(text), addr) == 1, "net_parse_ip")
+    let n = kryos_net_ip_text(addr, out, 64)
+    check(buf_to_str(out, n) == "2001:db8::1", "net_ip_text")
+    let key = "Jefe"
+    let data = "what do ya want for nothing?"
+    let ok = kryos_hmac_sha256_raw(str_to_ptr(key), len(key), str_to_ptr(data), len(data), out)
+    check(ok == 1 and hex_of(out, 4) == "5bdcc146", "hmac_sha256_raw")
+    free_bytes(addr, 16)
+    free_bytes(out, 64)
+}
+
+// 127.0.0.1 or another address as 16 bytes. Free with free_bytes(p, 16).
+@capabilities(ffi)
+fn address(text: str) -> i64 {
+    let p = mem_new(16)
+    let t = text + ""
+    if kryos_net_parse_ip(cstr(t), len(t), p) != 1 { println("bad address " + text) }
+    return p
+}
+
+@capabilities(ffi, net)
+fn test_resolve() {
+    let name = "local" + "host"
+    let out = mem_new(16 * 8)
+    let n = kryos_net_resolve(cstr(name), len(name), out, 8)
+    check(n >= 1, "net_resolve")
+    free_bytes(out, 16 * 8)
+}
+
+@capabilities(ffi, net)
+fn test_tcp() {
+    let lo = address("127.0.0.1")
+    let local = mem_new(16)
+    let peer = mem_new(16)
+    let buf = mem_new(64)
+    // address pointer 0: every address, both families; port 0: any free one
+    let l = kryos_tcp_listen_addr(0, 0, 16)
+    check(l > 0, "tcp_listen_addr")
+    let port = kryos_tcp_names(l, local, peer) / 65536
+    let c = kryos_tcp_connect_addr(lo, port, lo, 3000)
+    let s = tcp_accept(l)
+    check(c > 0 and s > 0, "tcp_connect_addr from a chosen source")
+    let names = kryos_tcp_names(s, local, peer)
+    let n = kryos_net_ip_text(peer, buf, 64)
+    // IPv4 on the dual-stack listener is the mapped form, which prints as IPv4
+    check(names / 65536 == port and buf_to_str(buf, n) == "127.0.0.1" and get8(peer + 10) == 255, "tcp_names")
+    check(kryos_tcp_recv_within(s, buf, 64, 100) == -2, "tcp_recv_within times out")
+    check(kryos_tcp_tune(c, 5000, 30) == 0, "tcp_tune")
+    let hello = "hel" + "lo"
+    check(kryos_tcp_send(c, cstr(hello), 5) == 5 and kryos_tcp_finish(c) == 0, "tcp_finish")
+    check(kryos_tcp_recv_within(s, buf, 64, 2000) == 5 and kryos_tcp_recv_within(s, buf, 64, 2000) == 0, "half-close: data, then end")
+    check(kryos_tcp_send(s, buf, 5) == 5 and kryos_tcp_recv_within(c, buf, 64, 2000) == 5, "half-close: the other way still works")
+    tcp_close(c)
+    tcp_close(s)
+    tcp_close(l)
+    free_bytes(lo, 16)
+    free_bytes(local, 16)
+    free_bytes(peer, 16)
+    free_bytes(buf, 64)
+}
+
+// The other end of test_tls, on its own thread. Numbers only: spawn copies the rest.
+@capabilities(ffi, net)
+fn tls_server(listener: i64, cfg: i64) {
+    let s = kryos_tls_accept_within(tcp_accept(listener), cfg, 5000)
+    if s <= 0 { return }
+    let buf = mem_new(64)
+    let n = kryos_tls_recv_within(s, buf, 64, 5000)
+    if n > 0 { kryos_tls_send(s, buf, n) }
+    // wait for the client's close_notify, then end our side
+    kryos_tls_recv_within(s, buf, 64, 5000)
+    kryos_tls_close(s)
+    free_bytes(buf, 64)
+}
+
+@capabilities(ffi, net, io, fs, process)
+fn test_tls() {
+    let dir = env_get("TEMP") + "/knet-natives-identity"
+    let made = kryos_tls_identity(cstr(dir), len(dir))
+    check(made == 1 or made == 0, "tls_identity")
+    check(kryos_tls_identity(cstr(dir), len(dir)) == 0, "tls_identity keeps what is there")
+    let cert = dir + "/cert.pem"
+    let key = dir + "/key.pem"
+    let pin = mem_new(32)
+    check(kryos_tls_fingerprint(cstr(cert), len(cert), pin) == 1, "tls_fingerprint")
+    let cfg = tls_server_config(cert, key)
+    check(cfg > 0, "tls_server_config with that identity")
+
+    let lo = address("127.0.0.1")
+    let buf = mem_new(64)
+    let l = kryos_tcp_listen_addr(lo, 0, 16)
+    let port = kryos_tcp_names(l, 0, 0) / 65536
+    spawn tls_server(l, cfg)
+    let c = kryos_tls_connect_pin(lo, port, pin, 0, 5000)
+    check(c > 0, "tls_connect_pin")
+    let ping = "pi" + "ng"
+    check(kryos_tls_tune(c, 5000, 30) == 0, "tls_tune")
+    check(kryos_tls_send(c, cstr(ping), 4) == 4, "tls_send")
+    check(kryos_tls_recv_within(c, buf, 64, 5000) == 4 and buf_to_str(buf, 4) == "ping", "tls_recv_within")
+    check(kryos_tls_recv_within(c, buf, 64, 100) == -2, "tls_recv_within times out")
+    check(kryos_tls_finish(c) == 0, "tls_finish")
+    check(kryos_tls_recv_within(c, buf, 64, 5000) == 0, "peer's close_notify reads as end")
+    kryos_tls_close(c)
+
+    // a wrong fingerprint
+    put8(pin, get8(pin) ^ 1)
+    spawn tls_server(l, cfg)
+    check(kryos_tls_connect_pin(lo, port, pin, 0, 5000) == -4, "wrong certificate refused")
+
+    // web TLS refuses a self-signed certificate (public CAs only; no internet used)
+    spawn tls_server(l, cfg)
+    let t = kryos_tcp_connect_addr(lo, port, 0, 3000)
+    let name = "kn" + "et"
+    check(kryos_tls_wrap(t, cstr(name), len(name), 5000) == -4, "tls_wrap")
+    sleep(200)
+    tcp_close(l)
+    free_bytes(lo, 16)
+    free_bytes(buf, 64)
+    free_bytes(pin, 32)
+}
+
+@capabilities(ffi, net)
+fn test_udp() {
+    let lo = address("::1")
+    let from = mem_new(24)
+    let buf = mem_new(64)
+    let a = kryos_udp_open(lo, 0)
+    let b = kryos_udp_open(0, 0)
+    check(a > 0 and b > 0, "udp_open")
+    // udp has no names call, so this program picks a port for the receiver
+    let mut port = 0
+    let mut r = -1
+    let mut p = 21000
+    while r <= 0 and p < 21100 {
+        r = kryos_udp_open(lo, p)
+        port = p
+        p = p + 1
+    }
+    let word = "da" + "ta"
+    check(kryos_udp_send(a, lo, port, cstr(word), 4) == 4, "udp_send")
+    check(kryos_udp_recv(r, buf, 64, from, 2000) == 4 and buf_to_str(buf, 4) == "data" and get8(from + 15) == 1, "udp_recv")
+    check(kryos_udp_send(a, lo, port, 0, 0) == 0 and kryos_udp_recv(r, buf, 64, from, 2000) == 0, "empty datagram")
+    check(kryos_udp_recv(r, buf, 64, from, 100) == -2, "udp_recv times out")
+    check(kryos_udp_close(a) == 0 and kryos_udp_close(a) == -1, "udp_close")
+    kryos_udp_close(b)
+    kryos_udp_close(r)
+    free_bytes(lo, 16)
+    free_bytes(from, 24)
+    free_bytes(buf, 64)
+}
+
+@capabilities(ffi)
+fn test_msgwin() {
+    let title = "knet-natives" + " test"
+    let w = kryos_msgwin_open(cstr(title), len(title))
+    check(w > 0, "msgwin_open")
+    let out = mem_new(24)
+    let u = open("user32.dll")
+    // PostMessageW(hwnd, WM_APP + 1, 7, 8)
+    call4(sym(u, "PostMessageW"), w, 32769, 7, 8)
+    let mut got = false
+    let mut i = 0
+    while i < 20 and not got {
+        if kryos_msgwin_next(w, out, 100) == 1 {
+            got = read_i64(out) == 32769 and read_i64(out + 8) == 7 and read_i64(out + 16) == 8
+        }
+        i = i + 1
+    }
+    check(got, "msgwin_next")
+    call1(sym(u, "DestroyWindow"), w)
+    check(kryos_msgwin_next(w, out, 0) == -1, "msgwin_next on a closed window")
+    free_bytes(out, 24)
+}
+
+@capabilities(ffi, net, io, fs, process)
+fn main() {
+    test_memory()
+    test_windows()
+    test_addresses()
+    test_resolve()
+    test_tcp()
+    test_tls()
+    test_udp()
+    test_msgwin()
+    let failed = g_get(0)
+    println("failed: " + to_string(failed))
+    if failed != 0 { exit(1) }
+}

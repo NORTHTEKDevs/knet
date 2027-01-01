@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The window talks to knet, and work that has to wait is written from top to bottom.
+//
+// Such work is a flow: it waits for an answer of knet, for time to pass, for a file to be
+// chosen. Every flow has a thread, but only one thing runs at any time: whoever starts a
+// flow, or lets it go on, waits itself until that flow waits again or is done. So tree,
+// state and drawing belong to one at a time, as in a web page, and need no locks.
+//
+//     fl_go("land", "FR")                          starts one, up to its first wait
+//     fl_sleep(400)                                inside a flow
+//     if ak_call("POST", "keep", "{}", 0) == 1     inside a flow: asks knet and waits
+//     fl_run() -> ms                               the main loop: who can go on does
+//
+// What a flow does is act_flow in act.kry.
+use mem
+use win
+use json
+use doc
+use store
+use act
+use std::ffi::{call0, call1, call2, call3, call4, read_i64, write_i64}
+
+extern {
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_win_push(a: i64, b: i64, c: i64) -> i64
+}
+
+// A flow, and whoever else can run (the main loop has such a record too).
+let FL_NEXT = 0
+let FL_EVENT = 8         // its thread waits here
+let FL_BACK = 16         // the event of who let it run
+let FL_STATE = 24        // 0 free, 1 runs, 2 waits, 3 may go on
+let FL_FOR = 32          // waits for this ticket or flow; 0: only for time
+let FL_UNTIL = 40        // goes on then at the latest, ms; 0: never by itself
+let FL_GOT = 48          // 1: what it waited for came
+let FL_WHAT = 56         // address and length, twice
+let FL_WHAT_N = 64
+let FL_ARG = 72
+let FL_ARG_N = 80
+let FL_SIZE = 88
+
+// A ticket: something a worker does meanwhile.
+let Q_NEXT = 0
+let Q_KIND = 8           // 1 a call to knet, 2 the window to choose files, 3 opens a web page, 0 nobody: done by hand
+let Q_SEND = 16          // bytes for it
+let Q_SEND_N = 24
+let Q_LIMIT = 32         // ms
+let Q_DONE = 40
+let Q_STATUS = 48        // of a call: HTTP's, 0 no answer. Else 1 yes, 0 no
+let Q_BODY = 56          // what came back: address, bytes, size of the memory
+let Q_BODY_N = 64
+let Q_BODY_ROOM = 72
+let Q_SIZE = 80
+
+let AK_PORT = 0
+let AK_ME = 8            // who runs now
+let AK_FLOWS = 16
+let AK_LOCK = 24         // from here to AK_BUSY: shared with the workers
+let AK_FIRST = 32
+let AK_LAST = 40
+let AK_READY = 48        // a semaphore: one for each that waits
+let AK_WORKERS = 56
+let AK_BUSY = 64         // asked and not answered
+let AK_OWNER = 72        // the window, for the one to choose files
+let AK_LINKS = 80        // tests: how many web pages would have been opened
+let AK_ASKS = 88         // tests: how many times the user would have been asked for files
+let AK_ASKING = 96       // 1: Windows asks the user for files
+let AK_KEY = 128
+let AK_CODE = 272
+let AK_LINK = 416        // tests: the last of them
+let AK_FILES = 1448      // tests: what will be chosen the next time, paths with new lines between
+let AK_SIZE = 9640
+
+let AK: i64 = mem_new(AK_SIZE)
+
+@capabilities(all)
+fn ak_event() -> i64 { return call4(win_fn(130, "kernel32.dll", "CreateEventW"), 0, 0, 0, 0) }
+@capabilities(all)
+fn ak_signal(e: i64) { call1(win_fn(131, "kernel32.dll", "SetEvent"), e) }
+@capabilities(all)
+fn ak_await(e: i64) { call2(win_fn(132, "kernel32.dll", "WaitForSingleObject"), e, 4294967295) }
+
+@capabilities(all)
+fn ak_open(port: i64, code: str) {
+    write_i64(AK + AK_PORT, port)
+    text_put(AK + AK_CODE, 136, code)
+    write_i64(AK + AK_LOCK, lock_new())
+    write_i64(AK + AK_READY, call4(win_fn(133, "kernel32.dll", "CreateSemaphoreW"), 0, 0, 100000, 0))
+    let me = mem_new(FL_SIZE)
+    write_i64(me + FL_EVENT, ak_event())
+    write_i64(me + FL_STATE, 1)
+    write_i64(AK + AK_ME, me)
+}
+
+// --- flows -----------------------------------------------------------------------------------
+
+// Lets a flow run until it waits or is done.
+@capabilities(all)
+fn fl_let(f: i64) {
+    let me = read_i64(AK + AK_ME)
+    write_i64(f + FL_BACK, read_i64(me + FL_EVENT))
+    write_i64(f + FL_STATE, 1)
+    write_i64(AK + AK_ME, f)
+    ak_signal(read_i64(f + FL_EVENT))
+    ak_await(read_i64(me + FL_EVENT))
+    write_i64(AK + AK_ME, me)
+}
+
+@capabilities(all)
+fn fl_text(f: i64, at: i64, s: str) {
+    let old = read_i64(f + at)
+    if old != 0 { free_bytes(old, read_i64(f + at + 8) + 1) }
+    let p = alloc(len(s) + 1)
+    kryos_mem_copy(p, str_to_ptr(s), len(s))
+    write_i64(f + at, p)
+    write_i64(f + at + 8, len(s))
+}
+
+// Starts a flow and gives it back when it waits for the first time or is done.
+@capabilities(all)
+fn fl_go(what: str, arg: str) -> i64 {
+    let mut f = read_i64(AK + AK_FLOWS)
+    while f != 0 and read_i64(f + FL_STATE) != 0 { f = read_i64(f) }
+    let made = f == 0
+    if made {
+        f = mem_new(FL_SIZE)
+        write_i64(f + FL_EVENT, ak_event())
+        write_i64(f, read_i64(AK + AK_FLOWS))
+        write_i64(AK + AK_FLOWS, f)
+    }
+    fl_text(f, FL_WHAT, what)
+    fl_text(f, FL_ARG, arg)
+    write_i64(f + FL_FOR, 0)
+    write_i64(f + FL_UNTIL, 0)
+    if made { spawn fl_thread(f) }
+    fl_let(f)
+    return f
+}
+
+@capabilities(all)
+fn fl_thread(f: i64) {
+    while true {
+        ak_await(read_i64(f + FL_EVENT))
+        try { act_flow(buf_to_str(read_i64(f + FL_WHAT), read_i64(f + FL_WHAT_N)), buf_to_str(read_i64(f + FL_ARG), read_i64(f + FL_ARG_N))) }
+        catch e { ak_trouble("{e}") }
+        write_i64(f + FL_STATE, 0)
+        fl_came(f)
+        ak_signal(read_i64(f + FL_BACK))
+    }
+}
+
+// What must never happen; the tests ask for it.
+@capabilities(all)
+fn ak_trouble(says: str) { uset("trouble", us("trouble") + says + "\n") }
+
+// Inside a flow: gives back and waits. True: it came. ms 0: as long as it takes.
+@capabilities(all)
+fn fl_wait(what: i64, ms: i64) -> bool {
+    let me = read_i64(AK + AK_ME)
+    write_i64(me + FL_FOR, what)
+    write_i64(me + FL_UNTIL, if ms > 0 { mem_ms() + ms } else { 0 })
+    write_i64(me + FL_GOT, 0)
+    write_i64(me + FL_STATE, 2)
+    ak_signal(read_i64(me + FL_BACK))
+    ak_await(read_i64(me + FL_EVENT))
+    write_i64(me + FL_FOR, 0)
+    write_i64(me + FL_UNTIL, 0)
+    return read_i64(me + FL_GOT) == 1
+}
+
+@capabilities(all)
+fn fl_sleep(ms: i64) { fl_wait(0, max(1, ms)) }
+
+// Waits for the end of another flow.
+@capabilities(all)
+fn fl_join(f: i64) { if f != 0 and read_i64(f + FL_STATE) != 0 { fl_wait(f, 0) } }
+
+// This has come: who waits for it may go on.
+@capabilities(all)
+fn fl_came(what: i64) {
+    let mut f = read_i64(AK + AK_FLOWS)
+    while f != 0 {
+        if read_i64(f + FL_STATE) == 2 and read_i64(f + FL_FOR) == what {
+            write_i64(f + FL_GOT, 1)
+            write_i64(f + FL_STATE, 3)
+        }
+        f = read_i64(f)
+    }
+}
+
+// The main loop: everyone who may go on does. The time of the next one, 0: nobody waits for time.
+@capabilities(all)
+fn fl_run() -> i64 {
+    let mut next = 0
+    let mut more = true
+    while more {
+        more = false
+        next = 0
+        let mut f = read_i64(AK + AK_FLOWS)
+        while f != 0 {
+            let until = read_i64(f + FL_UNTIL)
+            let state = read_i64(f + FL_STATE)
+            if state == 3 or (state == 2 and until != 0 and mem_ms() >= until) {
+                fl_let(f)
+                more = true
+            }
+            elif state == 2 and until != 0 and (next == 0 or until < next) { next = until }
+            f = read_i64(f)
+        }
+    }
+    return next
+}
+
+// --- tickets ------------------------------------------------------------------------------------
+
+@capabilities(all)
+fn ak_ticket(kind: i64, what: i64, n: i64, limit: i64) -> i64 {
+    let q = mem_new(Q_SIZE)
+    write_i64(q + Q_KIND, kind)
+    write_i64(q + Q_SEND, what)
+    write_i64(q + Q_SEND_N, n)
+    write_i64(q + Q_LIMIT, limit)
+    return q
+}
+
+// Hands it to a worker.
+@capabilities(all)
+fn ak_give(q: i64) -> i64 {
+    let k = AK
+    lock_take(read_i64(k + AK_LOCK))
+    let last = read_i64(k + AK_LAST)
+    if last == 0 { write_i64(k + AK_FIRST, q) } else { write_i64(last, q) }
+    write_i64(k + AK_LAST, q)
+    write_i64(k + AK_BUSY, read_i64(k + AK_BUSY) + 1)
+    let more = read_i64(k + AK_BUSY) > read_i64(k + AK_WORKERS) and read_i64(k + AK_WORKERS) < 12
+    if more { write_i64(k + AK_WORKERS, read_i64(k + AK_WORKERS) + 1) }
+    lock_give(read_i64(k + AK_LOCK))
+    if more { spawn ak_worker() }
+    call3(win_fn(134, "kernel32.dll", "ReleaseSemaphore"), read_i64(k + AK_READY), 1, 0)
+    return q
+}
+
+// The main loop heard that a worker is done.
+@capabilities(all)
+fn ak_done(q: i64) {
+    write_i64(q + Q_DONE, 1)
+    fl_came(q)
+}
+
+@capabilities(all)
+fn ak_wait(q: i64, ms: i64) -> bool { return read_i64(q + Q_DONE) == 1 or fl_wait(q, ms) }
+
+@capabilities(all)
+fn ak_free(q: i64) {
+    if read_i64(q + Q_SEND) != 0 { free_bytes(read_i64(q + Q_SEND), read_i64(q + Q_SEND_N)) }
+    if read_i64(q + Q_BODY) != 0 { free_bytes(read_i64(q + Q_BODY), read_i64(q + Q_BODY_ROOM)) }
+    free_bytes(q, Q_SIZE)
+}
+
+// --- calls to knet ---------------------------------------------------------------------------------
+
+@capabilities(all)
+fn ak_bytes(text: str) -> i64 {
+    let p = alloc(len(text))
+    kryos_mem_copy(p, str_to_ptr(text), len(text))
+    return p
+}
+
+// Asks and goes on; body "" is none. limit 0: fifteen seconds.
+@capabilities(all)
+fn ak_ask(method: str, path: str, body: str, limit: i64) -> i64 {
+    let head = method + " /api/" + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + to_string(read_i64(AK + AK_PORT)) + "\r\nX-Knet-Key: " + text_get(AK + AK_KEY) + "\r\n"
+    let kind = if body == "" { "" } else { "Content-Type: application/json\r\n" }
+    let all = head + kind + "Content-Length: " + to_string(len(body)) + "\r\n\r\n" + body
+    return ak_give(ak_ticket(1, ak_bytes(all), len(all), if limit > 0 { limit } else { 15000 }))
+}
+
+// What came of it: 1 fine, 0 not, -1 knet does not know this window. The answer is
+// dj("answer") then; when it went wrong, us("answer.says") is the sentence and
+// us("answer.said") is there when it is knet's own, us("answer.needs") what it takes first.
+// Good until the next one is read.
+@capabilities(all)
+fn ak_read(q: i64) -> i64 {
+    let status = read_i64(q + Q_STATUS)
+    udel("answer.said")
+    udel("answer.needs")
+    if status == 0 or not dj_set("answer", read_i64(q + Q_BODY), read_i64(q + Q_BODY_N)) {
+        dj_drop("answer")
+        uset("answer.says", "knet did not answer. Check that it is still running.")
+        return 0
+    }
+    if status >= 200 and status < 300 { return 1 }
+    let says = js(dj("answer"), "error")
+    uset("answer.says", if says == "" { "That did not work. Try again." } else { says })
+    uturn("answer.said", says != "")
+    uset("answer.needs", js(dj("answer"), "needs"))
+    return if status == 401 or status == 403 { -1 } else { 0 }
+}
+
+// Asks and waits. Inside a flow.
+@capabilities(all)
+fn ak_call(method: str, path: str, body: str, limit: i64) -> i64 {
+    let q = ak_ask(method, path, body, limit)
+    ak_wait(q, 0)
+    let r = ak_read(q)
+    ak_free(q)
+    return r
+}
+
+// Trades the one-time code for the key. 1 fine or done before, else as ak_read.
+@capabilities(all)
+fn ak_hello() -> i64 {
+    let code = text_get(AK + AK_CODE)
+    if code == "" {
+        if read_i64(AK + AK_KEY) > 0 { return 1 }
+        uset("answer.says", "Open knet from the Start menu to use this window.")
+        return -1
+    }
+    let w = json_new()
+    json_obj(w)
+    json_kstr(w, "code", code)
+    json_obj_end(w)
+    let r = ak_call("POST", "hello", json_take(w), 0)
+    if r == 1 { text_put(AK + AK_KEY, 136, js(dj("answer"), "key")) }
+    // no answer leaves the code for the next try
+    if r != 0 { text_put(AK + AK_CODE, 136, "") }
+    return r
+}
+
+// --- the workers ---------------------------------------------------------------------------------------
+
+@capabilities(all)
+fn ak_worker() {
+    let k = AK
+    let lo = mem_new(16)
+    // 127.0.0.1 as an IPv6 address: ::ffff:127.0.0.1
+    put16(lo + 10, 65535)
+    put32(lo + 12, 2130706433)
+    let mut fd = -1
+    let mut used = 0
+    while true {
+        ak_await(read_i64(k + AK_READY))
+        lock_take(read_i64(k + AK_LOCK))
+        let q = read_i64(k + AK_FIRST)
+        write_i64(k + AK_FIRST, read_i64(q))
+        if read_i64(q) == 0 { write_i64(k + AK_LAST, 0) }
+        lock_give(read_i64(k + AK_LOCK))
+        let kind = read_i64(q + Q_KIND)
+        try {
+            if kind == 1 {
+                // knet lets go of one that was quiet for half a minute
+                if fd >= 0 and mem_ms() - used > 20000 {
+                    tcp_close(fd)
+                    fd = -1
+                }
+                fd = ak_talk(q, fd, lo)
+                used = mem_ms()
+            }
+            elif kind == 2 { ak_choose(q) }
+            elif kind == 3 { ak_visit(q) }
+        } catch e {
+            write_i64(q + Q_STATUS, 0)
+            fd = -1
+        }
+        lock_take(read_i64(k + AK_LOCK))
+        write_i64(k + AK_BUSY, read_i64(k + AK_BUSY) - 1)
+        lock_give(read_i64(k + AK_LOCK))
+        kryos_win_push(1, q, 0)
+    }
+}
+
+// One call over the connection `had` (-1: none yet). The one to keep, or -1.
+@capabilities(all)
+fn ak_talk(q: i64, had: i64, lo: i64) -> i64 {
+    let until = mem_ms() + read_i64(q + Q_LIMIT)
+    let n = read_i64(q + Q_SEND_N)
+    let mut fd = had
+    let mut kept = had >= 0
+    while mem_ms() < until {
+        if fd < 0 { fd = kryos_tcp_connect_addr(lo, read_i64(AK + AK_PORT), 0, min(3000, max(1, until - mem_ms()))) }
+        if fd < 0 { break }
+        let r = if kryos_tcp_send(fd, read_i64(q + Q_SEND), n) == n { ak_hear(q, fd, until) } else { -1 }
+        if r == 1 { return fd }
+        tcp_close(fd)
+        fd = -1
+        // knet had closed the kept one just before: this call never reached it
+        if r == -1 and kept { kept = false  continue }
+        break
+    }
+    return -1
+}
+
+// Reads the answer into the ticket. 1 fine and the connection stays, 0 fine and it ends,
+// -1 it ended before a single byte came, -2 anything else.
+@capabilities(all)
+fn ak_hear(q: i64, fd: i64, until: i64) -> i64 {
+    let mut room = 16384
+    let mut p = alloc(room)
+    let mut have = 0
+    let mut head = 0
+    let mut seen = 0
+    let mut size = -1
+    let mut keep = true
+    let mut status = 0
+    let mut r = -2
+    while true {
+        if head > 0 and have >= head + size {
+            r = if keep { 1 } else { 0 }
+            break
+        }
+        let left = until - mem_ms()
+        if left <= 0 { break }
+        let got = kryos_tcp_recv_within(fd, p + have, room - have, left)
+        if got <= 0 {
+            if have == 0 and got != -2 { r = -1 }
+            break
+        }
+        have = have + got
+        while head == 0 and seen + 4 <= have {
+            if ptr_byte_at(p, seen) == 13 and ptr_byte_at(p, seen + 1) == 10 and ptr_byte_at(p, seen + 2) == 13 and ptr_byte_at(p, seen + 3) == 10 { head = seen + 4 }
+            seen = seen + 1
+        }
+        if head > 0 and size < 0 {
+            let text = buf_to_str(p, head)
+            status = ak_status(p, head)
+            size = ak_length(text)
+            keep = not ak_ends(text)
+            if status == 0 or size < 0 or size > 67108864 { break }
+            if head + size > room {
+                let more = alloc(head + size)
+                kryos_mem_copy(more, p, have)
+                free_bytes(p, room)
+                p = more
+                room = head + size
+            }
+        }
+        elif head == 0 and have >= room { break }
+    }
+    if r >= 0 {
+        write_i64(q + Q_STATUS, status)
+        let body = alloc(size + 1)
+        kryos_mem_copy(body, p + head, size)
+        write_i64(q + Q_BODY, body)
+        write_i64(q + Q_BODY_N, size)
+        write_i64(q + Q_BODY_ROOM, size + 1)
+    }
+    free_bytes(p, room)
+    return r
+}
+
+@capabilities(all)
+fn ak_status(p: i64, n: i64) -> i64 {
+    if n < 13 { return 0 }
+    let mut v = 0
+    for i in 9..12 {
+        let c = ptr_byte_at(p, i)
+        if c < 48 or c > 57 { return 0 }
+        v = v * 10 + c - 48
+    }
+    return v
+}
+
+// The head's lines, in lower case (HTTP is plain ASCII there).
+@capabilities(all)
+fn ak_line(head: str, name: str) -> str {
+    let p = str_to_ptr(head)
+    let want = str_to_ptr(name)
+    let n = len(head)
+    let m = len(name)
+    let mut i = 0
+    while i + m < n {
+        let mut k = 0
+        while k < m and (ptr_byte_at(p, i + k) | 32) == (ptr_byte_at(want, k) | 32) { k = k + 1 }
+        if k == m and (i == 0 or ptr_byte_at(p, i - 1) == 10) {
+            let mut from = i + m
+            while from < n and ptr_byte_at(p, from) == 32 { from = from + 1 }
+            let mut to = from
+            while to < n and ptr_byte_at(p, to) != 13 { to = to + 1 }
+            return buf_to_str(p + from, to - from)
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+@capabilities(all)
+fn ak_length(head: str) -> i64 {
+    let v = ak_line(head, "content-length:")
+    if v == "" or len(v) > 9 { return -1 }
+    let p = str_to_ptr(v)
+    let mut n = 0
+    for i in 0..len(v) {
+        let c = ptr_byte_at(p, i)
+        if c < 48 or c > 57 { return -1 }
+        n = n * 10 + c - 48
+    }
+    return n
+}
+
+@capabilities(all)
+fn ak_ends(head: str) -> bool {
+    let v = ak_line(head, "connection:")
+    return v == "close" or v == "Close"
+}
+
+// --- windows of Windows ---------------------------------------------------------------------------------
+
+// Lets the user choose files; "" when none. Paths with new lines between. Inside a flow.
+@capabilities(all)
+fn ak_files() -> str {
+    // until the box is there a second click comes through
+    if read_i64(AK + AK_ASKING) == 1 { return "" }
+    write_i64(AK + AK_ASKING, 1)
+    let q = ak_give(ak_ticket(2, 0, 0, 0))
+    ak_wait(q, 0)
+    let out = if read_i64(q + Q_STATUS) == 1 { buf_to_str(read_i64(q + Q_BODY), read_i64(q + Q_BODY_N)) } else { "" }
+    ak_free(q)
+    write_i64(AK + AK_ASKING, 0)
+    return out
+}
+
+@capabilities(all)
+fn ak_choose(q: i64) {
+    if env_get("KNET_TEST") != "" {
+        write_i64(AK + AK_ASKS, read_i64(AK + AK_ASKS) + 1)
+        // "?": the user still looks for them
+        while text_get(AK + AK_FILES) == "?" { sleep(20) }
+        let text = text_get(AK + AK_FILES)
+        write_i64(q + Q_BODY, ak_bytes(text))
+        write_i64(q + Q_BODY_N, len(text))
+        write_i64(q + Q_BODY_ROOM, len(text))
+        write_i64(q + Q_STATUS, if text == "" { 0 } else { 1 })
+        return
+    }
+    call2(win_fn(135, "ole32.dll", "CoInitializeEx"), 0, 2)
+    // OPENFILENAMEW, 152 bytes. Several names come back as the folder, then the names
+    let o = mem_new(152)
+    let room = 65536
+    let names = mem_new(room)
+    let kinds = win_wide("VPN files (*.conf, *.ovpn)|*.conf;*.ovpn|All files|*.*||")
+    let mut i = 0
+    while ptr_byte_at(kinds, i * 2) != 0 or ptr_byte_at(kinds, i * 2 + 1) != 0 {
+        if ptr_byte_at(kinds, i * 2) == 124 { ptr_set_byte(kinds, i * 2, 0) }
+        i = i + 1
+    }
+    let title = win_wide("Choose the files from your VPN service")
+    // where a browser puts them; from the second time on Windows begins where the user was last
+    let downloads = win_wide(win_downloads())
+    ptr_set_byte(o, 0, 152)
+    write_i64(o + 8, read_i64(AK + AK_OWNER))
+    write_i64(o + 24, kinds)
+    ptr_set_byte(o, 44, 1)
+    write_i64(o + 48, names)
+    write_i64(o + 56, room / 2)
+    if ptr_byte_at(downloads, 0) != 0 { write_i64(o + 80, downloads) }
+    write_i64(o + 88, title)
+    // explorer, several, must exist, keep the folder, no read-only box
+    put8(o + 96, 12)
+    put8(o + 97, 26)
+    put8(o + 98, 8)
+    let got = call1(win_fn(136, "comdlg32.dll", "GetOpenFileNameW"), o) & 4294967295
+    if got != 0 {
+        let mut parts: [str] = []
+        let mut at = names
+        while ptr_byte_at(at, 0) != 0 or ptr_byte_at(at, 1) != 0 {
+            let part = win_narrow(at, 32000)
+            push(parts, part)
+            while ptr_byte_at(at, 0) != 0 or ptr_byte_at(at, 1) != 0 { at = at + 2 }
+            at = at + 2
+        }
+        let mut out = ""
+        if len(parts) == 1 { out = parts[0] }
+        for k in 1..len(parts) { out = out + (if k > 1 { "\n" } else { "" }) + parts[0] + "\\" + parts[k] }
+        write_i64(q + Q_BODY, ak_bytes(out))
+        write_i64(q + Q_BODY_N, len(out))
+        write_i64(q + Q_BODY_ROOM, len(out))
+        write_i64(q + Q_STATUS, 1)
+    }
+    win_wfree(kinds)
+    win_wfree(title)
+    win_wfree(downloads)
+    free_bytes(names, room)
+    free_bytes(o, 152)
+    call0(win_fn(137, "ole32.dll", "CoUninitialize"))
+}
+
+// Opens a web page in the user's browser. Nobody waits for it.
+@capabilities(all)
+fn ak_link(address: str) {
+    if not address.starts_with("https://") { return }
+    if env_get("KNET_TEST") != "" {
+        write_i64(AK + AK_LINKS, read_i64(AK + AK_LINKS) + 1)
+        text_put(AK + AK_LINK, 1032, address)
+        return
+    }
+    ak_give(ak_ticket(3, ak_bytes(address), len(address), 0))
+}
+
+@capabilities(all)
+fn ak_visit(q: i64) {
+    call2(win_fn(135, "ole32.dll", "CoInitializeEx"), 0, 2)
+    let a = win_wide(buf_to_str(read_i64(q + Q_SEND), read_i64(q + Q_SEND_N)))
+    let verb = win_wide("open")
+    win_calln(win_fn(138, "shell32.dll", "ShellExecuteW"), [read_i64(AK + AK_OWNER), verb, a, 0, 0, 1])
+    call0(win_fn(137, "ole32.dll", "CoUninitialize"))
+}

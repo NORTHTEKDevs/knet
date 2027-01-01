@@ -1,0 +1,12 @@
+[package]
+name = "fartest"
+version = "0.1.0"
+edition = "2021"
+
+# smoltcp is the independent TCP on the other end
+[dependencies]
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-tcp-cubic", "iface-max-addr-count-4", "assembler-max-segment-count-32", "proto-ipv4-fragmentation", "reassembly-buffer-size-4096"] }
+
+[profile.release]
+debug = 1
+panic = "unwind"

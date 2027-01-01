@@ -1,0 +1,676 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// JSON for the window: a writer that appends into a raw buffer, and a
+// strict reader for small documents from outside.
+//
+// std::json is not used: it ends the whole program on the four bytes "\u12,
+// accepts half a surrogate pair and allows 1000 levels.
+use mem
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+}
+
+// str_to_ptr on a string held in a local leaks it; through a parameter it
+// does not.
+@capabilities(ffi)
+fn json_ptr_of(s: str) -> i64 { return str_to_ptr(s) }
+
+// --- writer ------------------------------------------------------------------
+
+// The writer uses the builtins ptr_read_i64, ptr_byte_at and ptr_set_byte and
+// copies runs in one go: knet's state is written every second, and a
+// call per byte through std::ffi made 10 KB cost 1.7 ms.
+
+// A writer is 24 bytes: buffer, bytes used, room. Commas are placed for you.
+@capabilities(ffi)
+fn json_new() -> i64 {
+    let w = mem_new(24)
+    write_i64(w, alloc(1024))
+    write_i64(w + 16, 1024)
+    return w
+}
+
+@capabilities(ffi)
+fn json_free(w: i64) {
+    free_bytes(read_i64(w), read_i64(w + 16))
+    free_bytes(w, 24)
+}
+
+// The bytes so far, for sending without making a string.
+@capabilities(ffi)
+fn json_buf(w: i64) -> i64 { return ptr_read_i64(w, 0) }
+@capabilities(ffi)
+fn json_len(w: i64) -> i64 { return ptr_read_i64(w, 1) }
+
+// Makes sure n more bytes fit and returns where they go. The room doubles, so
+// writing stays quick at any size.
+@capabilities(ffi)
+fn json_room(w: i64, n: i64) -> i64 {
+    let used = ptr_read_i64(w, 1)
+    let room = ptr_read_i64(w, 2)
+    if used + n > room {
+        let mut bigger = room * 2
+        while used + n > bigger { bigger = bigger * 2 }
+        let b = alloc(bigger)
+        kryos_mem_copy(b, ptr_read_i64(w, 0), used)
+        free_bytes(ptr_read_i64(w, 0), room)
+        ptr_write_i64(w, 0, b)
+        ptr_write_i64(w, 2, bigger)
+    }
+    return ptr_read_i64(w, 0) + used
+}
+
+@capabilities(ffi)
+fn json_byte(w: i64, c: i64) {
+    ptr_set_byte(json_room(w, 1), 0, c)
+    ptr_write_i64(w, 1, ptr_read_i64(w, 1) + 1)
+}
+
+// Appends n bytes as they are.
+@capabilities(ffi)
+fn json_put(w: i64, from: i64, n: i64) {
+    if n <= 0 { return }
+    kryos_mem_copy(json_room(w, n), from, n)
+    ptr_write_i64(w, 1, ptr_read_i64(w, 1) + n)
+}
+
+@capabilities(ffi)
+fn json_plain(w: i64, s: str) { json_put(w, str_to_ptr(s), len(s)) }
+
+// A comma unless we are first: after { [ or : none is wanted.
+@capabilities(ffi)
+fn json_sep(w: i64) {
+    let n = ptr_read_i64(w, 1)
+    if n == 0 { return }
+    let last = ptr_byte_at(ptr_read_i64(w, 0), n - 1)
+    if last != 123 and last != 91 and last != 58 { json_byte(w, 44) }
+}
+
+// Length of the UTF-8 sequence at p (with `left` bytes there), 0 if broken.
+@capabilities(ffi)
+fn json_utf8(p: i64, left: i64) -> i64 {
+    let a = get8(p)
+    if a < 128 { return 1 }
+    if a < 194 or a > 244 { return 0 }
+    let n = if a < 224 { 2 } elif a < 240 { 3 } else { 4 }
+    if n > left { return 0 }
+    let b = get8(p + 1)
+    let mut low = 128
+    let mut high = 191
+    if a == 224 { low = 160 }
+    if a == 237 { high = 159 }
+    if a == 240 { low = 144 }
+    if a == 244 { high = 143 }
+    if b < low or b > high { return 0 }
+    let mut i = 2
+    while i < n {
+        let c = get8(p + i)
+        if c < 128 or c > 191 { return 0 }
+        i = i + 1
+    }
+    return n
+}
+
+// Quotes and escapes n bytes. Broken UTF-8 becomes U+FFFD.
+@capabilities(ffi)
+fn json_quoted(w: i64, p: i64, n: i64) {
+    // The longest form of one byte is six, plus the two quotes.
+    let out = json_room(w, n * 6 + 2)
+    ptr_set_byte(out, 0, 34)
+    let mut o = 1
+    let mut i = 0
+    // Bytes from run up to i go out as they are.
+    let mut run = 0
+    while i < n {
+        let c = ptr_byte_at(p, i)
+        if c >= 32 and c < 127 and c != 34 and c != 92 {
+            i = i + 1
+            continue
+        }
+        let k = if c >= 128 { json_utf8(p + i, n - i) } else { 0 }
+        if k > 0 {
+            i = i + k
+            continue
+        }
+        kryos_mem_copy(out + o, p + run, i - run)
+        o = o + i - run
+        if c >= 128 {
+            // U+FFFD
+            ptr_set_byte(out, o, 239)
+            ptr_set_byte(out, o + 1, 191)
+            ptr_set_byte(out, o + 2, 189)
+            o = o + 3
+        } else {
+            let mut short = 0
+            if c == 34 or c == 92 { short = c }
+            if c == 10 { short = 110 }
+            if c == 13 { short = 114 }
+            if c == 9 { short = 116 }
+            ptr_set_byte(out, o, 92)
+            if short != 0 {
+                ptr_set_byte(out, o + 1, short)
+                o = o + 2
+            } else {
+                ptr_set_byte(out, o + 1, 117)
+                ptr_set_byte(out, o + 2, 48)
+                ptr_set_byte(out, o + 3, 48)
+                ptr_set_byte(out, o + 4, if c >= 16 { 49 } else { 48 })
+                let low = c & 15
+                ptr_set_byte(out, o + 5, if low < 10 { 48 + low } else { 87 + low })
+                // 127 is the one byte above the control range that lands here.
+                if c == 127 { ptr_set_byte(out, o + 4, 55) }
+                o = o + 6
+            }
+        }
+        i = i + 1
+        run = i
+    }
+    kryos_mem_copy(out + o, p + run, i - run)
+    o = o + i - run
+    ptr_set_byte(out, o, 34)
+    ptr_write_i64(w, 1, ptr_read_i64(w, 1) + o + 1)
+}
+
+@capabilities(ffi)
+fn json_obj(w: i64) { json_sep(w)  json_byte(w, 123) }
+@capabilities(ffi)
+fn json_obj_end(w: i64) { json_byte(w, 125) }
+@capabilities(ffi)
+fn json_arr(w: i64) { json_sep(w)  json_byte(w, 91) }
+@capabilities(ffi)
+fn json_arr_end(w: i64) { json_byte(w, 93) }
+
+@capabilities(ffi)
+fn json_str(w: i64, s: str) {
+    json_sep(w)
+    json_quoted(w, str_to_ptr(s), len(s))
+}
+
+@capabilities(ffi)
+fn json_key(w: i64, k: str) {
+    json_sep(w)
+    json_quoted(w, str_to_ptr(k), len(k))
+    json_byte(w, 58)
+}
+
+@capabilities(ffi)
+fn json_num(w: i64, v: i64) {
+    json_sep(w)
+    // The smallest number has no positive twin; let the builtin have it.
+    if v < -9223372036854775807 {
+        json_plain(w, to_string(v))
+        return
+    }
+    let p = json_room(w, 20)
+    let mut n = 0
+    let mut x = v
+    if v < 0 {
+        ptr_set_byte(p, 0, 45)
+        n = 1
+        x = 0 - v
+    }
+    let mut digits = 1
+    let mut t = x
+    while t >= 10 {
+        t = t / 10
+        digits = digits + 1
+    }
+    let mut i = n + digits - 1
+    while i >= n {
+        ptr_set_byte(p, i, 48 + x % 10)
+        x = x / 10
+        i = i - 1
+    }
+    ptr_write_i64(w, 1, ptr_read_i64(w, 1) + n + digits)
+}
+
+// Not-a-number and infinity have no JSON form and become null.
+@capabilities(ffi)
+fn json_float(w: i64, v: f64) {
+    json_sep(w)
+    let finite = v - v == 0.0
+    json_plain(w, if finite { to_string(v) } else { "null" })
+}
+
+@capabilities(ffi)
+fn json_bool(w: i64, v: bool) {
+    json_sep(w)
+    json_plain(w, if v { "true" } else { "false" })
+}
+
+@capabilities(ffi)
+fn json_null(w: i64) {
+    json_sep(w)
+    json_plain(w, "null")
+}
+
+// Text that is already JSON, put in as one value.
+@capabilities(ffi)
+fn json_json(w: i64, ready: str) {
+    json_sep(w)
+    json_plain(w, if ready == "" { "null" } else { ready })
+}
+
+@capabilities(ffi)
+fn json_kstr(w: i64, k: str, v: str) { json_key(w, k)  json_str(w, v) }
+@capabilities(ffi)
+fn json_knum(w: i64, k: str, v: i64) { json_key(w, k)  json_num(w, v) }
+@capabilities(ffi)
+fn json_kbool(w: i64, k: str, v: bool) { json_key(w, k)  json_bool(w, v) }
+@capabilities(ffi)
+fn json_knull(w: i64, k: str) { json_key(w, k)  json_null(w) }
+
+// The document as a string; the writer is gone afterwards.
+@capabilities(ffi)
+fn json_take(w: i64) -> str {
+    let s = buf_to_str(read_i64(w), read_i64(w + 8))
+    json_free(w)
+    return s
+}
+
+// --- reader ------------------------------------------------------------------
+
+// Limits: 64 KB of text, 8 levels, 1024 values, no key twice in an object.
+//
+// Kinds: 0 null, 1 true or false, 3 whole number, 4 other number, 5 text,
+// 6 array, 7 object, -1 not there.
+//
+// A document is one block: a 64 byte head, the values of 56 bytes each, then
+// room for the decoded text (never longer than the input). Head: input, length,
+// position, text start, text used, value count, block size, value limit. Value: kind, key
+// offset, key length, number or text offset, text length or child count,
+// first child, next sibling.
+
+@capabilities(ffi)
+fn json_peek(d: i64) -> i64 {
+    let at = read_i64(d + 16)
+    if at >= read_i64(d + 8) { return -1 }
+    return get8(read_i64(d) + at)
+}
+
+@capabilities(ffi)
+fn json_step(d: i64) { write_i64(d + 16, read_i64(d + 16) + 1) }
+
+@capabilities(ffi)
+fn json_space(d: i64) {
+    loop {
+        let c = json_peek(d)
+        if c != 32 and c != 9 and c != 10 and c != 13 { break }
+        json_step(d)
+    }
+}
+
+@capabilities(ffi)
+fn json_node(d: i64, i: i64) -> i64 { return d + 64 + i * 56 }
+
+@capabilities(ffi)
+fn json_emit(d: i64, c: i64) {
+    let used = read_i64(d + 32)
+    put8(read_i64(d + 24) + used, c)
+    write_i64(d + 32, used + 1)
+}
+
+@capabilities(ffi)
+fn json_emit_code(d: i64, c: i64) {
+    if c < 128 {
+        json_emit(d, c)
+    } elif c < 2048 {
+        json_emit(d, 192 | (c >> 6))
+        json_emit(d, 128 | (c & 63))
+    } elif c < 65536 {
+        json_emit(d, 224 | (c >> 12))
+        json_emit(d, 128 | ((c >> 6) & 63))
+        json_emit(d, 128 | (c & 63))
+    } else {
+        json_emit(d, 240 | (c >> 18))
+        json_emit(d, 128 | ((c >> 12) & 63))
+        json_emit(d, 128 | ((c >> 6) & 63))
+        json_emit(d, 128 | (c & 63))
+    }
+}
+
+// Four hex digits, or -1.
+@capabilities(ffi)
+fn json_hex4(d: i64) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    while i < 4 {
+        let c = json_peek(d)
+        let h = if c < 0 { -1 } else { hex_digit(c) }
+        if h < 0 { return -1 }
+        v = v * 16 + h
+        json_step(d)
+        i = i + 1
+    }
+    return v
+}
+
+// The part after the backslash. False to refuse.
+@capabilities(ffi)
+fn json_escape(d: i64) -> bool {
+    let c = json_peek(d)
+    json_step(d)
+    if c == 34 or c == 92 or c == 47 { json_emit(d, c)  return true }
+    if c == 98 { json_emit(d, 8)  return true }
+    if c == 102 { json_emit(d, 12)  return true }
+    if c == 110 { json_emit(d, 10)  return true }
+    if c == 114 { json_emit(d, 13)  return true }
+    if c == 116 { json_emit(d, 9)  return true }
+    if c != 117 { return false }
+    let mut u = json_hex4(d)
+    // A zero byte would cut the text short wherever Windows reads it.
+    if u <= 0 { return false }
+    if u >= 56320 and u <= 57343 { return false }
+    if u >= 55296 and u <= 56319 {
+        if json_peek(d) != 92 { return false }
+        json_step(d)
+        if json_peek(d) != 117 { return false }
+        json_step(d)
+        let low = json_hex4(d)
+        if low < 56320 or low > 57343 { return false }
+        u = 65536 + ((u - 55296) << 10) + (low - 56320)
+    }
+    json_emit_code(d, u)
+    return true
+}
+
+// Decodes the string at the position into the text area. Returns its offset
+// there, or -1. The length is what text used has grown by.
+@capabilities(ffi)
+fn json_string(d: i64) -> i64 {
+    if json_peek(d) != 34 { return -1 }
+    json_step(d)
+    let start = read_i64(d + 32)
+    loop {
+        let c = json_peek(d)
+        if c < 32 { return -1 }
+        if c == 34 {
+            json_step(d)
+            return start
+        }
+        if c == 92 {
+            json_step(d)
+            if not json_escape(d) { return -1 }
+        } elif c < 128 {
+            json_emit(d, c)
+            json_step(d)
+        } else {
+            let at = read_i64(d + 16)
+            let p = read_i64(d) + at
+            let k = json_utf8(p, read_i64(d + 8) - at)
+            if k == 0 { return -1 }
+            let used = read_i64(d + 32)
+            kryos_mem_copy(read_i64(d + 24) + used, p, k)
+            write_i64(d + 32, used + k)
+            write_i64(d + 16, at + k)
+        }
+    }
+    return -1
+}
+
+@capabilities(ffi)
+fn json_digits(d: i64) -> i64 {
+    let mut n = 0
+    loop {
+        let c = json_peek(d)
+        if c < 48 or c > 57 { break }
+        json_step(d)
+        n = n + 1
+    }
+    return n
+}
+
+@capabilities(ffi)
+fn json_number(d: i64, node: i64) -> bool {
+    let minus = json_peek(d) == 45
+    if minus { json_step(d) }
+    let first = read_i64(d + 16)
+    let zero = json_peek(d) == 48
+    let n = json_digits(d)
+    if n == 0 or (zero and n > 1) { return false }
+    let mut whole = n <= 18
+    let mut v = 0
+    if whole {
+        let p = read_i64(d) + first
+        let mut i = 0
+        while i < n { v = v * 10 + get8(p + i) - 48  i = i + 1 }
+        if minus { v = 0 - v }
+    }
+    if json_peek(d) == 46 {
+        json_step(d)
+        if json_digits(d) == 0 { return false }
+        whole = false
+    }
+    let e = json_peek(d)
+    if e == 101 or e == 69 {
+        json_step(d)
+        let sign = json_peek(d)
+        if sign == 43 or sign == 45 { json_step(d) }
+        if json_digits(d) == 0 { return false }
+        whole = false
+    }
+    write_i64(node, if whole { 3 } else { 4 })
+    write_i64(node + 24, if whole { v } else { 0 })
+    return true
+}
+
+@capabilities(ffi)
+fn json_word(d: i64, word: str) -> bool {
+    let p = json_ptr_of(word)
+    let mut i = 0
+    while i < len(word) {
+        if json_peek(d) != get8(p + i) { return false }
+        json_step(d)
+        i = i + 1
+    }
+    return true
+}
+
+// True when an earlier child of this object has the same key.
+@capabilities(ffi)
+fn json_taken(d: i64, first: i64, off: i64, n: i64) -> bool {
+    let text = read_i64(d + 24)
+    let mut i = first
+    while i >= 0 {
+        let c = json_node(d, i)
+        if read_i64(c + 16) == n and mem_same(text + read_i64(c + 8), text + off, n) { return true }
+        i = read_i64(c + 48)
+    }
+    return false
+}
+
+// Reads one value and returns its index, or -1 to refuse.
+@capabilities(ffi)
+fn json_value(d: i64, depth: i64) -> i64 {
+    json_space(d)
+    let me = read_i64(d + 40)
+    if me >= read_i64(d + 56) { return -1 }
+    write_i64(d + 40, me + 1)
+    let node = json_node(d, me)
+    write_i64(node + 16, -1)
+    write_i64(node + 40, -1)
+    write_i64(node + 48, -1)
+    let c = json_peek(d)
+    if c == 34 {
+        let off = json_string(d)
+        if off < 0 { return -1 }
+        write_i64(node, 5)
+        write_i64(node + 24, off)
+        write_i64(node + 32, read_i64(d + 32) - off)
+        return me
+    }
+    if c == 123 or c == 91 {
+        if depth >= 8 { return -1 }
+        let object = c == 123
+        let close = if object { 125 } else { 93 }
+        write_i64(node, if object { 7 } else { 6 })
+        json_step(d)
+        json_space(d)
+        let mut last = -1
+        let mut count = 0
+        if json_peek(d) == close {
+            json_step(d)
+            return me
+        }
+        loop {
+            let mut off = 0
+            let mut n = -1
+            if object {
+                json_space(d)
+                off = json_string(d)
+                if off < 0 { return -1 }
+                n = read_i64(d + 32) - off
+                if json_taken(d, read_i64(node + 40), off, n) { return -1 }
+                json_space(d)
+                if json_peek(d) != 58 { return -1 }
+                json_step(d)
+            }
+            let child = json_value(d, depth + 1)
+            if child < 0 { return -1 }
+            let k = json_node(d, child)
+            write_i64(k + 8, off)
+            write_i64(k + 16, n)
+            if last < 0 { write_i64(node + 40, child) } else { write_i64(json_node(d, last) + 48, child) }
+            last = child
+            count = count + 1
+            json_space(d)
+            let next = json_peek(d)
+            json_step(d)
+            if next == close {
+                write_i64(node + 32, count)
+                return me
+            }
+            if next != 44 { return -1 }
+        }
+    }
+    if c == 116 or c == 102 {
+        if not json_word(d, if c == 116 { "true" } else { "false" }) { return -1 }
+        write_i64(node, 1)
+        write_i64(node + 24, if c == 116 { 1 } else { 0 })
+        return me
+    }
+    if c == 110 {
+        if not json_word(d, "null") { return -1 }
+        write_i64(node, 0)
+        return me
+    }
+    if c == 45 or (c >= 48 and c <= 57) {
+        if not json_number(d, node) { return -1 }
+        return me
+    }
+    return -1
+}
+
+// Reads n bytes at p. 0 when the text is not acceptable JSON. The top value
+// has index 0. Give the document back with json_done.
+@capabilities(ffi)
+fn json_read_at(p: i64, n: i64) -> i64 {
+    if n <= 0 or n > 65536 { return 0 }
+    // Every value but the first takes at least two bytes.
+    let limit = if n < 2046 { n / 2 + 2 } else { 1024 }
+    let head = 64 + limit * 56
+    let size = head + n + 8
+    let d = alloc(size)
+    write_i64(d, p)
+    write_i64(d + 8, n)
+    write_i64(d + 24, d + head)
+    write_i64(d + 48, size)
+    write_i64(d + 56, limit)
+    let mut ok = json_value(d, 0) == 0
+    if ok {
+        json_space(d)
+        ok = read_i64(d + 16) == n
+    }
+    if not ok {
+        free_bytes(d, size)
+        return 0
+    }
+    return d
+}
+
+@capabilities(ffi)
+fn json_read(text: str) -> i64 { return json_read_at(str_to_ptr(text), len(text)) }
+
+@capabilities(ffi)
+fn json_done(d: i64) {
+    if d != 0 { free_bytes(d, read_i64(d + 48)) }
+}
+
+@capabilities(ffi)
+fn json_has(d: i64, node: i64) -> bool {
+    return d != 0 and node >= 0 and node < read_i64(d + 40)
+}
+
+@capabilities(ffi)
+fn json_kind(d: i64, node: i64) -> i64 {
+    if not json_has(d, node) { return -1 }
+    return read_i64(json_node(d, node))
+}
+
+// Children of an array or object, 0 for anything else.
+@capabilities(ffi)
+fn json_count(d: i64, node: i64) -> i64 {
+    let k = json_kind(d, node)
+    if k != 6 and k != 7 { return 0 }
+    return read_i64(json_node(d, node) + 32)
+}
+
+// The i-th child, or -1.
+@capabilities(ffi)
+fn json_at(d: i64, node: i64, i: i64) -> i64 {
+    if i < 0 or i >= json_count(d, node) { return -1 }
+    let mut c = read_i64(json_node(d, node) + 40)
+    let mut left = i
+    while left > 0 {
+        c = read_i64(json_node(d, c) + 48)
+        left = left - 1
+    }
+    return c
+}
+
+// The key of a child of an object, "" otherwise.
+@capabilities(ffi)
+fn json_name(d: i64, node: i64) -> str {
+    if not json_has(d, node) { return "" }
+    let c = json_node(d, node)
+    let n = read_i64(c + 16)
+    if n <= 0 { return "" }
+    return buf_to_str(read_i64(d + 24) + read_i64(c + 8), n)
+}
+
+// The member called key, or -1.
+@capabilities(ffi)
+fn json_get(d: i64, node: i64, key: str) -> i64 {
+    if json_kind(d, node) != 7 { return -1 }
+    let want = str_to_ptr(key)
+    let n = len(key)
+    let text = read_i64(d + 24)
+    let mut i = read_i64(json_node(d, node) + 40)
+    while i >= 0 {
+        let c = json_node(d, i)
+        if read_i64(c + 16) == n and mem_same(text + read_i64(c + 8), want, n) { return i }
+        i = read_i64(c + 48)
+    }
+    return -1
+}
+
+@capabilities(ffi)
+fn json_text(d: i64, node: i64) -> str {
+    if json_kind(d, node) != 5 { return "" }
+    let c = json_node(d, node)
+    return buf_to_str(read_i64(d + 24) + read_i64(c + 24), read_i64(c + 32))
+}
+
+@capabilities(ffi)
+fn json_int(d: i64, node: i64, fallback: i64) -> i64 {
+    if json_kind(d, node) != 3 { return fallback }
+    return read_i64(json_node(d, node) + 24)
+}
+
+@capabilities(ffi)
+fn json_flag(d: i64, node: i64, fallback: bool) -> bool {
+    if json_kind(d, node) != 1 { return fallback }
+    return read_i64(json_node(d, node) + 24) == 1
+}

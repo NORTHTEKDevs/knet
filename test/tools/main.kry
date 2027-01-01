@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use addr
+use win
+use json
+use web
+use tools
+use std::ffi::{open, sym, call0, call3, cstr, read_i64}
+
+extern {
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_net_parse_ip(text: i64, len: i64, out: i64) -> i64
+}
+
+@capabilities(ffi)
+fn check(ok: bool, what: str) {
+    if ok { println("ok   " + what) } else {
+        println("FAIL " + what)
+        g_add(397, 1)
+    }
+}
+
+@capabilities(ffi)
+fn private_kb() -> i64 {
+    let k = open("kernel32.dll")
+    let p = mem_new(80)
+    call3(sym(k, "K32GetProcessMemoryInfo"), call0(sym(k, "GetCurrentProcess")), p, 72)
+    let v = read_i64(p + 56) / 1024
+    free_bytes(p, 80)
+    return v
+}
+
+@capabilities(ffi, net, crypto)
+fn start(name: str, host: str) -> i64 {
+    let d = json_read("{{\"host\":\"" + host + "\"}}")
+    let id = tools_start(name, d)
+    json_done(d)
+    return id
+}
+
+@capabilities(ffi)
+fn look(id: i64) -> str {
+    let w = json_new()
+    let have = tools_job(id, w)
+    let out = json_take(w)
+    return if have { out } else { "gone" }
+}
+
+@capabilities(ffi)
+fn alive() -> i64 { return read_i64(TOOLS_TABLE + 16) }
+
+@capabilities(ffi, net)
+fn settle() {
+    let t = web_ms()
+    while alive() > 0 and web_ms() - t < 20000 { sleep(20) }
+}
+
+@capabilities(ffi, net, crypto)
+fn jobs() {
+    check(start("nothing", "x") == -1, "no such tool is -1")
+    check(start("ping", "") == -3 and tools_why() != "", "no host is -3 with a sentence")
+    check(start("ping", "bad host!") == -3, "not a name is -3")
+    let first = start("ping", "127.0.0.1")
+    let second = start("ping", "127.0.0.1")
+    let third = start("ping", "127.0.0.1")
+    let fourth = start("ping", "127.0.0.1")
+    check(first > 0 and fourth == first + 3, "four jobs start")
+    check(start("ping", "127.0.0.1") == -2, "the fifth is -2")
+    check(tools_stop(second) and contains(look(second), "You stopped it.") and contains(look(second), "failed"), "stopped at once")
+    check(start("ping", "127.0.0.1") > 0, "room again after a stop")
+    settle()
+    check(alive() == 0, "all threads ended")
+    check(contains(look(first), "\"state\":\"done\"") and contains(look(first), "\"times\":["), "ping result: " + look(first))
+    let mut i = 0
+    while i < 40 {
+        start("ports", "1.1.1.1")
+        settle()
+        i = i + 1
+    }
+    check(look(first) == "gone" and not tools_stop(first), "only the last 32 are kept")
+    let refused = start("ports", "8.8.8.8")
+    settle()
+    check(contains(look(refused), "Only machines on your own network"), "a public address is refused")
+    let lo = start("ports", "localhost")
+    settle()
+    check(contains(look(lo), "Only machines on your own network"), "a name that leads to loopback is refused")
+
+    // memory over many jobs
+    i = 0
+    while i < 100 {
+        start("trace", "127.0.0.1")
+        settle()
+        i = i + 1
+    }
+    let before = private_kb()
+    i = 0
+    while i < 600 {
+        start("trace", "127.0.0.1")
+        settle()
+        i = i + 1
+    }
+    let after = private_kb()
+    check(after - before < 1024, "600 jobs: private memory {before} KB -> {after} KB")
+
+    // stop a running speed test: the thread must end on its own, soon
+    for wait in [400, 1500] {
+        let s = start("speed", "")
+        sleep(wait)
+        let t = web_ms()
+        tools_stop(s)
+        settle()
+        check(alive() == 0 and web_ms() - t < 1500, "speed test threads ended { web_ms() - t } ms after stop, {wait} ms after start")
+    }
+    let sp = start("speed", "")
+    let from = web_ms()
+    while alive() > 0 and web_ms() - from < 80000 { sleep(50) }
+    let said = look(sp)
+    check(contains(said, "\"state\":\"done\"") and contains(said, "\"without\":{{\"down_mbit\":"), "the speed test measures, after { web_ms() - from } ms: " + said)
+    let dv = start("devices", "")
+    sleep(1000)
+    let t2 = web_ms()
+    tools_stop(dv)
+    settle()
+    println("     device scan thread ended { web_ms() - t2 } ms after stop")
+}
+
+@capabilities(ffi, net, crypto)
+fn job_of(name: str, host: str) -> str {
+    let id = start(name, host)
+    settle()
+    return look(id)
+}
+
+// How many ports the result lists.
+fn listed(s: str) -> i64 { return len(s.split("\"port\":")) - 1 }
+
+// Open, refused and silent are three things.
+@capabilities(ffi, net, crypto)
+fn port_checks() {
+    // this PC's own address on the home network answers every port
+    let home = mem_new(64)
+    if tools_home(home) and addr_private(home + 8) {
+        let own = job_of("ports", addr_text(home + 8))
+        check(contains(own, "\"state\":\"done\"") and listed(own) == 30 and contains(own, "\"open\":false") and not contains(own, "did not answer"), "refused ports are closed: " + own)
+    } else {
+        println("skip refused ports: no private address on this PC")
+    }
+    let gone = job_of("ports", "10.254.253.252")
+    check(contains(gone, "\"state\":\"failed\"") and contains(gone, "That machine did not answer, so nothing is known about its ports."), "a machine that is not there: " + gone)
+    free_bytes(home, 64)
+}
+
+// In mode everything the name server line asks the way programs on the PC do.
+@capabilities(ffi, net, crypto)
+fn name_check() {
+    g_set(398, 1)
+    let stop = mem_new(8)
+    let before = g_get(395)
+    let (how, seen) = tools_resolver(true, stop)
+    check(how == 1 and seen == "203.0.113.5" and g_get(395) > before, "mode everything: asked as the programs ask, got {how} '" + seen + "'")
+    g_set(398, 0)
+    free_bytes(stop, 8)
+}
+
+// The words of the leak check.
+@capabilities(ffi)
+fn words_check() {
+    let way = tools_leak_says(true, true, true, true, "", false)
+    check(way == "This PC is the way out, so sites see your home connection.", "this PC is the way out: " + way)
+    let gone = tools_leak_says(true, true, false, false, "", false)
+    check(contains(gone, "Nothing could be checked through knet"), "tunnel gone: " + gone)
+    let same = tools_leak_says(true, false, true, true, "", false)
+    check(contains(same, "nothing is hidden"), "another server, same address: " + same)
+    let off = tools_leak_says(false, false, false, false, "", false)
+    check(contains(off, "not connected"), "off or trying: " + off)
+}
+
+// One request per connection to the test site; what web_answer made of it.
+@capabilities(ffi, net)
+fn parse(port: i64, count: i64, limit: i64, room: i64) {
+    let a = mem_new(16)
+    let ip = "127.77.0.10"
+    kryos_net_parse_ip(str_to_ptr(ip), len(ip), a)
+    let out = mem_new(room)
+    let q = mem_new(8)
+    put8(q, 63)
+    let mut i = 0
+    while i < count {
+        let fd = kryos_tcp_connect_addr(a, port, 0, 3000)
+        if fd <= 0 {
+            println("connect failed")
+            exit(1)
+        }
+        kryos_tcp_send(fd, q, 1)
+        let t = web_ms()
+        let (status, n) = web_answer(1, fd, web_ms() + limit, out, room)
+        let mut sum = 0
+        let mut k = 0
+        while k < n {
+            sum = (sum + get8(out + k) * (k + 1)) % 1000003
+            k = k + 1
+        }
+        if count < 50 { println("status {status} bytes {n} sum {sum} ms { web_ms() - t }") }
+        g_add(if status >= 200 { 380 } else { 380 - status }, 1)
+        tcp_close(fd)
+        i = i + 1
+    }
+    println("answers {count}: ok {g_get(380)} slow {g_get(382)} broken {g_get(384)}")
+}
+
+// tool <name> <host>: run it and print the job.
+@capabilities(ffi, net, crypto)
+fn run(name: str, host: str) {
+    let t = web_ms()
+    let id = start(name, host)
+    if id < 0 {
+        println("start said {id}")
+        return
+    }
+    while contains(look(id), "\"state\":\"running\"") { sleep(100) }
+    println(look(id))
+    println("took { web_ms() - t } ms")
+}
+
+@capabilities(ffi, net, fs, io, process, crypto)
+fn main() {
+    let a = args()
+    let mode = if len(a) > 1 { a[1] } else { "jobs" }
+    if mode == "tool" {
+        run(a[2], a[3])
+    } elif mode == "parse" {
+        parse(parse_int(a[2]), parse_int(a[3]), parse_int(a[4]), parse_int(a[5]))
+    } elif mode == "tls" {
+        let body = mem_new(4096)
+        let (status, n) = web_get("127.77.0.10", "/", 0, 5000, body, 4096)
+        println("self-signed site: status {status} bytes {n}")
+    } elif mode == "save" {
+        let n = web_save("www.cloudflare.com", "/cdn-cgi/trace", a[2], 100000, 0)
+        println("web_save {n}; file { file_exists(a[2]) }; part left { file_exists(a[2] + ".part") }")
+    } else {
+        port_checks()
+        name_check()
+        words_check()
+        jobs()
+        let failed = g_get(397)
+        println("failed: " + to_string(failed))
+        if failed != 0 { exit(1) }
+    }
+}

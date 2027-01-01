@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The Linux program: only setup and server. build.sh puts mem, addr, wire and
+// server from src/ next to this file and builds.
+//
+//   knet setup  --dir <folder> --host <name or address> --port <n> [--prefix <address/len>]
+//   knet server --dir <folder> [--practice]
+use server
+
+@capabilities(ffi, net, crypto, io, fs, process)
+fn main() {
+    let all = args()
+    let mut command = ""
+    let mut dir = ""
+    let mut host = ""
+    let mut port = 443
+    let mut prefix = ""
+    let mut practice = false
+    let mut bad = false
+    let mut i = 1
+    while i < len(all) {
+        let a = all[i]
+        let value = if i + 1 < len(all) { all[i + 1] } else { "" }
+        if i == 1 {
+            command = a
+        } elif a == "--practice" {
+            practice = true
+        } elif a == "--dir" and len(value) > 0 {
+            dir = value
+            i = i + 1
+        } elif a == "--host" and len(value) > 0 {
+            host = value
+            i = i + 1
+        } elif a == "--port" and len(value) > 0 {
+            port = server_number(value)
+            i = i + 1
+        } elif a == "--prefix" and len(value) > 0 {
+            prefix = value
+            i = i + 1
+        } else {
+            bad = true
+        }
+        i = i + 1
+    }
+    if not bad and command == "setup" {
+        let code = server_setup(dir, host, port, prefix)
+        if starts_with(code, "!") {
+            println(substr(code, 2, len(code)))
+            exit(2)
+        }
+        println("Paste this pairing code into knet on your PC. It is a secret.")
+        println(code)
+    } elif not bad and command == "server" {
+        exit(server_main(dir, practice, 0, 0))
+    } else {
+        println("knet setup --dir <folder> --host <name or address> --port <n> [--prefix <address/len>]")
+        println("knet server --dir <folder> [--practice]")
+        exit(2)
+    }
+}

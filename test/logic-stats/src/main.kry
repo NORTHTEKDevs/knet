@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use stats
+use std::ffi::{open, sym, call0, call3, read_i64, write_i64}
+
+extern {
+    fn kryos_mem_add64(p: i64, v: i64) -> i64
+    fn kryos_time_now_nanos() -> i64
+    fn kryos_time_sleep_millis(ms: i64)
+    fn kryos_net_parse_ip(text: i64, len: i64, out: i64) -> i64
+}
+
+// shared numbers, one i64 each
+let T_FAIL = 0
+let T_DONE = 8
+let T_UP = 16
+let T_DOWN = 24
+let T_STOP = 32
+let T_ROWS = 40
+let T_TAKEN = 48
+let T_REFUSED = 56
+let T_HANDLE = 64
+
+@capabilities(ffi)
+fn check(s: i64, ok: bool, what: str) {
+    if !ok {
+        if kryos_mem_add64(s + T_FAIL, 1) < 10 { println("FAIL " + what) }
+    }
+}
+
+@capabilities(ffi)
+fn total(i: i64) -> i64 {
+    let p = mem_new(56)
+    stats_totals(p)
+    let v = read_i64(p + i * 8)
+    free_bytes(p, 56)
+    return v
+}
+
+@capabilities(ffi)
+fn private_bytes() -> i64 {
+    let k = open("kernel32.dll")
+    let p = mem_new(128)
+    write_i64(p, 80)
+    call3(sym(k, "K32GetProcessMemoryInfo"), call0(sym(k, "GetCurrentProcess")), p, 80)
+    let v = read_i64(p + 72)
+    free_bytes(p, 128)
+    return v
+}
+
+@capabilities(ffi)
+fn wait_for(p: i64, n: i64) {
+    let mut ms = 0
+    while kryos_mem_add64(p, 0) < n {
+        kryos_time_sleep_millis(5)
+        ms = ms + 5
+        if ms > 60000 { println("FAIL a thread never finished")  exit(1) }
+    }
+}
+
+// --- history, ticks, events --------------------------------------------------
+
+@capabilities(ffi)
+fn test_history(s: i64) {
+    let up = mem_new(2400)
+    let down = mem_new(2400)
+    check(s, stats_history(up, down) == 0, "history starts empty")
+    stats_tick(1000)
+    stats_moved(-1, 100, 7)
+    stats_tick(1001)
+    check(s, total(2) == 100 and total(3) == 7, "rate after one second")
+    stats_moved(-1, 1003, 0)
+    stats_tick(1001)
+    check(s, stats_history(up, down) == 2, "a second tick in the same second adds nothing")
+    check(s, read_i64(up + 8) == 100, "and changes nothing")
+    stats_tick(1006)
+    let n = stats_history(up, down)
+    check(s, n == 7, "a late tick fills the missed seconds, n=" + to_string(n))
+    let mut sum = 0
+    let mut i = 2
+    while i < 7 {
+        let v = read_i64(up + i * 8)
+        check(s, v == 200 or v == 201, "spread evenly, got " + to_string(v))
+        sum = sum + v
+        i = i + 1
+    }
+    check(s, sum == 1003, "spread is exact, got " + to_string(sum))
+    // clock set back by an hour: history goes on
+    stats_tick(400)
+    stats_moved(-1, 55, 0)
+    stats_tick(401)
+    check(s, total(2) == 55, "after the clock went back, rate " + to_string(total(2)))
+    stats_moved(-1, 3000, 0)
+    stats_tick(100401)
+    check(s, stats_history(up, down) == 300, "300 seconds at most")
+    stats_moved(-1, 9, 0)
+    stats_tick(100402)
+    check(s, stats_history(up, down) == 300 and read_i64(up + 299 * 8) == 9, "newest last")
+    check(s, read_i64(up + 298 * 8) <= 1, "older before it")
+}
+
+@capabilities(ffi)
+fn test_events(s: i64) {
+    check(s, event_last() == 0, "no events yet")
+    // 67 three-byte characters are 201 bytes: the last one must go whole
+    let mut long = ""
+    let mut i = 0
+    while i < 67 { long = long + "€"  i = i + 1 }
+    let first = event_add(3, long)
+    let (k, at, text) = event_at(first)
+    check(s, first == 1 and k == 3 and at > 1700000000, "first event")
+    check(s, len(text) == 198 and text == substr(long, 0, 198), "cut between characters, " + to_string(len(text)))
+    i = 0
+    while i < 250 { event_add(1, "n" + to_string(i + 2))  i = i + 1 }
+    check(s, event_last() == 251, "numbers keep rising")
+    let (k1, a1, t1) = event_at(51)
+    check(s, k1 == 0 and t1 == "", "51 is gone")
+    let (k2, a2, t2) = event_at(52)
+    check(s, k2 == 1 and t2 == "n52", "52 is the oldest kept, " + t2)
+    let (k3, a3, t3) = event_at(252)
+    check(s, k3 == 0, "not yet written")
+}
+
+// --- one row, then more than 2048 --------------------------------------------
+
+@capabilities(ffi)
+fn test_row(s: i64) {
+    let a = mem_new(16)
+    let lit = "2001:db8::7"
+    kryos_net_parse_ip(str_to_ptr(lit), len(lit), a)
+    let up0 = total(0)
+    let h = stats_open("prog", "host.example", 443, "tunnel", "default")
+    check(s, h > 0, "handle")
+    stats_address(h, a)
+    check(s, stats_socket(h, 2, 77), "socket kept")
+    stats_moved(h, 5, 9)
+    let r = stats_row(0, false)
+    check(s, r.program == "prog" and r.host == "host.example" and r.port == 443, "names")
+    check(s, r.via == "tunnel" and r.why == "default" and r.state == "opening" and r.since > 0, "fields")
+    check(s, r.up == 5 and r.down == 9 and r.address == "2001:db8::7", "bytes and address " + r.address)
+    check(s, r.id > 0 and r.id < 9007199254740992, "id fits JavaScript")
+    check(s, stats_row(1, false).id == 0, "only one")
+    let out = mem_new(64)
+    check(s, stats_take_sockets(r.id, out) == 1 and read_i64(out) == 2 and read_i64(out + 8) == 77, "close by id")
+    check(s, stats_take_sockets(r.id, out) == 0 and stats_take_sockets(h, out) == 0, "once only")
+    check(s, !stats_socket(h, 1, 78), "a socket that comes after the close is refused")
+    stats_state(h, "failed", "No answer.")
+    stats_end(h, "")
+    stats_end(h, "again")
+    stats_moved(h, 3, 0)
+    let e = stats_row(0, true)
+    check(s, e.id == r.id and e.state == "failed" and e.says == "No answer." and e.up == 5 and e.ended > 0, "ended row")
+    check(s, stats_row(0, false).id == 0 and stats_row(1, true).id == 0, "lists")
+    check(s, total(0) == up0 + 8, "late bytes are counted once")
+    check(s, stats_take_sockets(r.id, out) == 0 and stats_take_sockets(12345, out) == 0, "stale or made up id")
+    check(s, stats_take_sockets(4611686018427387904 + 64, out) == 0 and stats_take_sockets(-1, out) == 0, "made up handle")
+}
+
+@capabilities(ffi)
+fn test_full(s: i64) {
+    let n = 2600
+    let h = mem_new(n * 8)
+    let up0 = total(0)
+    let down0 = total(1)
+    let count0 = total(5)
+    let blocked0 = total(6)
+    let mut uncounted = 0
+    let mut i = 0
+    while i < n {
+        let mut via = "tunnel"
+        if i % 100 == 0 { via = "blocked" }
+        let row = stats_open("p", "h", 1, via, "")
+        if row == -1 { uncounted = uncounted + 1 }
+        write_i64(h + i * 8, row)
+        stats_moved(row, 10, 1)
+        i = i + 1
+    }
+    check(s, uncounted == n - 2048, "2048 rows, got uncounted " + to_string(uncounted))
+    check(s, total(4) == n, "open includes the uncounted ones, " + to_string(total(4)))
+    check(s, total(5) == count0 + n and total(6) == blocked0 + 26, "total and blocked")
+    check(s, total(0) == up0 + n * 10 and total(1) == down0 + n, "bytes with a full table")
+
+    // reading all rows with the table full
+    let mut best = 999999999
+    let mut pass = 0
+    while pass < 5 {
+        let t = kryos_time_now_nanos()
+        let mut k = 0
+        while stats_row(k, false).id != 0 { k = k + 1 }
+        let us = (kryos_time_now_nanos() - t) / 1000
+        check(s, k == 2048, "read 2048 rows, got " + to_string(k))
+        if us < best { best = us }
+        pass = pass + 1
+    }
+    println("read all 2048 rows: " + to_string(best) + " us")
+
+    i = 0
+    while i < n {
+        stats_end(read_i64(h + i * 8), "")
+        i = i + 1
+    }
+    check(s, total(4) == 0, "all closed, " + to_string(total(4)))
+    check(s, total(0) == up0 + n * 10 and total(1) == down0 + n, "bytes after the end")
+}
+
+// A clock set back a few seconds (time sync) while ticks and bytes go on: each
+// tick is one second of bytes, never none and then several at once.
+@capabilities(ffi)
+fn test_clock_back(s: i64) {
+    let up = mem_new(2400)
+    let down = mem_new(2400)
+    stats_tick(200000)
+    for now in [199997, 199998, 199999, 200000, 200001] {
+        stats_moved(-1, 100, 0)
+        stats_tick(now)
+        check(s, total(2) == 100, "rate with the clock set back, at " + to_string(now) + ": " + to_string(total(2)))
+    }
+    let n = stats_history(up, down)
+    for i in [5, 4, 3, 2, 1] {
+        check(s, read_i64(up + (n - i) * 8) == 100, "history with the clock set back: " + to_string(read_i64(up + (n - i) * 8)))
+    }
+}
+
+// "Close all" while connections end on their own. Walked from the last index
+// down, no open row is missed; walked upwards, one is.
+@capabilities(ffi)
+fn test_close_all(s: i64) {
+    let n = 10
+    let h = mem_new(n * 8)
+    let out = mem_new(64)
+    for down in [true, false] {
+        let mut i = 0
+        while i < n {
+            let row = stats_open("p", "h", i, "tunnel", "")
+            write_i64(h + i * 8, row)
+            stats_socket(row, 1, i)
+            i = i + 1
+        }
+        let mut taken = 0
+        let mut step = 0
+        while step < 2048 {
+            let mut at = step
+            if down { at = 2047 - step }
+            let r = stats_row(at, false)
+            if r.id != 0 {
+                taken = taken + stats_take_sockets(r.id, out)
+                // the first one closed ends at once
+                if taken == 1 { stats_end(r.id, "") }
+            }
+            step = step + 1
+        }
+        if down { check(s, taken == n, "close all from the top reaches all, " + to_string(taken)) }
+        else { check(s, taken == n - 1, "upwards misses one, " + to_string(taken)) }
+        i = 0
+        while i < n { stats_end(read_i64(h + i * 8), "")  i = i + 1 }
+    }
+}
+
+// --- many threads ------------------------------------------------------------
+
+// Connection k is "p<k>" to "h<k>", moves only multiples of k+1, and its
+// socket is number k. Anything else in its row is another connection's.
+@capabilities(ffi)
+fn worker(s: i64, first: i64, count: i64) {
+    let window = 20
+    let hs = mem_new(window * 8)
+    let ks = mem_new(window * 8)
+    let mut old = 0
+    let mut i = 0
+    while i < count + window {
+        let slot = i % window
+        let h = read_i64(hs + slot * 8)
+        if h != 0 {
+            let k = read_i64(ks + slot * 8)
+            stats_moved(h, k + 1, 2 * (k + 1))
+            stats_end(h, "done " + to_string(k))
+            old = h
+            write_i64(hs + slot * 8, 0)
+        }
+        if i < count {
+            let k = first + i
+            let name = to_string(k)
+            let row = stats_open("p" + name, "h" + name, k % 65536, "tunnel", "w" + name)
+            check(s, row > 0, "open")
+            if !stats_socket(row, 1, k) { kryos_mem_add64(s + T_REFUSED, 1) }
+            stats_state(row, "open", "s" + name)
+            stats_moved(row, k + 1, 0)
+            stats_moved(row, k + 1, 2 * (k + 1))
+            // bytes for a connection that has ended: totals only
+            if old != 0 { stats_moved(old, 1, 1) }
+            kryos_mem_add64(s + T_UP, 3 * (k + 1))
+            kryos_mem_add64(s + T_DOWN, 4 * (k + 1))
+            if old != 0 {
+                kryos_mem_add64(s + T_UP, 1)
+                kryos_mem_add64(s + T_DOWN, 1)
+            }
+            write_i64(hs + slot * 8, row)
+            write_i64(ks + slot * 8, k)
+        }
+        i = i + 1
+    }
+    free_bytes(hs, window * 8)
+    free_bytes(ks, window * 8)
+    kryos_mem_add64(s + T_DONE, 1)
+}
+
+@capabilities(ffi)
+fn whole(s: i64, r: ConnRow, recent: bool) {
+    if recent and r.program == "p" { return }   // left over from test_full
+    let name = substr(r.program, 1, len(r.program))
+    let k = parse_int(name)
+    check(s, r.program == "p" + name and r.host == "h" + name and r.why == "w" + name, "names " + r.program + " " + r.host + " " + r.why)
+    check(s, r.port == k % 65536, "port of " + name)
+    check(s, r.up % (k + 1) == 0 and r.up <= 3 * (k + 1), "up of " + name + " = " + to_string(r.up))
+    check(s, r.down % (2 * (k + 1)) == 0 and r.down <= 4 * (k + 1), "down of " + name + " = " + to_string(r.down))
+    if recent {
+        check(s, r.says == "done " + name and r.state == "ended" and r.up == 3 * (k + 1), "ended " + name + " " + r.says)
+    } else {
+        check(s, r.says == "" or r.says == "s" + name, "says of " + name + " " + r.says)
+    }
+    kryos_mem_add64(s + T_ROWS, 1)
+}
+
+@capabilities(ffi)
+fn screen(s: i64, seen: i64) {
+    let out = mem_new(64)
+    let mut pass = 0
+    while kryos_mem_add64(s + T_STOP, 0) == 0 {
+        let mut i = 0
+        loop {
+            let r = stats_row(i, false)
+            if r.id == 0 { break }
+            whole(s, r, false)
+            // the close button, on every seventh
+            if (i + pass) % 7 == 0 {
+                if stats_take_sockets(r.id, out) == 1 {
+                    let k = read_i64(out + 8)
+                    check(s, "p" + to_string(k) == r.program, "closed " + to_string(k) + " for " + r.program)
+                    check(s, kryos_mem_add64(seen + k * 8, 1) == 0, "handles given twice " + to_string(k))
+                    kryos_mem_add64(s + T_TAKEN, 1)
+                }
+            }
+            i = i + 1
+        }
+        i = 0
+        loop {
+            let r = stats_row(i, true)
+            if r.id == 0 { break }
+            whole(s, r, true)
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+    kryos_mem_add64(s + T_DONE, 1)
+}
+
+@capabilities(ffi)
+fn ticker(s: i64) {
+    let mut now = 200000
+    while kryos_mem_add64(s + T_STOP, 0) == 0 {
+        stats_tick(now)
+        now = now + 1
+        kryos_time_sleep_millis(10)
+    }
+    kryos_mem_add64(s + T_DONE, 1)
+}
+
+@capabilities(ffi)
+fn test_threads(s: i64) {
+    let per = 3128
+    // one place for every connection of the four rounds below
+    let seen = mem_new(4 * 64 * (per / 4) * 8)
+    let up0 = total(0)
+    let down0 = total(1)
+    let count0 = total(5)
+    kryos_mem_add64(s + T_DONE, 0 - kryos_mem_add64(s + T_DONE, 0))
+    spawn screen(s, seen)
+    spawn screen(s, seen)
+    spawn ticker(s)
+    let mut first = 0
+    let mut mem1 = 0
+    let t = kryos_time_now_nanos()
+    let mut round = 0
+    while round < 4 {
+        kryos_mem_add64(s + T_DONE, 0 - kryos_mem_add64(s + T_DONE, 0))
+        let mut w = 0
+        while w < 64 {
+            spawn worker(s, first, per / 4)
+            first = first + per / 4
+            w = w + 1
+        }
+        wait_for(s + T_DONE, 64)
+        let m = private_bytes()
+        println("after " + to_string(first) + " connections: " + to_string(m / 1024) + " KB private")
+        if round == 0 { mem1 = m }
+        if round == 3 { check(s, m - mem1 < 4194304, "memory grew " + to_string((m - mem1) / 1024) + " KB") }
+        round = round + 1
+    }
+    println("64 threads, " + to_string(first) + " connections: " + to_string((kryos_time_now_nanos() - t) / 1000000) + " ms")
+    kryos_mem_add64(s + T_DONE, 0 - kryos_mem_add64(s + T_DONE, 0))
+    kryos_mem_add64(s + T_STOP, 1)
+    wait_for(s + T_DONE, 3)
+    check(s, total(0) - up0 == kryos_mem_add64(s + T_UP, 0), "up exact: " + to_string(total(0) - up0) + " of " + to_string(kryos_mem_add64(s + T_UP, 0)))
+    check(s, total(1) - down0 == kryos_mem_add64(s + T_DOWN, 0), "down exact")
+    check(s, total(5) - count0 == first and total(4) == 0, "count")
+    println("rows checked " + to_string(kryos_mem_add64(s + T_ROWS, 0)) + ", closed from the screen " + to_string(kryos_mem_add64(s + T_TAKEN, 0)) + ", refused late sockets " + to_string(kryos_mem_add64(s + T_REFUSED, 0)))
+}
+
+// Threads keep adding to a handle while its connection ends and the row is used
+// again at once. What they add is fixed by the handle, so a row with anything
+// but a multiple of it has taken bytes meant for another.
+@capabilities(ffi)
+fn mover(s: i64) {
+    let mut up = 0
+    while kryos_mem_add64(s + T_STOP, 0) == 0 {
+        let h = kryos_mem_add64(s + T_HANDLE, 0)
+        if h != 0 {
+            let m = 1 + h % 1009
+            stats_moved(h, m, 0)
+            up = up + m
+        }
+    }
+    kryos_mem_add64(s + T_UP, up)
+    kryos_mem_add64(s + T_DONE, 1)
+}
+
+@capabilities(ffi)
+fn test_reuse(s: i64) {
+    // 2047 rows held, so the one left is used again at once
+    let held = mem_new(2047 * 8)
+    let mut i = 0
+    while i < 2047 {
+        write_i64(held + i * 8, stats_open("held", "h", 1, "direct", ""))
+        i = i + 1
+    }
+    let up0 = total(0)
+    kryos_mem_add64(s + T_STOP, 0 - kryos_mem_add64(s + T_STOP, 0))
+    kryos_mem_add64(s + T_DONE, 0 - kryos_mem_add64(s + T_DONE, 0))
+    kryos_mem_add64(s + T_UP, 0 - kryos_mem_add64(s + T_UP, 0))
+    let mut w = 0
+    while w < 8 { spawn mover(s)  w = w + 1 }
+    let mut seen_bytes = 0
+    i = 0
+    while i < 20000 {
+        let h = stats_open("new", "h", 1, "tunnel", "")
+        let m = 1 + h % 1009
+        kryos_mem_add64(s + T_HANDLE, h - kryos_mem_add64(s + T_HANDLE, 0))
+        let mut look = 0
+        while look < 3 {
+            let r = stats_row(2047, false)
+            check(s, r.program == "new" and r.up % m == 0, "mixed: " + r.program + " " + to_string(r.up) + " not a multiple of " + to_string(m))
+            if r.up > 0 { seen_bytes = seen_bytes + 1 }
+            look = look + 1
+        }
+        stats_end(h, "")
+        check(s, stats_row(0, true).up % m == 0, "mixed at the end")
+        i = i + 1
+    }
+    kryos_mem_add64(s + T_STOP, 1)
+    wait_for(s + T_DONE, 8)
+    check(s, total(0) - up0 == kryos_mem_add64(s + T_UP, 0), "up exact under reuse: " + to_string(total(0) - up0) + " of " + to_string(kryos_mem_add64(s + T_UP, 0)))
+    check(s, seen_bytes > 1000, "the movers really ran against live rows, " + to_string(seen_bytes))
+    println("20000 reuses of one row under 8 adding threads, bytes seen live " + to_string(seen_bytes) + " times")
+    i = 0
+    while i < 2047 { stats_end(read_i64(held + i * 8), "")  i = i + 1 }
+}
+
+// --- speed -------------------------------------------------------------------
+
+@capabilities(ffi)
+fn hammer(s: i64, h: i64, n: i64) {
+    let mut i = 0
+    while i < n { stats_moved(h, 1500, 0)  i = i + 1 }
+    kryos_mem_add64(s + T_DONE, 1)
+}
+
+@capabilities(ffi)
+fn test_speed(s: i64) {
+    let n = 20000000
+    let h = stats_open("p", "h", 1, "tunnel", "")
+    let mut t = kryos_time_now_nanos()
+    hammer(s, h, n)
+    println("stats_moved, one thread: " + to_string((kryos_time_now_nanos() - t) * 10 / n) + " tenths of ns per call (loop included)")
+    for threads in [8, 64] {
+        let each = n / threads
+        kryos_mem_add64(s + T_DONE, 0 - kryos_mem_add64(s + T_DONE, 0))
+        t = kryos_time_now_nanos()
+        let mut w = 0
+        while w < threads {
+            spawn hammer(s, stats_open("p", "h", 1, "tunnel", ""), each)
+            w = w + 1
+        }
+        wait_for(s + T_DONE, threads)
+        println("stats_moved, " + to_string(threads) + " threads on their own rows: " + to_string((kryos_time_now_nanos() - t) * 10 / (each * threads)) + " tenths of ns wall per call")
+    }
+    t = kryos_time_now_nanos()
+    let mut i = 0
+    while i < 1000 { stats_tick(300000 + i)  i = i + 1 }
+    println("stats_tick: " + to_string((kryos_time_now_nanos() - t) / 1000000) + " us")
+}
+
+@capabilities(ffi)
+fn main() {
+    let s = mem_new(256)
+    test_history(s)
+    test_events(s)
+    test_row(s)
+    test_full(s)
+    test_close_all(s)
+    test_clock_back(s)
+    test_threads(s)
+    test_reuse(s)
+    test_speed(s)
+    let f = kryos_mem_add64(s + T_FAIL, 0)
+    if f > 0 {
+        println(to_string(f) + " checks failed")
+        exit(1)
+    }
+    println("all passed")
+}

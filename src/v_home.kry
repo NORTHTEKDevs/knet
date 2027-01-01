@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Home (design/web/home.js).
+use doc
+use store
+use v_model
+use v_parts
+use v_chart
+use v_free
+
+@capabilities(all)
+fn h_actions() -> [i64] {
+    let st = m_st()
+    let other = if m_free() { "Choose another country" } else { "Test or change server" }
+    let p = m_phase()
+    if p == "gone" { return [p_btn("Try again", "retry", "", ".pri")] }
+    if p == "leftover" { return [p_btn("Turn on again", "connect", "", ".pri"), p_btn("Restore my connection", "restore", "", "")] }
+    if p == "blocked" { return [p_btn("Try again", "connect", "", ".pri"), p_btn("Turn off", "disconnect", "", "")] }
+    if p == "down" { return [p_btn("Try again", "connect", "", ".pri"), p_btn("Turn knet off", "disconnect", "", "")] }
+    if p == "break" { return [p_btn("Turn on now", "connect", "", ".pri"), p_btn("Stay off", "disconnect", "", "")] }
+    if p == "connecting" or p == "asking" { return [p_btn("Cancel", "disconnect", "", "")] }
+    if p == "switching" { return [p_btn("Turn knet off", "disconnect", "", "")] }
+    if p == "refused" { return [p_btn("Ask again", "connect", "", ".pri"), p_btn("Use browsers and most apps instead", "connectBrowsers", "", "")] }
+    if p == "trying" { return [p_btn("Stop trying", "disconnect", "", ""), p_btn(other, "go", "servers", "")] }
+    if p == "failed" { return [p_btn("Try again", "connect", "", ".pri"), p_btn(other, "go", "servers", ""), if m_wanted() { p_btn("Turn knet off", "disconnect", "", "") } else { 0 }] }
+    if p == "on" {
+        let lost = m_elsewhere()
+        if lost != "" { return [p_btn("Try " + m_the(lost) + " again", "land", m_chosen(), "")] }
+    }
+    let nothing: [i64] = []
+    return nothing
+}
+
+@capabilities(all)
+fn h_stale() -> bool {
+    let p = m_phase()
+    return p == "gone"
+}
+
+// --- a button that opens choices ---------------------------------------------------------------
+@capabilities(all)
+fn h_open(name: str) -> bool { return uhas("menu") and us("menu") == name }
+
+// The button shows what is chosen. `menu`: what is in the open one, 0 while it is shut.
+// `cls`: "" or ".choose", which is a dialog and no menu. The caller puts its own class
+// and title on the button.
+@capabilities(all)
+fn h_picker(name: str, face: [i64], menu: i64, cls: str) -> (i64, i64) {
+    let dialog = cls != ""
+    let button = el("button", ["type", "button", "data-act", "menu", "data-arg", name, "data-k", "menu:" + name, "aria-haspopup", if dialog { "dialog" } else { "menu" }, "aria-expanded", to_string(h_open(name)), "disabled", flag(m_phase() == "gone")], face)
+    d_add(button, p_icon("chev"))
+    let open = if h_open(name) { el("div.menu" + cls, ["role", if dialog { "dialog" } else { "menu" }, "aria-label", opt(dialog, "Choose a country"), "data-k", "open:" + name], [menu]) } else { 0 }
+    return (p_k("div.picker", "p:" + name, [button, open]), button)
+}
+
+// One choice with what it means.
+@capabilities(all)
+fn h_pick(act: str, id: str, on: bool, name: str, says: str, off: bool) -> i64 {
+    let small = if says != "" { p_t("small", says) } else { 0 }
+    return el("button.choice", ["type", "button", "role", "menuitemradio", "aria-checked", to_string(on), "data-act", act, "data-arg", id, "data-k", "{act}:{id}", "disabled", flag(off)], [
+        el("span.radio", [], []), p_e("span", [p_t("b", name), small])])
+}
+
+@capabilities(all)
+fn h_pause_menu() -> i64 {
+    let mut out: [i64] = []
+    for min in m_pauses() {
+        push(out, el("button.choice", ["type", "button", "role", "menuitem", "data-act", "pause", "data-arg", min, "data-k", "pause:" + min], [p_t("b", m_pause(min))]))
+    }
+    return bundle(out)
+}
+
+// --- the card at the top ----------------------------------------------------------------------
+@capabilities(all)
+fn h_hero() -> i64 {
+    let st = m_st()
+    let s = m_sentence()
+    let kind = s[0]
+    let word = s[1]
+    let rest = s[2]
+    let detail = m_detail_says()
+    let at = m_where()
+    let p = m_phase()
+    let acts = h_actions()
+    let mut some = 0
+    for a in acts {
+        if a != 0 { some = some + 1 }
+    }
+    let cls = m_power_class()
+    let waits = p == "connecting" or p == "switching" or p == "asking"
+    let since = if p == "on" and ji(st, "since") >= 60 { ji(st, "since") } else { 0 }
+    let mut pause = 0
+    if p == "on" and not jok(st, "trial") {
+        let menu = if h_open("pause") { h_pause_menu() } else { 0 }
+        let (picker, button) = h_picker("pause", [p_icon("pause"), say("Pause")], menu, "")
+        put(button, "class", "btn")
+        put(button, "title", "Use your normal connection for a while. knet comes back by itself.")
+        pause = picker
+    }
+    let shield = if p == "break" { "shieldPause" } elif kind == "good" { "shieldOn" } elif kind == "bad" { "shieldBad" } elif kind == "warn" { "shieldWarn" } else { "shield" }
+    let ring = if waits or p == "trying" { el("svg.ring", ["viewBox", "0 0 64 64", "aria-hidden", "true"], [el("rect", ["x", "1", "y", "1", "width", "62", "height", "62", "rx", "15", "pathLength", "100"], [])]) } else { 0 }
+    let time = if since != 0 { el("small.since", ["title", "Time connected"], [say("for " + m_lasted(since))]) } else { 0 }
+    let line = if at != "" { el("p.where", ["data-k", "where"], [say(at)]) } else { 0 }
+    let warning = p == "asking" and js(st, "protection.part") == "other"
+    let why = if detail != "" { el(if warning { "p.why.warning" } else { "p.why" }, ["data-k", "why"], [say(detail)]) } else { 0 }
+    let turn = if p == "off" { el("b.turn", ["data-k", "turn"], [say("Turn on")]) } else { 0 }
+    let big = el("button.big", ["type", "button", "role", "switch", "aria-checked", to_string(m_wanted()), "aria-label", "knet: " + m_switch_word(), "data-act", "toggle", "data-k", "big", "disabled", flag(p == "gone"), "title", "Turn knet on or off (Ctrl+Enter)"], [
+        turn, el("span.sw", ["data-k", "sw"], [])])
+    if cls != "" { put(big, "class", cls) }
+    return el(if kind != "" { "header.hero." + kind } else { "header.hero" }, ["data-k", "hero"], [
+        p_k("span.mark", "mark", [p_icon(shield), ring]),
+        p_k("div.words", "words", [
+            el("div", ["data-k", "says", "aria-live", "polite", "id", "say"], [
+                p_k("h1.word", "word", [say(word + " "), time]),
+                line, el("p.say", ["data-k", "say"], [say(rest)]), why]),
+            if some > 0 and not waits { p_k("div.acts", "acts", acts) } else { 0 }]),
+        p_k("div.heroend", "end", [
+            // While knet is at work the way back stands beside the switch, so nothing on the page moves.
+            if waits { p_k("div.acts", "acts", acts) } else { pause },
+            big])])
+}
+
+// At most one thing knet would like to know, and it can always be waved away.
+@capabilities(all)
+fn h_strip(key: str, icon: str, title: str, says: str, acts: [i64]) -> i64 {
+    return el("section.ask.card", ["data-k", "ask:" + key], [p_icon(icon), p_e("div.txt", [p_t("b", title), p_t("small", says)]), p_e("div.acts", acts)])
+}
+
+@capabilities(all)
+fn h_ask() -> i64 {
+    let st = m_st()
+    let p = m_phase()
+    let n = jg(st, "network")
+    if jok(st, "trial") or not (p == "off" or p == "on" or p == "refused") or m_first_start() { return 0 }
+    if m_needs_windows() and m_asks_each_time() and not uhas("later.service") {
+        let title = if js(st, "service") == "old" { "Approve this version of knet once" } else { "Skip the Windows question from now on" }
+        return h_strip("service", "shieldOn", title, "Approve once, and knet turns on at once without asking.",
+            [p_btn("Not now", "later", "service", ".flat"), p_btn("Approve once", "approve", "", ".pri")])
+    }
+    let name = js(n, "name")
+    let kind = js(n, "kind")
+    if jkind(n) > 1 and not jok(n, "known") and kind != "none" and dj("settings") != 0 and not uhas("later.net " + name) {
+        let says = if jok(dj("settings"), "auto_on") or p == "on" { "Trust it only if it is yours." } else { "Turn knet on here, and by itself on every new network?" }
+        let shown = if name != "" { name } else { "This network" }
+        return h_strip("network", if kind == "wifi" { "wifi" } else { "laptop" }, "{shown} is new here", says, [
+            p_btn("Not now", "later", "net " + name, ".flat"), p_btn("It is mine", "known", "yes", ""), if p == "on" { 0 } else { p_btn("Turn on", "guard", "", ".pri") }])
+    }
+    return 0
+}
+
+// --- the address sites see ----------------------------------------------------------------------
+// The site the newest address was given to, when a rule will change that: its name and rule.
+@capabilities(all)
+fn h_sites_rule() -> (str, i64) {
+    let current = js(m_st(), "address.current")
+    let mut x = jfirst(jg(dj("addresses"), "now"))
+    while x != 0 {
+        if js(x, "address") == current { break }
+        x = jnext(x)
+    }
+    if x == 0 { return ("", 0) }
+    let (r, kind) = m_rule_for("", js(x, "site"))
+    if r == 0 or js(r, "action") == "tunnel" { return ("", 0) }
+    return (js(x, "site"), r)
+}
+
+@capabilities(all)
+fn h_card(kids: [i64]) -> i64 { return el("div.addr", ["data-k", "addr", "role", "group", "aria-label", "The address sites see"], kids) }
+
+@capabilities(all)
+fn h_plain(text: str, key: str) -> i64 { return el("span.v6.plain", ["data-k", key], [say(text)]) }
+
+@capabilities(all)
+fn h_quiet(ip: str, key: str) -> i64 { return p_address(ip, ji(m_st(), "address.prefix_len"), key, ".hero6.dim", true) }
+
+// The second half of the card: what it is, the address, what can be done, and more below.
+@capabilities(all)
+fn h_line(label: str, note: i64, shown: i64, acts: [i64], more: i64) -> i64 {
+    let mut some = 0
+    for a in acts {
+        if a != 0 { some = some + 1 }
+    }
+    return h_card([
+        p_k("div.lab", "lab", [p_t("span", label), note]),
+        p_k("div.line", "line", [shown, if some > 0 { p_k("div.acts", "acts", acts) } else { 0 }]),
+        more])
+}
+
+@capabilities(all)
+fn h_sub(words: str) -> i64 { return p_t("p.sub", words) }
+
+let H_ASKS: str = "Checking asks an outside web service what it sees."
+
+// The home address is what sites see: what it is, and what it tells them. `says`
+// stands below when it is known.
+@capabilities(all)
+fn h_at_home(label: str, home: str, says: i64) -> i64 {
+    let shown = if home != "" { h_quiet(home, "home") } else { h_plain("Not checked yet", "nc") }
+    let acts: [i64] = if home != "" { [0] } else { [p_btn("Check now", "check", "", "")] }
+    return h_line(label, 0, shown, acts, if home != "" { says } else { h_sub("Your home address. " + H_ASKS) })
+}
+
+// Not on: what sites see meanwhile.
+@capabilities(all)
+fn h_seen_off(home: str) -> i64 {
+    let st = m_st()
+    let p = m_phase()
+    let free = m_free()
+    let held = jok(st, "protection.holding")
+    // knet makes the addresses of some servers; of the others the window remembers what was seen.
+    let made = if m_generates() { m_made(js(st, "address.current")) } else { us("was") }
+    let has = made != ""
+    let empty = if p == "switching" { "No address yet" } elif p == "gone" { "Not known" } else { "No address right now" }
+    let last = if has { h_quiet(made, "main") } else { h_plain(empty, "noaddr") }
+    let nothing: [i64] = []
+    if p == "blocked" {
+        let label = if len(m_around()) > 0 { "Nothing that uses the tunnel reaches any site" } else { "Sites see nothing from this PC right now" }
+        let what = if m_generates() { "knet made" } else { "sites saw" }
+        return h_line(label, 0, last, nothing, if has { h_sub("The last address {what} is shown greyed. It is not in use.") } else { 0 })
+    }
+    if p == "leftover" { return h_line("Sites see nothing from this PC right now", 0, last, nothing, h_sub(if has { "The internet is blocked until you choose. The address shown is not in use." } else { "The internet is blocked until you choose." })) }
+    if p == "gone" {
+        let label = if not has { "What sites see" } elif m_generates() { "The last address knet made" } else { "The last address sites saw" }
+        return h_line(label, 0, last, nothing, h_sub("This page cannot say what sites see right now."))
+    }
+    if p == "switching" or (held and p != "down") {
+        return h_line(if has and free { "Until now sites saw" } else { "What sites see" }, 0, last, nothing, h_sub("knet is switching. This page cannot say yet which address sites will see."))
+    }
+    if p == "down" { return h_at_home("Sites reached around knet see", home, h_sub("Your home address. Nothing that should use the tunnel reaches any site.")) }
+    let mut says = 0
+    if p == "connecting" or p == "asking" { says = h_sub("Your home address, until knet is connected.") }
+    else {
+        let mut words: [i64] = [say("Your home address. It tells them roughly where you are.")]
+        if not free and jok(st, "seen.home6") and jok(st, "seen.home4") {
+            push(words, say(" Older sites (IPv4 only) see "))
+            push(words, p_t("span.ip", js(st, "seen.home4.ip")))
+            push(words, say("."))
+        }
+        says = p_e("p.sub", words)
+    }
+    return h_at_home("Sites see", home, says)
+}
+
+// On, with a place: the server's own address.
+@capabilities(all)
+fn h_seen_place(home: str, fresh: i64) -> i64 {
+    let st = m_st()
+    let free = m_free()
+    // Where the web service that saw the address takes it to be.
+    let at = js(st, "seen.tunnel4.country")
+    let other = at != "" and free and at != js(st, "server.country")
+    let in_land = if at != "" { m_the(m_land_name(at)) } else { "" }
+    let where_it = if at != "" and not other { "in {in_land} " } else { "" }
+    let mut words: [i64] = [say("An address {where_it}that others use too, instead of your home address")]
+    if home != "" {
+        push(words, say(" "))
+        push(words, p_t("span.ip", home))
+    } else { push(words, say(" (not checked yet)")) }
+    push(words, say("."))
+    if other { push(words, say(" Some sites take it for one in {in_land}.")) }
+    let instead = p_k("p.sub", "instead", words)
+    let four = js(st, "seen.tunnel4.ip")
+    let ip = if four != "" { four } else { js(st, "seen.tunnel6.ip") }
+    let was = us("was")
+    let looking = ip == "" and jkind(jg(dj("settings"), "check_address")) != 2 and ji(st, "since") < 20
+    let label = if ip != "" or was == "" or not looking { "Sites see" } else { "Until now sites saw" }
+    let note = if jok(st, "address.next_at") { p_t("span.dim", "New one in " + m_left(jf(st, "address.next_at") - jf(st, "now"))) } else { 0 }
+    let shown = if ip != "" { p_address(ip, 0, "main", ".hero6", false) } elif was != "" and looking { h_quiet(was, "main") } else { h_plain("Not checked yet", "nc") }
+    let acts = [if ip != "" or looking { 0 } else { p_btn("Check now", "check", "", "") }, if jok(st, "address.can_move") { fresh } else { 0 }, if ip != "" { p_btn("Copy", "copyAddress", "", "") } else { 0 }]
+    let below = if ip != "" { instead } else { p_k("p.sub", "look", [say(if looking { "knet is asking a web service what it sees." } else { H_ASKS })]) }
+    return h_line(label, note, shown, acts, below)
+}
+
+// The address sites see: the second half of the card, on the same line as the words above it.
+@capabilities(all)
+fn h_seen() -> i64 {
+    let st = m_st()
+    let p = m_phase()
+    let free = m_free()
+    let home4 = js(st, "seen.home4.ip")
+    let home = if m_place() and home4 != "" { home4 } else { m_home_ip() }
+    if m_first_start() {
+        return h_card([p_t("p.free", "Free, without an account, and there is nothing to set up."),
+            p_t("p.dim", "It does not make you anonymous: cookies and sign-ins still tell sites who you are.")])
+    }
+    if p != "on" { return h_seen_off(home) }
+
+    let why = if free { "Goes to " + m_moves() + ". Running downloads stop. (N)" } else { "Shortcut: N" }
+    let fresh = put(p_btn_kids([p_icon("renew"), say("New address")], "newAddress", "", ""), "title", why)
+    if m_place() { return h_seen_place(home, fresh) }
+
+    let gen = m_generates()
+    let pr = m_practice()
+    let six = js(st, "seen.tunnel6.ip")
+    let v4 = js(st, "seen.tunnel4.ip")
+    let server = if six != "" { six } else { v4 }
+    let choice = js(st, "address.choice")
+    let current = js(st, "address.current")
+    let prefix = ji(st, "address.prefix_len")
+    let mut site = ""
+    let mut rule = 0
+    if gen and choice == "site" {
+        let (s, r) = h_sites_rule()
+        site = s
+        rule = r
+    }
+    let refused = if gen and jok(dj("settings"), "only_generated") { "Older sites (IPv4 only) are refused, as you chose." } else { "" }
+    let mut label = "Sites see"
+    if not gen { label = if choice == "server" { "Sites see the server's own address" } else { "This setup uses one address" } }
+    elif choice == "site" {
+        if rule != 0 {
+            let next = m_next_word(js(rule, "action"))
+            label = "{site} was given this. Next time: {next}"
+        } else { label = "The newest address a site was given" }
+    }
+    elif choice == "connection" { label = "The address of the newest connection" }
+    let mut note = 0
+    if gen {
+        if choice == "site" { note = put(p_btn("See all addresses", "go", "addresses", ".flat.inline"), "title", "See which site has which address") }
+        elif choice == "timer" { note = p_t("span.dim", if jok(st, "address.next_at") { "New one in " + m_left(jf(st, "address.next_at") - jf(st, "now")) } else { "" }) }
+        elif choice == "connection" { note = p_btn("See addresses made", "go", "addresses", ".flat.inline") }
+        else { note = p_t("span.dim", "Stays until you ask") }
+    }
+    let mut shown = 0
+    if gen { shown = if current != "" { p_address(current, prefix, "main", ".hero6", false) } else { h_plain("No site has asked yet", "none") } }
+    else { shown = if server != "" { p_address(server, prefix, "main", ".hero6", false) } else { h_plain("Not checked yet", "nc") } }
+    let copy = if (gen and current != "") or (not gen and server != "") { p_btn("Copy", "copyAddress", "", "") } else { 0 }
+
+    let mut words: [i64] = [say("Without knet they would see ")]
+    push(words, if home != "" { p_t("span.ip", home) } else { say("your home address (not checked yet)") })
+    push(words, say(". "))
+    if jok(st, "local") {
+        push(words, say("Sites still see your home connection."))
+        push(words, say(if gen { " Newer sites (IPv6) see a made-up address of it." } else { "" }))
+        push(words, say(if refused != "" { " " + refused } else { "" }))
+    } elif refused != "" { push(words, say(refused)) }
+    elif pr { push(words, say(if gen { "Only the second half is new here. The first half still points to your home." } else { "Nothing is made up here: the practice server sends from your own home address." })) }
+    else {
+        let seen = if v4 != "" { v4 + ", " } else { "" }
+        push(words, say("An older site (IPv4 only) sees {seen}the server's one address."))
+    }
+    return h_line(label, note, shown, [if gen { fresh } else { 0 }, copy], p_k("p.sub", "more", words))
+}
+
+// --- the choices -------------------------------------------------------------------------------
+@capabilities(all)
+fn h_face(icon: str, label: str, value: str, full: str) -> [i64] {
+    return [p_icon(icon), p_e("span.face", [p_t("small", label), el("b", ["title", full], [say(value)])])]
+}
+
+// The user's own servers in the list of countries.
+@capabilities(all)
+fn h_own() -> i64 {
+    let mut own: [i64] = []
+    let mut v = jfirst(dj("servers"))
+    while v != 0 {
+        let kind = js(v, "kind")
+        let name = js(v, "name")
+        if kind != "free" and (kind != "practice" or jok(v, "chosen")) and f_fits(name) {
+            let says = if kind == "practice" { "For practice" } elif kind == "way" { "Your file" } elif kind == "rented" { "Rented" } else { "" }
+            let id = m_text(jg(v, "id"))
+            push(own, el("button.land", ["type", "button", "data-act", "useServer", "data-arg", id, "data-k", "useServer:" + id, "aria-pressed", to_string(jok(v, "chosen"))], [
+                p_icon("check"), el("span.cut", ["title", name], [say(name)]), p_t("small", says)]))
+        }
+        v = jnext(v)
+    }
+    if len(own) == 0 { return 0 }
+    return p_k("section.from", "from:own", [p_e("p", [p_t("b", "Your own")]), p_e("div.lands", own)])
+}
+
+@capabilities(all)
+fn h_server_tile() -> i64 {
+    let mut menu = 0
+    if h_open("server") {
+        menu = bundle([
+            f_finder(),
+            p_k("div.scroll", "scroll", [f_countries(true), h_own()]),
+            p_k("div.menufoot", "foot", [p_btn("Add a file or a server", "go", "servers", ".flat")])])
+    }
+    let place = m_place()
+    let icon = if m_practice() { "laptop" } elif place { "globe" } else { "server" }
+    let name = m_choice_name()
+    let (picker, button) = h_picker("server", h_face(icon, if place { "Country" } else { "Server" }, name, name), menu, ".choose")
+    put(button, "title", "Choose a country (C)")
+    return picker
+}
+
+@capabilities(all)
+fn h_mode_tile() -> i64 {
+    let st = m_st()
+    let mode = js(st, "mode")
+    let mut menu = 0
+    if h_open("mode") {
+        let part = m_part_note()
+        let mut out: [i64] = []
+        for k in m_modes() {
+            let says = m_mode_says(k) + (if k == "everything" and part != "" { " " + part } else { "" })
+            push(out, h_pick("mode", k, mode == k, m_mode(k)[0], says, false))
+        }
+        push(out, p_k("div.menufoot", "foot", [p_btn("Set up a single program", "how", "", ".flat")]))
+        menu = bundle(out)
+    }
+    let (picker, button) = h_picker("mode", h_face("apps", "What goes through", m_mode(mode)[1], m_mode(mode)[0]), menu, "")
+    return picker
+}
+
+// How often a free server makes room for another one.
+@capabilities(all)
+fn h_move_tile() -> i64 {
+    let minutes_set = m_opt(dj("settings"), "move_minutes")
+    let now = if minutes_set == "" { "0" } else { minutes_set }
+    let mut menu = 0
+    if h_open("move") {
+        let mut out: [i64] = [el("p.menusay", ["data-k", "why"], [say("knet goes to " + m_moves() + ". Downloads and calls that are running then stop.")])]
+        for m in m_moves_list() { push(out, h_pick("move", m, m == now, m_move(m), "", false)) }
+        menu = bundle(out)
+    }
+    let known = m_move(now)
+    let value = if known != "" { known } else { "Every {now} minutes" }
+    let (picker, button) = h_picker("move", h_face("renew", "Address changes", value, value), menu, "")
+    return picker
+}
+
+@capabilities(all)
+fn h_choice_tile() -> i64 {
+    let st = m_st()
+    let can = jok(st, "address.can_generate")
+    let now = if can { js(st, "address.choice") } else { "server" }
+    let minutes = m_opt(st, "address.minutes")
+    let mut menu = 0
+    if h_open("choice") {
+        let mut out: [i64] = []
+        if not can {
+            let way = if m_practice() { p_btn("Give this PC spare addresses", "go", "settings", ".flat.inline") } else { say("The server has no spare addresses.") }
+            push(out, p_k("p.menusay", "why", [say("This setup has one address only. "), way]))
+        }
+        for k in m_choices() { push(out, h_pick("choice", k, now == k, m_choice(k)[1], m_choice_says(k), not can and k != "server")) }
+        if now == "timer" {
+            push(out, p_k("label.menufoot.mins", "foot", [say("Every "),
+                el("input", ["type", "number", "min", "1", "max", "1440", "value", minutes, "data-change", "minutes", "data-k", "minutes", "aria-label", "Minutes between changes"], []),
+                say(" minutes")]))
+        }
+        menu = bundle(out)
+    }
+    let value = if now == "timer" { "Every {minutes} min" } else { m_choice(now)[1] }
+    let (picker, button) = h_picker("choice", h_face("renew", "Address changes", value, value), menu, "")
+    return picker
+}
+
+@capabilities(all)
+fn h_tiles() -> i64 {
+    let last = if m_way() { 0 } elif m_free() { h_move_tile() } else { h_choice_tile() }
+    return el(if m_way() { "section.tiles.two" } else { "section.tiles" }, ["data-k", "tiles", "aria-label", "Choices"], [h_server_tile(), h_mode_tile(), last])
+}
+
+// --- the way traffic takes --------------------------------------------------------------------------
+// The connection with this id among the open and the ended ones, 0 when it is not listed.
+@capabilities(all)
+fn h_conn(id: str) -> i64 {
+    let conns = dj("conns")
+    let open = jwith(jg(conns, "open"), "id", id)
+    return if open != 0 { open } else { jwith(jg(conns, "recent"), "id", id) }
+}
+
+// What is picked: its kind and the rest ("station" and "laptop"), both "" for nothing.
+@capabilities(all)
+fn h_sel() -> (str, str) {
+    let sel = us("sel")
+    let at = m_index(sel, "|", 0)
+    if at < 0 { return (sel, "") }
+    return (substr(sel, 0, at), substr(sel, at + 1, len(sel)))
+}
+
+// Four columns of one width: who it is, and under it what they can see now.
+@capabilities(all)
+fn h_route(told: bool) -> i64 {
+    let parties = m_parties()
+    let links = m_links()
+    let bypass = m_bypass()
+    let (kind, arg) = h_sel()
+    let picked = if kind == "conn" { h_conn(arg) } else { 0 }
+    let via = js(picked, "via")
+    let mut row: [i64] = []
+    for i in 0..4 {
+        let id = parties[i * 3]
+        let cls = if i < 3 { links[i * 2] } else { "" }
+        let mut link = 0
+        if cls != "" {
+            let lit = if via != "" and via != "tunnel" { "idle" } else { cls }
+            let on_it = if lit == "cut" or lit == "enc-off" { p_icon("x") } elif lit == "enc" { p_t("em", links[i * 2 + 1]) } else { 0 }
+            link = p_e("span.link." + lit, [el("i", [], []), on_it])
+        }
+        let icon = if i == 0 { "laptop" } elif i == 1 { "wifi" } elif i == 2 { "server" } else { "globe" }
+        push(row, el("button.station", ["type", "button", "data-k", "st:" + id, "data-act", "station", "data-arg", id, "aria-expanded", to_string(kind == "station" and arg == id)], [
+            p_e("span.rail", [p_icon(icon), link]), p_t("b", parties[i * 3 + 1]), p_t("small", parties[i * 3 + 2])]))
+    }
+    let mut words = bypass[1]
+    if picked != 0 and (via == "direct" or via == "blocked" or via == "tunnel") {
+        let who = p_program_name(picked)
+        let host = js(picked, "host")
+        words = if via == "direct" { "{who} to {host} goes straight from home" } elif via == "blocked" { "{who} to {host} is stopped here" } else { "{who} to {host} goes through the tunnel" }
+    }
+    let amber = if via != "" { if via == "direct" { "on" } elif via == "blocked" { "none" } else { "dim" } } else { bypass[0] }
+    let mut who = 0
+    if not told {
+        who = p_btn("Who can see what", "station", if kind == "station" { arg } else { "provider" }, ".flat.inline")
+        put(who, "data-k", "who")
+    }
+    return el("section.route.card", ["data-k", "route", "aria-label", "The path your traffic takes"], [
+        p_k("div.stations", "stations", row),
+        p_k("p.legend", "legend", [p_e("span.around." + amber, [el("i", [], []), say(words)]), who])])
+}
+
+// The longer version of the four columns, for the state things are in now:
+// key, name, words.
+@capabilities(all)
+fn h_who() -> [str] {
+    let st = m_st()
+    let p = m_phase()
+    let pr = m_practice()
+    let on = p == "on"
+    let out = if jok(st, "local") { 0 } else { len(m_around()) }
+    let runs = m_runs()
+    let mut keeps = " You trust the service with that."
+    if m_free() {
+        keeps = if runs == "riseup" { " Riseup says it keeps no record of your address." }
+            elif runs == "university" { " VPN Gate keeps your home address for three months or more, and where you went for two weeks or more." }
+            elif runs == "volunteer" { " It is the computer of a stranger. Your home address is kept for three months or more, and where you went for two weeks or more." } else { "" }
+    }
+    let mut provider = "Which sites you visit, when and how much."
+    let mut server = "Nothing: knet is not using it."
+    let mut site = "Your home address, and what you send them."
+    if p == "gone" or p == "switching" or p == "leftover" or (p == "asking" and jok(st, "protection.holding")) {
+        provider = "Not known right now."
+        server = provider
+        site = provider
+    } elif p == "blocked" {
+        provider = if out > 0 { "Only what goes direct." } else { "Nothing while blocked." }
+        server = "Nothing while blocked."
+        site = if out > 0 { "Only what goes direct, and it shows your home address." } else { "Nothing while blocked." }
+    } elif p == "down" {
+        provider = "Which sites you reach directly, when and how much."
+        server = "Nothing: it is out of reach."
+        site = "For anything that goes direct, your home address."
+    } elif on and pr {
+        server = "The practice server runs on this PC."
+        site = "Your home address, what you send, and cookies you carry."
+    } elif on and m_place() {
+        let also = if out > 0 or js(st, "mode") != "everything" { " It also sees what goes direct." } else { "" }
+        provider = "That you use a VPN, when and how much. Not the sites behind it." + also
+        server = "Your home address and which sites you visit, not what is inside https pages." + keeps
+        let inside = if m_free() { "in " + m_the(m_here()) + " " } else { "" }
+        site = "An address {inside}that others use too. Cookies and sign-ins still give you away."
+    } elif on {
+        let also = if out > 0 { " It also sees what goes direct." } else { "" }
+        provider = "That you talk to your server, when and how much. Not the sites behind it." + also
+        server = "Which sites go through it, not what is inside https pages. Whoever rents it to you could see the same."
+        site = "The server's network instead of your home. Cookies and sign-ins still give you away."
+    }
+    let name = if m_place() { if m_free() { m_parties()[7] } else { "The VPN service" } } else { "Your server" }
+    return ["provider", "Your internet provider", provider, "server", name, server, "site", "Sites", site,
+        "laptop", "Around knet", "What goes direct is seen by your provider and the site as always."]
+}
+
+@capabilities(all)
+fn h_who_table(id: str) -> i64 {
+    let who = h_who()
+    let mut rows: [i64] = [p_t("caption", "Who can see what")]
+    for i in 0..4 {
+        push(rows, p_k(if who[i * 3] == id { "tr.hl" } else { "tr" }, who[i * 3], [el("th", ["scope", "row"], [say(who[i * 3 + 1])]), p_t("td", who[i * 3 + 2])]))
+    }
+    return p_e("table", rows)
+}
+
+@capabilities(all)
+fn h_station(id: str) -> i64 {
+    let mut act = 0
+    if id == "laptop" { act = p_btn("Settings", "go", "settings", "") }
+    elif id == "provider" { act = p_btn("Run a leak check", "runTool", "leaks", "") }
+    elif id == "server" { act = p_btn(if m_free() { "Change country" } elif m_way() { "Test or change country" } else { "Test or change server" }, "go", "servers", "") }
+    elif id == "site" { act = p_btn("See addresses", "go", "addresses", "") }
+    return el("div.detail.who", ["data-k", "who", "role", "region", "aria-label", "Who can see what"], [
+        h_who_table(id),
+        p_e("div.whoacts", [act, p_btn("Done", "sel", "", ".flat")])])
+}
+
+@capabilities(all)
+fn h_proxy_steps() -> i64 {
+    let port = m_text(jg(m_st(), "proxy.port"))
+    return p_k("div.steps", "steps", [
+        p_e("p", [p_t("b", "Point a program at knet. "), say("In the program, look for Settings, then Network or Connection, then Proxy. If it asks for a kind, choose SOCKS5 or HTTP. Then paste this. Only programs set up this way use knet.")]),
+        p_e("div.acts", [p_btn("Copy 127.0.0.1:{port}", "copy", "127.0.0.1:{port}", ".pri"), p_btn("Or use browsers and most apps", "mode", "browsers", "")])])
+}
+
+@capabilities(all)
+fn h_detail() -> i64 {
+    let (kind, arg) = h_sel()
+    if kind == "station" { return h_station(arg) }
+    if kind == "how" { return p_k("div.detail", "howto", [h_proxy_steps(), p_btn("Done", "sel", "", ".flat")]) }
+    if kind == "conn" {
+        let c = h_conn(arg)
+        if c == 0 { return p_k("div.detail", "gone", [p_t("span.dim", "That connection is no longer listed."), p_btn("Done", "sel", "", ".flat")]) }
+        let host = js(c, "host")
+        let program = js(c, "program")
+        let state = js(c, "state")
+        let who = p_program_name(c)
+        let over = if state == "ended" or state == "failed" { "It has ended. " } else { "" }
+        let (next, by) = m_changed(c)
+        return el("div.detail", ["data-k", "conn:" + m_text(jg(c, "id")), "role", "region", "aria-label", host], [
+            p_e("div.what", [
+                el("b", ["title", host], [say("{who} to {host}")]),
+                p_e("span.dim", [say(over), say(p_route_says(c))]),
+                p_next_note(c, next, by)]),
+            p_e("div.rowacts", p_conn_actions(c, next, by)),
+            p_e("div.acts", [p_btn("All of this program", "subject", "program|" + program, ""), p_btn("This site", "subject", "site|" + host, ""), p_btn("Done", "sel", "", ".flat")])])
+    }
+    return p_subject(kind, arg)
+}
+
+// --- connected now ----------------------------------------------------------------------------------
+// Rows in the order of their bytes, then of their ids: a merge sort of their places.
+@capabilities(all)
+fn h_order(sizes: [i64], ids: [i64]) -> [i64] {
+    let n = len(sizes)
+    let mut a: [i64] = []
+    let mut b: [i64] = []
+    for i in 0..n {
+        push(a, i)
+        push(b, i)
+    }
+    let mut width = 1
+    while width < n {
+        let mut at = 0
+        while at < n {
+            let mid = min(at + width, n)
+            let end = min(at + width * 2, n)
+            let mut i = at
+            let mut k = mid
+            for to in at..end {
+                let first = i < mid and (k >= end or sizes[a[i]] > sizes[a[k]] or (sizes[a[i]] == sizes[a[k]] and ids[a[i]] <= ids[a[k]]))
+                if first {
+                    b[to] = a[i]
+                    i = i + 1
+                } else {
+                    b[to] = a[k]
+                    k = k + 1
+                }
+            }
+            at = end
+        }
+        for i in 0..n { a[i] = b[i] }
+        width = width * 2
+    }
+    return a
+}
+
+// The busiest open connections; rows do not move about under the pointer or the keyboard.
+@capabilities(all)
+fn h_top(open: i64) -> [i64] {
+    let mut list: [i64] = []
+    let mut sizes: [i64] = []
+    let mut ids: [i64] = []
+    let mut c = jfirst(open)
+    while c != 0 {
+        push(list, c)
+        push(sizes, ji(c, "down") + ji(c, "up"))
+        push(ids, ji(c, "id"))
+        c = jnext(c)
+    }
+    if us("hold") != "" {
+        let mut held: [i64] = []
+        for id in m_split(us("hold"), ",") {
+            for i in 0..len(list) {
+                if to_string(ids[i]) == id {
+                    push(held, list[i])
+                    break
+                }
+            }
+        }
+        if len(held) > 0 { return held }
+    }
+    let order = h_order(sizes, ids)
+    let mut top: [i64] = []
+    let rows = if un("liveRows", 0) != 0 { un("liveRows", 0) } else { 4 }
+    for i in 0..min(rows, len(order)) { push(top, list[order[i]]) }
+    return top
+}
+
+@capabilities(all)
+fn h_live() -> i64 {
+    let conns = dj("conns")
+    let open = jg(conns, "open")
+    let old = h_stale()
+    let (kind, arg) = h_sel()
+    let mut body = 0
+    if conns == 0 { body = p_loading("conns") }
+    else {
+        let top = h_top(open)
+        if len(top) == 0 {
+            let empty = if not m_wanted() { "Connections appear here while knet is on." }
+                elif m_phase() != "on" { "Nothing is connected through knet right now." }
+                elif js(m_st(), "mode") == "apps" { "No connections yet. Only programs set to use knet appear here." }
+                else { "No connections yet. Open a web page and it shows up here." }
+            body = el("p.none", ["data-k", "empty"], [say(empty)])
+        } else {
+            let mut rows: [i64] = []
+            for c in top {
+                let id = m_text(jg(c, "id"))
+                let host = js(c, "host")
+                let name = p_program_name(c)
+                let rate = rate_of(ji(c, "id"))
+                let amount = if old or rate < 0 { m_bytes((ji(c, "down") + ji(c, "up")) as f64) } else { m_rate(rate as f64) }
+                push(rows, el("button.lrow", ["type", "button", "data-k", "lv:" + id, "data-act", "pickConn", "data-arg", id, "data-row", id, "aria-expanded", to_string(kind == "conn" and arg == id)], [
+                    el("span.cut", ["title", name], [say(name)]), el("span.cut.dim", ["title", host], [say(host)]),
+                    p_t("span.num", amount), p_route_mark(js(c, "via"))]))
+            }
+            body = p_k("div.lrows", "lrows", rows)
+        }
+    }
+    let count = jn(open)
+    let all = if count > 0 { "All {count} connections" } else { "Connections" }
+    return el(if old { "section.card.panel.live.old" } else { "section.card.panel.live" }, ["data-k", "live", "aria-label", "Busiest connections"], [
+        p_e("div.phead", [p_t("h2", if old { "Last seen connected" } else { "Connected now" }), p_btn(all, "go", "connections", ".flat.small")]),
+        body])
+}
+
+// --- the page -----------------------------------------------------------------------------------------
+// Nothing is connected and nothing moved lately: no two empty boxes. With the free servers
+// the countries stand here then, also right after turning off.
+@capabilities(all)
+fn h_nothing() -> bool {
+    let p = m_phase()
+    if p == "on" or h_stale() or jn(jg(dj("conns"), "open")) > 0 { return false }
+    if m_free() and (p == "off" or p == "trying" or p == "failed" or p == "refused") { return true }
+    let history = dj("history")
+    return history != 0 and not ch_any(jg(history, "down")) and not ch_any(jg(history, "up"))
+}
+
+@capabilities(all)
+fn h_soon() -> i64 {
+    if m_free() { return f_quick() }
+    return el("p.soon.card", ["data-k", "soon"], [p_icon("list"), say("What is connected, and how much goes through knet, shows here while it is on.")])
+}
+
+// A large window with nothing going on yet has room to say it without being asked.
+@capabilities(all)
+fn h_told() -> i64 {
+    let (kind, arg) = h_sel()
+    return el("section.card.panel.who.all", ["data-k", "whoall", "aria-label", "Who can see what"], [p_e("div.phead", [p_t("h2", "Who can see what")]), h_who_table(if kind == "station" { arg } else { "" })])
+}
+
+@capabilities(all)
+fn h_home() -> i64 {
+    let st = m_st()
+    let wide = uon("wide")
+    let still = h_nothing()
+    let tells = wide and still
+    let (kind, arg) = h_sel()
+    let sel = kind != "" and not (tells and kind == "station")
+    let top = [p_k("section.now.card", "now", [h_hero(), h_seen()]), h_ask(), h_tiles(), h_route(tells)]
+    let cls = (if wide { ".wide" } else { "" }) + (if jok(st, "trial") { ".ontrial" } else { "" })
+    let picked = if sel or (still and not (wide and m_free())) { "div.lower.picked" } else { "div.lower" }
+    let detail = if sel { h_detail() } else { 0 }
+    // The cards keep their places whether knet is on or off: only what is beside or under them changes.
+    if wide {
+        push(top, if still { h_told() } else { ch_chart(h_stale()) })
+        let under = if still { if sel { 0 } else { h_soon() } } else { h_live() }
+        return p_k("div.home" + cls, "home", [p_k("div.col", "col", top), p_k(picked, "lower", [detail, under])])
+    }
+    let mut lower: [i64] = [detail]
+    if not sel {
+        if still { push(lower, h_soon()) }
+        else {
+            push(lower, ch_chart(h_stale()))
+            push(lower, h_live())
+        }
+    }
+    return p_k("div.home" + cls, "home", [p_k("div.col", "col", top), p_k(picked, "lower", lower)])
+}

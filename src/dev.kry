@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Where packets come from and go to: the Wintun adapter, or for tests a UDP
+// socket on 127.0.0.1 that carries one packet per datagram.
+//
+// One thread reads (dev_wait, dev_read, dev_release). Sending (dev_room,
+// dev_send) may come from any thread, one at a time: the stack holds its lock.
+use mem
+use wintun
+use std::ffi::{open, sym, call1, call3, call4, call5, call6, cstr, read_i64, write_i64, write_i32}
+
+// 0 kind, 8 socket or session, 16 length out, 24 receive buffer, 32 send
+// buffer, 40 pollfd, 48 recv, 56 send, 64 WSAPoll, 72 the adapter
+let DEV_BLOCK = 80
+let DEV_UDP = 1
+let DEV_WINTUN = 2
+let DEV_ROOM = 65536
+
+@capabilities(ffi)
+fn dev_block(kind: i64) -> i64 {
+    let d = mem_new(DEV_BLOCK)
+    write_i64(d, kind)
+    write_i64(d + 16, mem_new(8))
+    return d
+}
+
+// A loopback address: family 2, port and address in network order.
+@capabilities(ffi)
+fn dev_loopback(sa: i64, port: i64) {
+    mem_zero(sa, 16)
+    put8(sa, 2)
+    put16(sa + 2, port)
+    put8(sa + 4, 127)
+    put8(sa + 7, 1)
+}
+
+// Test device: bound to 127.0.0.1:mine, talking to 127.0.0.1:theirs. 0 on failure.
+@capabilities(ffi)
+fn dev_udp(mine: i64, theirs: i64) -> i64 {
+    let ws = open("ws2_32.dll")
+    let tmp = mem_new(512)
+    call3(sym(ws, "WSAStartup"), 514, tmp, 0)
+    let s = call3(sym(ws, "socket"), 2, 2, 17)
+    let bind_ = sym(ws, "bind")
+    let sa = tmp + 448
+    dev_loopback(sa, mine)
+    if (call3(bind_, s, sa, 16) & 4294967295) != 0 { return 0 }
+    dev_loopback(sa, theirs)
+    if (call3(sym(ws, "connect"), s, sa, 16) & 4294967295) != 0 { return 0 }
+    let size = tmp + 480
+    write_i32(size, 8388608)
+    let setopt = sym(ws, "setsockopt")
+    call5(setopt, s, 65535, 4098, size, 4)
+    call5(setopt, s, 65535, 4097, size, 4)
+    // Non-blocking, so that draining stops when the queue is empty.
+    write_i32(size, 1)
+    call3(sym(ws, "ioctlsocket"), s, 2147772030, size)
+
+    let d = dev_block(DEV_UDP)
+    write_i64(d + 8, s)
+    write_i64(d + 24, mem_new(DEV_ROOM))
+    write_i64(d + 32, mem_new(DEV_ROOM))
+    let pf = mem_new(16)
+    write_i64(pf, s)
+    write_i64(d + 40, pf)
+    write_i64(d + 48, sym(ws, "recv"))
+    write_i64(d + 56, sym(ws, "send"))
+    write_i64(d + 64, sym(ws, "WSAPoll"))
+    return d
+}
+
+// The adapter. 0 when the library, the adapter or the session cannot be had.
+@capabilities(all)
+fn dev_wintun(dll: str, name: str) -> i64 {
+    if not wintun_load(dll) { return 0 }
+    let adapter = wintun_adapter(name)
+    if adapter == 0 { return 0 }
+    let session = wintun_start(adapter, 4194304)
+    if session == 0 { return 0 }
+    let d = dev_block(DEV_WINTUN)
+    write_i64(d + 8, session)
+    write_i64(d + 72, adapter)
+    return d
+}
+
+// Sleeps until packets are waiting.
+@capabilities(all)
+fn dev_wait(d: i64) {
+    if read_i64(d) == DEV_UDP {
+        let pf = read_i64(d + 40)
+        write_i32(pf + 8, 768)
+        call3(read_i64(d + 64), pf, 1, 4294967295)
+    } else {
+        wintun_wait(read_i64(d + 8), 60000)
+    }
+}
+
+// The next packet, its length at len_out, or 0 when nothing is waiting.
+@capabilities(all)
+fn dev_read(d: i64, len_out: i64) -> i64 {
+    if read_i64(d) == DEV_UDP {
+        let buf = read_i64(d + 24)
+        let n = call4(read_i64(d + 48), read_i64(d + 8), buf, DEV_ROOM, 0) & 4294967295
+        if n > DEV_ROOM { return 0 }
+        write_i64(len_out, n)
+        return buf
+    }
+    let out = read_i64(d + 16)
+    write_i64(out, 0)
+    let p = wintun_read(read_i64(d + 8), out)
+    if p != 0 { write_i64(len_out, read_i64(out) & 4294967295) }
+    return p
+}
+
+@capabilities(all)
+fn dev_release(d: i64, p: i64) {
+    if read_i64(d) == DEV_WINTUN { wintun_release(read_i64(d + 8), p) }
+}
+
+// True when the adapter's session is over and will give nothing more.
+@capabilities(all)
+fn dev_gone(d: i64) -> bool {
+    if read_i64(d) == DEV_UDP { return false }
+    return wintun_dead()
+}
+
+// Room to build a packet of n bytes, or 0: the ring is full, try again later.
+@capabilities(all)
+fn dev_room(d: i64, n: i64) -> i64 {
+    if read_i64(d) == DEV_UDP { return read_i64(d + 32) }
+    return wintun_room(read_i64(d + 8), n)
+}
+
+@capabilities(all)
+fn dev_send(d: i64, p: i64, n: i64) {
+    if read_i64(d) == DEV_UDP {
+        call4(read_i64(d + 56), read_i64(d + 8), p, n, 0)
+    } else {
+        wintun_send(read_i64(d + 8), p)
+    }
+}

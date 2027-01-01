@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Drives the OpenVPN core for test/ovpn/*.py. No sockets to servers and no real
+// clock: the script carries the packets and says what time it is.
+//
+//   ovpntest serve <port>          one command per UDP datagram on 127.0.0.1
+//   ovpntest confs <file>          each line a .ovpn file in hex; says what the reader made
+//   ovpntest overrun               reads past a guarded buffer: must die
+//
+// Every packet from outside is copied so that it ends where memory ends, and so
+// does the buffer for the answer: one byte too far ends the program.
+use mem
+use addr
+use ovpn
+use std::ffi::{open, sym, call4, read_i32, read_i64, write_i32, write_i64}
+
+extern {
+    fn kryos_udp_open(addr: i64, port: i64) -> i64
+    fn kryos_udp_send(fd: i64, addr: i64, port: i64, data: i64, len: i64) -> i64
+    fn kryos_udp_recv(fd: i64, buf: i64, room: i64, from: i64, ms: i64) -> i64
+    fn kryos_file_open(path: i64, len: i64, mode: i64) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_key_free(h: i64) -> i64
+    fn kryos_tlsmem_free(h: i64) -> i64
+    fn kryos_aead_key(kind: i64, key: i64, n: i64) -> i64
+    fn kryos_cbc_key(key: i64, n: i64, opening: i64) -> i64
+    fn kryos_mac_key(kind: i64, key: i64, n: i64) -> i64
+    fn kryos_random_bytes(p: i64, n: i64) -> i32
+}
+
+// A block that ends where memory ends: one byte past it kills the program.
+@capabilities(ffi)
+fn guarded() -> i64 {
+    let k = open("kernel32.dll")
+    let base = call4(sym(k, "VirtualAlloc"), 0, 131072, 12288, 4)
+    let old = mem_new(8)
+    call4(sym(k, "VirtualProtect"), base + 65536, 65536, 1, old)
+    return base + 65536
+}
+
+// n bytes copied from p so that they end at the guard.
+@capabilities(ffi)
+fn edge(end: i64, p: i64, n: i64) -> i64 {
+    if n > 0 { kryos_mem_copy(end - n, p, n) }
+    return end - n
+}
+
+@capabilities(ffi)
+fn text_at(p: i64, n: i64) -> str { return if n > 0 { buf_to_str(p, n) } else { "" } }
+
+@capabilities(ffi)
+fn yes(b: bool) -> str { return if b { "yes" } else { "no" } }
+
+@capabilities(ffi)
+fn put_str(p: i64, s: str) { if len(s) > 0 { kryos_mem_copy(p, str_to_ptr(s), len(s)) } }
+
+// --- the served state --------------------------------------------------------
+
+let T_O = 0
+let T_NOW = 8
+let T_SEC = 16
+let T_FD = 24
+let T_FROM = 32
+let T_IN = 40
+let T_OUT = 48
+let T_REPLY = 56
+let T_SEED = 64
+// the packets of this session, the last 128: length, 2048 bytes
+let T_SEEN_N = 72
+let T_SEEN = 80
+// texts to change: length, 4096 bytes
+let T_TEXTS_N = 88
+let T_TEXTS = 96
+// the file of the last C
+let T_FILE_N = 104
+let T_FILE = 112
+let T_WORK = 120
+
+@capabilities(all)
+fn reply(t: i64, tag: i64, p: i64, n: i64) {
+    let b = read_i64(t + T_REPLY)
+    put8(b, tag)
+    if n > 0 { kryos_mem_copy(b + 1, p, n) }
+    let from = read_i64(t + T_FROM)
+    kryos_udp_send(read_i64(t + T_FD), from, read_i64(from + 16), b, n + 1)
+}
+
+@capabilities(all)
+fn reply_text(t: i64, tag: i64, s: str) {
+    let b = mem_new(len(s) + 1)
+    put_str(b, s)
+    reply(t, tag, b, len(s))
+    free_bytes(b, len(s) + 1)
+}
+
+// n: a packet for the server
+@capabilities(all)
+fn drain(t: i64) {
+    let o = read_i64(t + T_O)
+    if o == 0 { return }
+    let out = read_i64(t + T_OUT) - OV_OUT
+    let mut i = 0
+    while i < 200 {
+        let n = ovpn_tick(o, read_i64(t + T_NOW), read_i64(t + T_SEC), out)
+        if n == 0 { return }
+        reply(t, 110, out, n)
+        i = i + 1
+    }
+    reply(t, 33, 0, 0)
+}
+
+// e: state, heard, mtu, key id, cipher, v4, v6, name servers 8, then the sentence
+@capabilities(all)
+fn status(t: i64) {
+    let o = read_i64(t + T_O)
+    let v = mem_new(1024)
+    let mut n = 208
+    if o != 0 {
+        write_i64(v, ovpn_state(o))
+        write_i64(v + 8, ovpn_heard(o))
+        write_i64(v + 16, ovpn_mtu(o))
+        write_i64(v + 24, read_i64(ov_key(o, 0) + OK_ID))
+        write_i64(v + 32, read_i64(o + OO_USED))
+        ovpn_net(o, v + 48, v + 64)
+        let mut i = 0
+        while ovpn_dns(o, i, v + 80 + min(i, 7) * 16) { i = i + 1 }
+        write_i64(v + 40, i)
+        let s = ovpn_says(o)
+        put_str(v + n, s)
+        n = n + len(s)
+    }
+    reply(t, 101, v, n)
+    free_bytes(v, 1024)
+}
+
+fn describe(c: OvpnConf) -> str { return "ok " + c.host + " " + to_string(c.port) + (if c.tcp { " tcp" } else { " udp" }) + " remotes=" + to_string(c.remotes) + " login=" + (if c.login { "yes" } else { "no" }) + " ignored=" + c.ignored }
+
+@capabilities(all)
+fn load(t: i64, p: i64, n: i64) {
+    // user and password with two bytes of length each, then the file
+    ovpn_free(read_i64(t + T_O))
+    write_i64(t + T_O, 0)
+    let un = get16(p)
+    let user = text_at(p + 2, un)
+    let pn = get16(p + 2 + un)
+    let pass = text_at(p + 4 + un, pn)
+    let at = 4 + un + pn
+    let c = ovpn_conf_text(text_at(p + at, n - at))
+    write_i64(t + T_SEEN_N, 0)
+    write_i64(t + T_TEXTS_N, 0)
+    write_i64(t + T_FILE_N, n - at)
+    if n > at { kryos_mem_copy(read_i64(t + T_FILE), p + at, n - at) }
+    if c.error != "" {
+        reply_text(t, 99, "conf: " + c.error)
+        return
+    }
+    let o = ovpn_new(c, user, pass)
+    write_i64(t + T_O, o)
+    reply_text(t, 99, if o == 0 { "new: " + ovpn_why() } else { describe(c) })
+    ovpn_conf_free(c)
+}
+
+// --- changed input -----------------------------------------------------------
+
+// A ring of the last things that came: how many ever, then length and bytes each.
+@capabilities(all)
+fn keep(count: i64, ring: i64, places: i64, room: i64, p: i64, n: i64) {
+    if n < 1 or n > room { return }
+    let e = ring + (read_i64(count) % places) * (room + 8)
+    write_i64(e, n)
+    kryos_mem_copy(e + 8, p, n)
+    write_i64(count, read_i64(count) + 1)
+}
+
+@capabilities(all)
+fn random(t: i64, most: i64) -> i64 {
+    // xorshift, so that a seed gives the same run again
+    let mut x = read_i64(t + T_SEED)
+    x = x ^ (x << 13)
+    x = x ^ ((x >> 7) & 144115188075855871)
+    x = x ^ (x << 17)
+    write_i64(t + T_SEED, x)
+    return ((x >> 16) & 281474976710655) % most
+}
+
+@capabilities(all)
+fn noise(t: i64, d: i64, n: i64) {
+    let mut i = 0
+    while i + 8 <= n {
+        random(t, 2)
+        write_i64(d + i, read_i64(t + T_SEED))
+        i = i + 8
+    }
+    while i < n {
+        put8(d + i, random(t, 256))
+        i = i + 1
+    }
+}
+
+// One of the packets or texts kept, at d. Its length.
+@capabilities(all)
+fn pick(t: i64, count: i64, ring: i64, places: i64, room: i64, d: i64) -> i64 {
+    let n = min(read_i64(count), places)
+    if n == 0 { return 0 }
+    let e = ring + random(t, n) * (room + 8)
+    kryos_mem_copy(d, e + 8, read_i64(e))
+    return read_i64(e)
+}
+
+@capabilities(all)
+fn mutate(t: i64, d: i64, n: i64) -> i64 {
+    let how = random(t, 6)
+    if how == 0 and n > 0 {
+        let times = 1 + random(t, 4)
+        let mut i = 0
+        while i < times {
+            let at = random(t, n)
+            put8(d + at, get8(d + at) ^ (1 << random(t, 8)))
+            i = i + 1
+        }
+        return n
+    }
+    if how == 1 and n > 0 { return random(t, n) }
+    if how == 2 {
+        let more = 1 + random(t, 64)
+        noise(t, d + n, more)
+        return n + more
+    }
+    if how == 3 and n >= 24 {
+        // the front, where lengths, counts and numbers are
+        put8(d + random(t, 24), if random(t, 2) == 0 { 255 } else { random(t, 256) })
+        return n
+    }
+    if how == 4 and n >= 8 {
+        write_i64(d + random(t, n - 7), if random(t, 2) == 0 { -1 } else { random(t, 1000000) })
+        return n
+    }
+    let m = random(t, 200)
+    noise(t, d, m)
+    return m
+}
+
+// A control packet that fits this session as far as anybody could know it, with
+// something in it that does not.
+@capabilities(all)
+fn fitting(t: i64, o: i64, d: i64) -> i64 {
+    let k = ov_key(o, 0)
+    let kinds = [4, 4, 4, 4, 5, 8, 3, 11]
+    let kind = kinds[random(t, 8)]
+    put8(d, (kind << 3) | if random(t, 8) == 0 { random(t, 8) } else { read_i64(k + OK_ID) })
+    if random(t, 16) == 0 { noise(t, d + 1, 8) } else { kryos_mem_copy(d + 1, o + OO_PEER, 8) }
+    let acks = if random(t, 3) == 0 { 0 } else { random(t, 10) }
+    put8(d + 9, acks)
+    let mut at = 10
+    let mut i = 0
+    while i < acks {
+        put32(d + at, if random(t, 4) == 0 { random(t, 4294967296) } else { random(t, read_i64(k + OK_NEXT_OUT) + 2) })
+        at = at + 4
+        i = i + 1
+    }
+    if acks > 0 {
+        if random(t, 16) == 0 { noise(t, d + at, 8) } else { kryos_mem_copy(d + at, o + OO_SID, 8) }
+        at = at + 8
+    }
+    put32(d + at, if random(t, 16) == 0 { random(t, 4294967296) } else { read_i64(k + OK_NEXT_IN) + random(t, 14) })
+    let n = random(t, 64)
+    noise(t, d + at + 4, n)
+    // the head of a TLS record, so that it is taken for one
+    if n > 5 and random(t, 2) == 0 {
+        put8(d + at + 4, 20 + random(t, 5))
+        put16(d + at + 5, 771)
+        put16(d + at + 7, random(t, 80))
+    }
+    return at + 4 + n
+}
+
+@capabilities(all)
+fn quiet_drain(o: i64, now: i64, out: i64) {
+    let mut i = 0
+    while ovpn_tick(o, now, 1800000000, out) != 0 {
+        i = i + 1
+        if i > 200 {
+            println("FAIL it never stops sending")
+            exit(1)
+        }
+    }
+}
+
+// Puts the state back as it was in the picture; what was made since is freed.
+// What was freed since stays so: those numbers then stand for nothing.
+@capabilities(all)
+fn put_back(o: i64, was: i64) {
+    let mut i = 0
+    while i < 10 {
+        let at = OO_KEYS + (i & 1) * OK_SIZE + if i < 2 { OK_TLS } else { OK_SEAL + ((i >> 1) - 1) * 8 }
+        let h = read_i64(o + at)
+        if h != 0 and h != read_i64(was + at) {
+            if i < 2 { kryos_tlsmem_free(h) } else { kryos_key_free(h) }
+        }
+        i = i + 1
+    }
+    kryos_mem_copy(o, was, OO_SIZE)
+}
+
+// kind 0: only data packets, the session lives on. 1: everything.
+// v: calls, packets for the inner side, sessions broken, state 4
+@capabilities(all)
+fn fuzz_network(t: i64, count: i64, kind: i64, v: i64) {
+    let o = read_i64(t + T_O)
+    let out = read_i64(t + T_OUT) - OV_OUT
+    let work = read_i64(t + T_WORK)
+    let was = mem_new(OO_SIZE)
+    kryos_mem_copy(was, o, OO_SIZE)
+    let state = ovpn_state(o)
+    let mut now = read_i64(t + T_NOW)
+    let mut given = 0
+    let mut broken = 0
+    let mut failed = 0
+    let mut i = 0
+    while i < count {
+        i = i + 1
+        let mut n = 0
+        let how = random(t, 8)
+        if how == 7 and kind == 1 {
+            n = fitting(t, o, work)
+        } else {
+            n = pick(t, t + T_SEEN_N, read_i64(t + T_SEEN), 128, 2048, work)
+            if how == 6 {
+                n = random(t, 1500)
+                noise(t, work, n)
+                if n > 0 { put8(work, (random(t, 12) << 3) | random(t, 8)) }
+            } elif how > 0 { n = mutate(t, work, n) }
+        }
+        if kind == 0 and n > 0 and (get8(work) >> 3) != 6 and (get8(work) >> 3) != 9 { put8(work, 72 | read_i64(ov_key(o, 0) + OK_ID)) }
+        let got = ovpn_from_network(o, edge(read_i64(t + T_IN), work, n), n, out, now)
+        if got < 0 or got > n {
+            println("FAIL more came out than went in")
+            exit(1)
+        }
+        if got > 0 { given = given + 1 }
+        if random(t, 8) == 0 {
+            now = now + random(t, 40)
+            quiet_drain(o, now, out)
+        }
+        if random(t, 16) == 0 {
+            let m = random(t, 1700)
+            noise(t, work, min(m, 60))
+            ovpn_from_inner(o, edge(read_i64(t + T_IN), work, m), m, out, now)
+        }
+        if ovpn_state(o) != state or read_i64(o + OO_AGAIN) != 0 or (kind == 1 and random(t, 200) == 0) {
+            if ovpn_state(o) == 4 { failed = failed + 1 }
+            elif read_i64(o + OO_AGAIN) != 0 { broken = broken + 1 }
+            quiet_drain(o, now, out)
+            now = now + random(t, 70000)
+            quiet_drain(o, now, out)
+            put_back(o, was)
+            now = read_i64(t + T_NOW)
+        }
+    }
+    put_back(o, was)
+    free_bytes(was, OO_SIZE)
+    write_i64(v, i)
+    write_i64(v + 8, given)
+    write_i64(v + 16, broken)
+    write_i64(v + 24, failed)
+}
+
+let TOKENS = [",", ",,", " ", "\"", "'", "\\", "0", "-1", "99999999999999999999", "255.255.255.255", "::", "::1", "/", ":", "[", "]", ",ping ", ",ping-restart ", ",peer-id ",
+    ",ifconfig ", ",ifconfig-ipv6 ", ",dhcp-option DNS ", ",dns server 1 address ", ",cipher ", ",comp-lzo ", ",compress ", ",tun-mtu ", ",link-mtu ", ",auth-token ", ",auth-token-user ", ",protocol-flags ",
+    ",key-derivation ", ",push-continuation 2", ",fragment ", "PUSH_REPLY", "AUTH_FAILED", ",TEMP[backoff ", "RESTART", "AUTH_PENDING,timeout ", "\n", "\t", "=", "10.8.0.2"]
+
+let WORDS = [" ", "\n", "\r\n", "\t", "\"", "'", "\\", "#", ";", "0", "-1", "99999999999999999999", "<ca>\n", "\n</ca>\n", "<cert>\n", "\n</cert>\n", "\n<key>\n", "\n</key>\n", "\n<connection>\n",
+    "\n</connection>\n", "\n<tls-auth>\n", "\n</tls-auth>\n", "\n<tls-crypt>\n", "\n<tls-crypt-v2>\n", "\n</tls-crypt-v2>\n", "\n<auth-user-pass>\n", "\n</auth-user-pass>\n", "\n<x>\n", "\nremote ",
+    "\nport ", "\nproto ", "\nproto-force ", "\ncipher ", "\ndata-ciphers ", "\nauth ", "\nkeepalive ", "\nping ", "\nverify-x509-name ", "\npull-filter ignore ", "\npull-filter accept ", "\nremote-cert-ku ",
+    "\nremote-cert-eku ", "\nkey-direction ", "\nsetenv opt ", "\nifconfig ", "\nifconfig-ipv6 ", "\ndhcp-option DNS ", "\ndns server 1 address ", "\nmssfix ", "\ntun-mtu ", "\nlink-mtu ", "\ncompress ",
+    "\ncomp-lzo no", "\nremote-random\n", "\n\"", "-----BEGIN ", "-----END ", "-----", "=", ":", "255", "[inline]", "server", "tcp", "udp", "tap"]
+
+// Puts a word into the text at d, over what is there or between it.
+@capabilities(all)
+fn word_in(t: i64, d: i64, n: i64, word: str) -> i64 {
+    let k = len(word)
+    let at = random(t, n + 1)
+    if random(t, 2) == 0 and at + k <= n {
+        put_str(d + at, word)
+        return n
+    }
+    let mut i = n
+    while i > at {
+        i = i - 1
+        put8(d + i + k, get8(d + i))
+    }
+    put_str(d + at, word)
+    return n + k
+}
+
+@capabilities(all)
+fn garble(t: i64, d: i64, n: i64, words: [str]) -> i64 {
+    let mut m = n
+    let mut i = 1 + random(t, 5)
+    while i > 0 {
+        i = i - 1
+        let how = random(t, 8)
+        if how < 5 { m = word_in(t, d, m, words[random(t, len(words))]) }
+        elif how == 5 and m > 0 { put8(d + random(t, m), 1 + random(t, 255)) }
+        elif how == 6 and m > 1 {
+            // a piece again somewhere else, or many times the same
+            let a = random(t, m)
+            let k = min(m - a, 1 + random(t, 300))
+            let b = random(t, m)
+            let mut j = 0
+            while j < k and b + j < m {
+                put8(d + b + j, get8(d + a + if random(t, 50) == 0 { 0 } else { j }))
+                j = j + 1
+            }
+        } elif how == 7 and random(t, 4) == 0 { m = random(t, m + 1) }
+    }
+    return m
+}
+
+// What the server says inside TLS. v: calls, state 2, state 4, state 1 again
+@capabilities(all)
+fn fuzz_messages(t: i64, count: i64, v: i64) {
+    let o = read_i64(t + T_O)
+    let out = read_i64(t + T_OUT) - OV_OUT
+    let work = read_i64(t + T_WORK)
+    let was = mem_new(OO_SIZE)
+    kryos_mem_copy(was, o, OO_SIZE)
+    let A = mem_new(16)
+    let B = mem_new(16)
+    let mut up = 0
+    let mut failed = 0
+    let mut again = 0
+    let mut i = 0
+    while i < count {
+        i = i + 1
+        let k = ov_key(o, 0)
+        write_i64(k + OK_PHASE, 3)
+        write_i64(o + OO_STATE, 1)
+        let mut now = read_i64(t + T_NOW) + 1000
+        if random(t, 8) == 0 {
+            // the key message
+            write_i64(k + OK_GOT, 0)
+            write_i64(k + OK_MESSAGE_N, 0)
+            noise(t, work, 80)
+            put32(work, 0)
+            put8(work + 4, 2)
+            let n = 71 + random(t, 2200)
+            put16(work + 69, if random(t, 3) == 0 { random(t, 65536) } else { n - 71 })
+            let m = if n > 75 { pick(t, t + T_TEXTS_N, read_i64(t + T_TEXTS), 64, 4096, work + 71) } else { 0 }
+            if random(t, 4) == 0 { put8(work + random(t, 71), random(t, 256)) }
+            let mut at = 0
+            while at < n and read_i64(k + OK_PHASE) != 0 {
+                let part = min(n - at, 1 + random(t, n))
+                ov_plain(o, k, edge(read_i64(t + T_IN), work + at, part), part, now)
+                at = at + part
+            }
+        } else {
+            let mut turns = 1 + random(t, 2)
+            while turns > 0 and read_i64(k + OK_PHASE) != 0 and ovpn_state(o) != 4 {
+                turns = turns - 1
+                let mut n = pick(t, t + T_TEXTS_N, read_i64(t + T_TEXTS), 64, 4096, work)
+                n = garble(t, work, n, TOKENS)
+                if random(t, 8) != 0 {
+                    put8(work + n, 0)
+                    n = n + 1
+                }
+                ov_plain(o, k, edge(read_i64(t + T_IN), work, n), n, now)
+            }
+        }
+        let state = ovpn_state(o)
+        if state == 2 { up = up + 1 }
+        if state == 4 { failed = failed + 1 }
+        if state == 1 and read_i64(o + OO_AGAIN) != 0 { again = again + 1 }
+        // everything a caller asks for, with whatever is in the settings now
+        ovpn_net(o, A, B)
+        let mut d = 0
+        while ovpn_dns(o, d, A) { d = d + 1 }
+        let mtu = ovpn_mtu(o)
+        if d > 16 or mtu < 576 or mtu > OV_INNER_MAX or (ovpn_says(o) == "" and state == 4) {
+            println("FAIL settings nobody can use: " + to_string(d) + " name servers, MTU " + to_string(mtu))
+            exit(1)
+        }
+        if state == 2 {
+            let n = ovpn_from_inner(o, edge(read_i64(t + T_IN), work, mtu), mtu, out, now)
+            if n < mtu or n > 1492 {
+                println("FAIL a packet of " + to_string(n) + " bytes from " + to_string(mtu))
+                exit(1)
+            }
+        }
+        quiet_drain(o, now, out)
+        now = now + random(t, 200000)
+        quiet_drain(o, now, out)
+        put_back(o, was)
+    }
+    write_i64(v, i)
+    write_i64(v + 8, up)
+    write_i64(v + 16, failed)
+    write_i64(v + 24, again)
+    free_bytes(was, OO_SIZE)
+    free_bytes(A, 16)
+    free_bytes(B, 16)
+}
+
+// v: calls, files that were good
+@capabilities(all)
+fn fuzz_reader(t: i64, count: i64, v: i64) {
+    let work = read_i64(t + T_WORK)
+    let end = guarded()
+    let mut fine = 0
+    let mut i = 0
+    while i < count {
+        i = i + 1
+        let n = read_i64(t + T_FILE_N)
+        kryos_mem_copy(work, read_i64(t + T_FILE), n)
+        let m = min(garble(t, work, n, WORDS), 65535)
+        let c = ov_read(edge(end, work, m), m)
+        if c.error == "" {
+            fine = fine + 1
+            let mut k = 0
+            while k < c.remotes {
+                let r = ovpn_conf_remote(c, k)
+                if r.0 == "" or r.1 < 1 or r.1 > 65535 {
+                    println("FAIL a server without a name or port")
+                    exit(1)
+                }
+                k = k + 1
+            }
+            let o = ovpn_new(c, "user", "word")
+            if o == 0 {
+                println("FAIL a good file makes no state: " + ovpn_why())
+                exit(1)
+            }
+            ovpn_free(o)
+        }
+        ovpn_conf_free(c)
+    }
+    write_i64(v, i)
+    write_i64(v + 8, fine)
+}
+
+// --- speed -------------------------------------------------------------------
+
+// Packets of one IP packet each, sealed, then sealed and opened again by the same
+// state: it gets the same keys for both ways. v: ms, ms, how many came back
+@capabilities(all)
+fn bench(t: i64, p: i64, n: i64, count: i64, v: i64) {
+    let o = read_i64(t + T_O)
+    let k = ov_key(o, 0)
+    let key = mem_new(64)
+    kryos_random_bytes(key, 64)
+    let mut i = 0
+    while i < 4 {
+        kryos_key_free(read_i64(k + OK_SEAL + i * 8))
+        write_i64(k + OK_SEAL + i * 8, 0)
+        i = i + 1
+    }
+    let cipher = read_i64(o + OO_USED)
+    if cipher < 5 {
+        let size = if cipher == 4 { 32 } else { 8 + cipher * 8 }
+        write_i64(k + OK_SEAL, kryos_aead_key(if cipher == 4 { 2 } else { 1 }, key, size))
+        write_i64(k + OK_OPEN, kryos_aead_key(if cipher == 4 { 2 } else { 1 }, key, size))
+        kryos_mem_copy(k + OK_NONCE_IN, k + OK_NONCE_OUT, 12)
+    } else {
+        let auth = read_i64(o + OG_AUTH)
+        write_i64(k + OK_SEAL, kryos_cbc_key(key, cipher * 8 - 24, 0))
+        write_i64(k + OK_OPEN, kryos_cbc_key(key, cipher * 8 - 24, 1))
+        write_i64(k + OK_MAC_OUT, kryos_mac_key(auth, key, ov_digest_len(auth)))
+        write_i64(k + OK_MAC_IN, kryos_mac_key(auth, key, ov_digest_len(auth)))
+    }
+    free_bytes(key, 64)
+    write_i64(k + OK_LAST, -1)
+    write_i64(k + OK_PACKET, 0)
+    let now = read_i64(t + T_NOW)
+    let out = mem_new(OV_OUT)
+    let back = mem_new(OV_OUT)
+    let a = mem_ms()
+    i = 0
+    while i < count {
+        ovpn_from_inner(o, p, n, out, now)
+        i = i + 1
+    }
+    let b = mem_ms()
+    let mut good = 0
+    i = 0
+    while i < count {
+        let m = ovpn_from_inner(o, p, n, out, now)
+        if ovpn_from_network(o, out, m, back, now) == n { good = good + 1 }
+        i = i + 1
+    }
+    write_i64(v, b - a)
+    write_i64(v + 8, mem_ms() - b)
+    write_i64(v + 16, good)
+    free_bytes(out, OV_OUT)
+    free_bytes(back, OV_OUT)
+}
+
+@capabilities(all)
+fn serve(port: i64) {
+    let lo = mem_new(16)
+    addr_read("127.0.0.1", lo)
+    let fd = kryos_udp_open(lo, port)
+    if fd < 0 {
+        println("FAIL cannot open the port")
+        exit(1)
+    }
+    let t = mem_new(128)
+    write_i64(t + T_FD, fd)
+    write_i64(t + T_FROM, mem_new(32))
+    write_i64(t + T_IN, guarded())
+    write_i64(t + T_OUT, guarded())
+    write_i64(t + T_REPLY, mem_new(65600))
+    write_i64(t + T_SEEN, mem_new(128 * 2056))
+    write_i64(t + T_TEXTS, mem_new(64 * 4104))
+    write_i64(t + T_FILE, mem_new(65600))
+    write_i64(t + T_WORK, mem_new(131072))
+    let got = mem_new(65600)
+    println("ready")
+    loop {
+        // command, now, sec, data
+        let n = kryos_udp_recv(fd, got, 65535, read_i64(t + T_FROM), 900000)
+        if n < 17 {
+            println("FAIL nothing more came")
+            exit(1)
+        }
+        let cmd = get8(got)
+        write_i64(t + T_NOW, (get32(got + 1) << 32) | get32(got + 5))
+        write_i64(t + T_SEC, (get32(got + 9) << 32) | get32(got + 13))
+        let now = read_i64(t + T_NOW)
+        let p = got + 17
+        let m = n - 17
+        let out = read_i64(t + T_OUT) - OV_OUT
+        if cmd == 81 {
+            ovpn_free(read_i64(t + T_O))
+            reply(t, 46, 0, 0)
+            return
+        }
+        if cmd == 67 { load(t, p, m) }
+        if cmd == 72 { reply(t, 110, out, ovpn_hello(out)) }
+        // the hello, then what came back
+        if cmd == 82 and m >= 14 { reply(t, if ovpn_hello_reply(p, edge(read_i64(t + T_IN), p + 14, m - 14), m - 14) { 121 } else { 122 }, 0, 0) }
+        if cmd == 76 {
+            write_i64(t + T_SEED, 1 | (get32(p) << 32) | get32(p + 4))
+            let v = mem_new(64)
+            fuzz_reader(t, get32(p + 8), v)
+            reply(t, 102, v, 64)
+            free_bytes(v, 64)
+        }
+        let o = read_i64(t + T_O)
+        if o != 0 {
+            if cmd == 83 { ovpn_start(o, get8(p) == 1, now) }
+            if cmd == 65 {
+                let k = ovpn_from_inner(o, edge(read_i64(t + T_IN), p, m), m, out, now)
+                if k > 0 { reply(t, 110, out, k) }
+            }
+            if cmd == 90 {
+                // count 4, then the packet
+                let v = mem_new(64)
+                bench(t, p + 4, m - 4, get32(p), v)
+                reply(t, 102, v, 64)
+                free_bytes(v, 64)
+            }
+            if cmd == 80 { keep(t + T_TEXTS_N, read_i64(t + T_TEXTS), 64, 4096, p, m) }
+            if cmd == 70 or cmd == 77 {
+                // seed 8, count 4, kind 1
+                write_i64(t + T_SEED, 1 | (get32(p) << 32) | get32(p + 4))
+                let v = mem_new(64)
+                if cmd == 70 { fuzz_network(t, get32(p + 8), get8(p + 12), v) } else { fuzz_messages(t, get32(p + 8), v) }
+                reply(t, 102, v, 64)
+                free_bytes(v, 64)
+            }
+            if cmd == 78 {
+                keep(t + T_SEEN_N, read_i64(t + T_SEEN), 128, 2048, p, m)
+                let k = ovpn_from_network(o, edge(read_i64(t + T_IN), p, m), m, out, now)
+                if k > 0 { reply(t, 112, out, k) }
+            }
+            if cmd == 66 {
+                let k = ovpn_bye(o, out)
+                if k > 0 { reply(t, 110, out, k) }
+            } else { drain(t) }
+        }
+        status(t)
+    }
+}
+
+// --- the reader --------------------------------------------------------------
+
+// The whole file in memory, its length at len_at.
+@capabilities(all)
+fn slurp(path: str, len_at: i64) -> i64 {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 {
+        println("FAIL cannot read the case file")
+        exit(1)
+    }
+    let room = 33554432
+    let buf = alloc(room)
+    let mut got = 0
+    loop {
+        let n = kryos_file_read(fd, buf + got, room - got)
+        if n <= 0 { break }
+        got = got + n
+    }
+    kryos_file_close(fd)
+    write_i64(len_at, got)
+    return buf
+}
+
+@capabilities(all)
+fn one_conf(p: i64, n: i64) {
+    let c = ovpn_conf_text(text_at(p, n))
+    if c.error != "" {
+        println(c.error)
+        return
+    }
+    let mut s = describe(c)
+    let mut i = 0
+    while i < c.remotes {
+        let r = ovpn_conf_remote(c, i)
+        s = s + " | " + r.0 + " " + to_string(r.1) + (if r.2 { " tcp" } else { " udp" })
+        i = i + 1
+    }
+    let o = ovpn_new(c, if c.login { "user" } else { "" }, "word")
+    println(s + " | " + (if o == 0 { ovpn_why() } else { "state" }))
+    ovpn_free(o)
+    ovpn_conf_free(c)
+}
+
+@capabilities(all)
+fn confs(path: str) {
+    let len_at = mem_new(8)
+    let buf = slurp(path, len_at)
+    let n = read_i64(len_at)
+    let text = alloc(1048576)
+    let mut at = 0
+    while at < n {
+        let mut k = 0
+        while at + 1 < n and get8(buf + at) != 10 {
+            put8(text + k, hex_digit(get8(buf + at)) * 16 + hex_digit(get8(buf + at + 1)))
+            k = k + 1
+            at = at + 2
+        }
+        at = at + 1
+        one_conf(text, k)
+    }
+}
+
+fn nibble(c: i64) -> i64 { return if c >= 97 { c - 87 } else { c - 48 } }
+
+// The words of every line of the file (words.py). A line there is one line for ov_words
+// as hex, "-" the empty one. Out goes how many, then each word as hex, "-" an empty one.
+@capabilities(all)
+fn words(path: str) {
+    let g = alloc(OG_SIZE)
+    let line = alloc(8192)
+    for row in file_read(path).split("\n") {
+        let t = row.trim()
+        if t == "" { continue }
+        let mut n = 0
+        if t != "-" {
+            let p = str_to_ptr(t)
+            n = len(t) / 2
+            for i in 0..n { put8(line + i, nibble(get8(p + i * 2)) * 16 + nibble(get8(p + i * 2 + 1))) }
+        }
+        let count = ov_words(g, line, n)
+        let mut out = to_string(count)
+        if count > 0 {
+            for i in 0..count {
+                let e = g + OG_WORDS + i * 16
+                let size = read_i64(e + 8)
+                out = out + " " + (if size == 0 { "-" } else { hex_of(read_i64(e), size) })
+            }
+        }
+        println(out)
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mode = if len(a) > 1 { a[1] } else { "" }
+    if mode == "serve" and len(a) == 3 { serve(parse_int(a[2])) }
+    elif mode == "confs" and len(a) == 3 { confs(a[2]) }
+    elif mode == "words" and len(a) == 3 { words(a[2]) }
+    elif mode == "overrun" { println("not dead: " + to_string(get8(guarded()))) }
+    else {
+        println("see test/ovpn/run.sh")
+        exit(2)
+    }
+}

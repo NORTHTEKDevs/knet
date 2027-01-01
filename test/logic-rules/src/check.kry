@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+
+// Shared numbers 310 (ran) and 311 (failed).
+@capabilities(ffi)
+fn check(name: str, ok: bool) {
+    g_add(310, 1)
+    if not ok {
+        g_add(311, 1)
+        println("FAIL {name}")
+    }
+}

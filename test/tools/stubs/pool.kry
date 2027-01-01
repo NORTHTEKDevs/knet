@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+fn pool_hello(prefix_out: i64, public4_out: i64) -> (i64, i64) { return (0, 0) }
+fn pool_request(kind: i64, exit: i64, family: i64, host: str, port: i64, local_out: i64) -> (i64, i64) { return (8, 0) }
+fn pool_up() -> bool { return g_get(396) == 0 }
+fn pool_local() -> bool { return false }

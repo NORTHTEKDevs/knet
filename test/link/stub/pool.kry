@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Stand-in: one TLS connection per request to the fake server of the test,
+// which speaks the request and reply of the tunnel protocol.
+use mem
+use addr
+use wire
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_tls_connect_pin(addr: i64, port: i64, pin: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tls_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tls_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+}
+
+// port, then the 32 byte fingerprint
+let POOL: i64 = pool_new()
+
+@capabilities(ffi)
+fn pool_new() -> i64 { return mem_new(64) }
+
+@capabilities(ffi, net)
+fn pool_set(addrs: i64, count: i64, port: i64, pin: i64, token: i64) {
+    write_i64(POOL, port)
+    mem_copy(POOL + 8, pin, 32)
+}
+
+@capabilities(ffi, net)
+fn pool_request(kind: i64, exit: i64, family: i64, host: str, port: i64, local_out: i64) -> (i64, i64) {
+    let lo = mem_new(16)
+    addr_read("127.0.0.1", lo)
+    let h = kryos_tls_connect_pin(lo, read_i64(POOL), POOL + 8, 0, 3000)
+    free_bytes(lo, 16)
+    if h < 0 { return (8, 0) }
+    let buf = mem_new(300)
+    let n = wire_request(buf, kind, exit, family, host, port)
+    kryos_tls_send(h, buf, n)
+    let got = kryos_tls_recv_within(h, buf, 17, 3000)
+    let status = if got == 17 { get8(buf) } else { 8 }
+    free_bytes(buf, 300)
+    return (status, h)
+}
+
+fn pool_open(limit_ms: i64) -> i64 { return 0 }
+fn pool_hello(prefix_out: i64, public4_out: i64) -> (i64, i64) { return (0, 0) }

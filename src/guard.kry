@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The kill switch: Windows Filtering Platform, from user mode. Own provider and
+// own sublayer in a dynamic session, so Windows removes every filter when this
+// process ends, however it ends.
+//
+// Sublayer weight 0x4000: in the middle, so another firewall can stand above it.
+// No permit ever carries "clear action right", so another sublayer can still
+// block what we let through.
+//
+// Inside the sublayer the heaviest matching filter decides:
+//   15  the user's knet.exe (not the helper's copy of it) and loopback: allowed
+//   14  QUIC (UDP to port 443): blocked, when asked, also through the adapter
+//   13  the knet adapter: allowed
+//   12  DNS to anywhere else: blocked, with the kill switch on or off
+//   10  DHCP, IPv6 neighbour discovery, the local network: allowed (kill switch)
+//    2  everything: blocked (kill switch)
+// Adding a filter makes Windows check existing connections again on their next
+// packet, at either direction's layer, so every rule goes to both.
+//
+// Not covered: traffic Windows forwards for virtual machines (WSL in NAT mode,
+// Hyper-V), which never passes these layers.
+use mem
+use win
+use netcfg
+use std::ffi::{open, call1, call2, call3, call4, call5, read_i16, read_i32, read_i64, write_i16, write_i32, write_i64}
+
+struct GuardCond {
+    kind: i64,
+    a: i64,
+    b: i64,
+    hex: str
+}
+
+// layer: 0 connect IPv4, 1 accept IPv4, 2 connect IPv6, 3 accept IPv6
+struct GuardFilter {
+    layer: i64,
+    block: bool,
+    weight: i64,
+    name: str,
+    conds: [GuardCond]
+}
+
+// condition kinds
+let GUARD_LOOPBACK: i64 = 1
+let GUARD_APP: i64 = 2
+let GUARD_ADAPTER: i64 = 3
+let GUARD_PROTOCOL: i64 = 4
+let GUARD_LOCAL_PORT: i64 = 5
+let GUARD_REMOTE_PORT: i64 = 6
+let GUARD_NET4: i64 = 7
+let GUARD_NET6: i64 = 8
+
+let GUARD_SUBLAYER_WEIGHT: i64 = 16384
+
+// --- sizes and offsets -------------------------------------------------------
+
+let GUARD_SESSION_SIZE: i64 = 72
+let GUARD_SESSION_NAME: i64 = 16
+let GUARD_SESSION_FLAGS: i64 = 32
+let GUARD_SESSION_WAIT: i64 = 36
+
+let GUARD_PROVIDER_SIZE: i64 = 64
+let GUARD_PROVIDER_KEY: i64 = 0
+let GUARD_PROVIDER_NAME: i64 = 16
+
+let GUARD_SUBLAYER_SIZE: i64 = 72
+let GUARD_SUBLAYER_KEY: i64 = 0
+let GUARD_SUBLAYER_NAME: i64 = 16
+let GUARD_SUBLAYER_PROVIDER: i64 = 40
+let GUARD_SUBLAYER_WEIGHT_AT: i64 = 64
+
+let GUARD_FILTER_SIZE: i64 = 200
+let GUARD_FILTER_NAME: i64 = 16
+let GUARD_FILTER_FLAGS: i64 = 32
+let GUARD_FILTER_PROVIDER: i64 = 40
+let GUARD_FILTER_LAYER: i64 = 64
+let GUARD_FILTER_SUBLAYER: i64 = 80
+let GUARD_FILTER_WEIGHT: i64 = 96
+let GUARD_FILTER_COUNT: i64 = 112
+let GUARD_FILTER_CONDS: i64 = 120
+let GUARD_FILTER_ACTION: i64 = 128
+
+let GUARD_COND_SIZE: i64 = 40
+let GUARD_COND_FIELD: i64 = 0
+let GUARD_COND_MATCH: i64 = 16
+let GUARD_COND_TYPE: i64 = 24
+let GUARD_COND_VALUE: i64 = 32
+
+// one filter with its name, conditions and values
+let GUARD_BUF: i64 = 2048
+let GUARD_MAX: i64 = 64
+
+// --- the plan ----------------------------------------------------------------
+
+fn guard_cond(kind: i64, a: i64, b: i64, hex: str) -> GuardCond { return GuardCond { kind: kind, a: a, b: b, hex: hex } }
+
+fn guard_one(layer: i64, block: bool, weight: i64, name: str, conds: [GuardCond]) -> GuardFilter {
+    return GuardFilter { layer: layer, block: block, weight: weight, name: name, conds: conds }
+}
+
+// The whole wanted set. kill: block everything else; lan: let the local network
+// through; quic: block QUIC; adapter: the knet adapter exists.
+fn guard_filters(kill: bool, lan: bool, quic: bool, adapter: bool) -> [GuardFilter] {
+    let mut out: [GuardFilter] = []
+    let mut l = 0
+    while l < 4 {
+        out = push(out, guard_one(l, false, 15, "knet itself", [guard_cond(GUARD_APP, 0, 0, "")]))
+        out = push(out, guard_one(l, false, 15, "knet loopback", [guard_cond(GUARD_LOOPBACK, 0, 0, "")]))
+        if quic { out = push(out, guard_one(l, true, 14, "knet no QUIC", [guard_cond(GUARD_PROTOCOL, 17, 0, ""), guard_cond(GUARD_REMOTE_PORT, 443, 0, "")])) }
+        if adapter { out = push(out, guard_one(l, false, 13, "knet adapter", [guard_cond(GUARD_ADAPTER, 0, 0, "")])) }
+        out = push(out, guard_one(l, true, 12, "knet no other DNS", [guard_cond(GUARD_PROTOCOL, 17, 0, ""), guard_cond(GUARD_PROTOCOL, 6, 0, ""), guard_cond(GUARD_REMOTE_PORT, 53, 0, ""), guard_cond(GUARD_REMOTE_PORT, 853, 0, "")]))
+        l = l + 1
+    }
+    if not kill { return out }
+    l = 0
+    while l < 4 {
+        let v6 = l >= 2
+        out = push(out, guard_one(l, false, 10, "knet DHCP", [guard_cond(GUARD_PROTOCOL, 17, 0, ""), guard_cond(GUARD_LOCAL_PORT, if v6 { 546 } else { 68 }, 0, ""), guard_cond(GUARD_REMOTE_PORT, if v6 { 547 } else { 67 }, 0, "")]))
+        if v6 {
+            // ICMPv6 133 to 137: routers, neighbours and redirect. For ICMP the
+            // local port is the message type.
+            out = push(out, guard_one(l, false, 10, "knet neighbour discovery", [guard_cond(GUARD_PROTOCOL, 58, 0, ""), guard_cond(GUARD_LOCAL_PORT, 133, 0, ""), guard_cond(GUARD_LOCAL_PORT, 134, 0, ""), guard_cond(GUARD_LOCAL_PORT, 135, 0, ""), guard_cond(GUARD_LOCAL_PORT, 136, 0, ""), guard_cond(GUARD_LOCAL_PORT, 137, 0, "")]))
+        }
+        if lan {
+            if v6 {
+                out = push(out, guard_one(l, false, 10, "knet local network", [guard_cond(GUARD_NET6, 10, 0, "fe800000000000000000000000000000"), guard_cond(GUARD_NET6, 7, 0, "fc000000000000000000000000000000"), guard_cond(GUARD_NET6, 8, 0, "ff000000000000000000000000000000")]))
+            } else {
+                // 10/8, 172.16/12, 192.168/16, 169.254/16, 224/4, broadcast
+                out = push(out, guard_one(l, false, 10, "knet local network", [guard_cond(GUARD_NET4, 167772160, 4278190080, ""), guard_cond(GUARD_NET4, 2886729728, 4293918720, ""), guard_cond(GUARD_NET4, 3232235520, 4294901760, ""), guard_cond(GUARD_NET4, 2851995648, 4294901760, ""), guard_cond(GUARD_NET4, 3758096384, 4026531840, ""), guard_cond(GUARD_NET4, 4294967295, 4294967295, "")]))
+            }
+        }
+        out = push(out, guard_one(l, true, 2, "knet block everything", []))
+        l = l + 1
+    }
+    return out
+}
+
+fn guard_layer_name(l: i64) -> str {
+    let names = ["connect4", "accept4", "connect6", "accept6"]
+    return names[l]
+}
+
+fn guard_describe(f: GuardFilter, program: str) -> str {
+    let mut s = guard_layer_name(f.layer) + " " + (if f.block { "BLOCK" } else { "permit" }) + " w=" + to_string(f.weight) + " '" + f.name + "'"
+    let mut i = 0
+    while i < len(f.conds) {
+        let c = f.conds[i]
+        if c.kind == GUARD_LOOPBACK { s = s + " loopback" }
+        elif c.kind == GUARD_APP { s = s + " app=" + program }
+        elif c.kind == GUARD_ADAPTER { s = s + " adapter" }
+        elif c.kind == GUARD_PROTOCOL { s = s + " proto=" + to_string(c.a) }
+        elif c.kind == GUARD_LOCAL_PORT { s = s + " lport=" + to_string(c.a) }
+        elif c.kind == GUARD_REMOTE_PORT { s = s + " rport=" + to_string(c.a) }
+        elif c.kind == GUARD_NET4 { s = s + " net4=" + to_string(c.a) + "&" + to_string(c.b) }
+        else { s = s + " net6=" + c.hex + "/" + to_string(c.a) }
+        i = i + 1
+    }
+    return s
+}
+
+// --- the structures Windows reads --------------------------------------------
+
+fn guard_field(kind: i64) -> str {
+    if kind == GUARD_LOOPBACK { return "632ce23b-5167-435c-86d7-e903684aa80c" }
+    if kind == GUARD_APP { return "d78e1e87-8644-4ea5-9437-d809ecefc971" }
+    if kind == GUARD_ADAPTER { return "4cd62a49-59c3-4969-b7f3-bda5d32890a4" }
+    if kind == GUARD_PROTOCOL { return "3971ef2b-623e-4f9a-8cb1-6e79b806b9a7" }
+    if kind == GUARD_LOCAL_PORT { return "0c1ba1af-5765-453f-af22-a8f791ac775b" }
+    if kind == GUARD_REMOTE_PORT { return "c35a604d-d22b-4e1a-91b4-68f674ee674b" }
+    return "b235ae9a-1d64-49b8-a44c-5ff3d9095045"
+}
+
+fn guard_layer_key(l: i64) -> str {
+    if l == 0 { return "c38d57d1-05a7-4c33-904f-7fbceee60e82" }
+    if l == 1 { return "e1cd9fe7-f4b5-4273-96c0-592e487b8650" }
+    if l == 2 { return "4a72393b-319f-44bc-84c3-ba54dcb3b6b4" }
+    return "a3b42c97-9f04-4672-b87e-cee9c483257f"
+}
+
+@capabilities(ffi)
+fn guard_put_guid(p: i64, s: str) {
+    let g = win_guid(s)
+    mem_copy(p, g, 16)
+    free_bytes(g, 16)
+}
+
+// UTF-16 text written at p, for the display names.
+@capabilities(ffi)
+fn guard_put_wide(p: i64, s: str) {
+    let w = win_wide(s)
+    mem_copy(p, w, len(s) * 2 + 2)
+    win_wfree(w)
+}
+
+// buf: 256 bytes. A dynamic session: everything in it goes with the process.
+@capabilities(ffi)
+fn guard_session(buf: i64) {
+    mem_zero(buf, 256)
+    guard_put_wide(buf + 128, "knet")
+    write_i64(buf + GUARD_SESSION_NAME, buf + 128)
+    write_i32(buf + GUARD_SESSION_FLAGS, 1)
+    write_i32(buf + GUARD_SESSION_WAIT, 5000)
+}
+
+// buf: 256 bytes. key: 16 bytes.
+@capabilities(ffi)
+fn guard_provider(buf: i64, key: i64) {
+    mem_zero(buf, 256)
+    mem_copy(buf + GUARD_PROVIDER_KEY, key, 16)
+    guard_put_wide(buf + 128, "knet")
+    write_i64(buf + GUARD_PROVIDER_NAME, buf + 128)
+}
+
+@capabilities(ffi)
+fn guard_sublayer(buf: i64, key: i64, provider_key: i64) {
+    mem_zero(buf, 256)
+    mem_copy(buf + GUARD_SUBLAYER_KEY, key, 16)
+    guard_put_wide(buf + 128, "knet")
+    write_i64(buf + GUARD_SUBLAYER_NAME, buf + 128)
+    write_i64(buf + GUARD_SUBLAYER_PROVIDER, provider_key)
+    write_i16(buf + GUARD_SUBLAYER_WEIGHT_AT, GUARD_SUBLAYER_WEIGHT)
+}
+
+// buf: GUARD_BUF bytes, filled with one FWPM_FILTER0 and all it points to.
+// app: the program's FWP_BYTE_BLOB; luid: the adapter.
+@capabilities(ffi)
+fn guard_filter(buf: i64, f: GuardFilter, provider_key: i64, sublayer_key: i64, app: i64, luid: i64) {
+    mem_zero(buf, GUARD_BUF)
+    let name = buf + 256
+    let conds = buf + 512
+    let mut data = buf + 1024
+    guard_put_wide(name, f.name)
+    write_i64(buf + GUARD_FILTER_NAME, name)
+    write_i64(buf + GUARD_FILTER_PROVIDER, provider_key)
+    guard_put_guid(buf + GUARD_FILTER_LAYER, guard_layer_key(f.layer))
+    mem_copy(buf + GUARD_FILTER_SUBLAYER, sublayer_key, 16)
+    // FWP_UINT8 weight
+    write_i32(buf + GUARD_FILTER_WEIGHT, 1)
+    write_i64(buf + GUARD_FILTER_WEIGHT + 8, f.weight)
+    write_i32(buf + GUARD_FILTER_COUNT, len(f.conds))
+    if len(f.conds) > 0 { write_i64(buf + GUARD_FILTER_CONDS, conds) }
+    // FWP_ACTION_BLOCK 0x1001, FWP_ACTION_PERMIT 0x1002
+    write_i32(buf + GUARD_FILTER_ACTION, if f.block { 4097 } else { 4098 })
+    let mut i = 0
+    while i < len(f.conds) {
+        let c = f.conds[i]
+        let at = conds + i * GUARD_COND_SIZE
+        guard_put_guid(at + GUARD_COND_FIELD, guard_field(c.kind))
+        let value = at + GUARD_COND_VALUE
+        let mut kind = 0
+        if c.kind == GUARD_LOOPBACK {
+            // FWP_MATCH_FLAGS_ALL_SET, FWP_UINT32, FWP_CONDITION_FLAG_IS_LOOPBACK
+            write_i32(at + GUARD_COND_MATCH, 6)
+            kind = 3
+            write_i64(value, 1)
+        } elif c.kind == GUARD_APP {
+            // FWP_BYTE_BLOB_TYPE
+            kind = 12
+            write_i64(value, app)
+        } elif c.kind == GUARD_ADAPTER {
+            // FWP_UINT64 is passed by pointer
+            kind = 4
+            write_i64(data, luid)
+            write_i64(value, data)
+            data = data + 8
+        } elif c.kind == GUARD_PROTOCOL {
+            kind = 1
+            write_i64(value, c.a)
+        } elif c.kind == GUARD_LOCAL_PORT or c.kind == GUARD_REMOTE_PORT {
+            kind = 2
+            write_i64(value, c.a)
+        } elif c.kind == GUARD_NET4 {
+            // FWP_V4_ADDR_MASK
+            kind = 256
+            write_i32(data, c.a)
+            write_i32(data + 4, c.b)
+            write_i64(value, data)
+            data = data + 8
+        } else {
+            // FWP_V6_ADDR_MASK: 16 address bytes and the prefix length
+            kind = 257
+            hex_to(c.hex, data, 16)
+            put8(data + 16, c.a)
+            write_i64(value, data)
+            data = data + 24
+        }
+        write_i32(at + GUARD_COND_TYPE, kind)
+        i = i + 1
+    }
+}
+
+// --- talking to Windows ------------------------------------------------------
+
+// Shared slots: 153 engine, 154 our filter ids, 155 how many, 156 the provider
+// and sublayer keys, 157 the kill switch is in place.
+@capabilities(ffi)
+fn guard_call(name: str, a: [i64]) -> i64 { return net_code("fwpuclnt.dll", name, a) }
+
+@capabilities(ffi)
+fn guard_free(pointer_at: i64) { call1(net_fn("fwpuclnt.dll", "FwpmFreeMemory0"), pointer_at) }
+
+// Keys that are new for each run, so a second helper can put its block in place
+// before the first one lets go.
+@capabilities(ffi)
+fn guard_memory() {
+    if g_get(154) != 0 { return }
+    g_set(154, mem_new(GUARD_MAX * 8))
+    let keys = mem_new(32)
+    net_random(keys, 32)
+    g_set(156, keys)
+}
+
+// Opens the session and adds our provider and sublayer. 0 when done.
+@capabilities(ffi)
+fn guard_open() -> i64 {
+    if g_get(153) != 0 { return 0 }
+    guard_memory()
+    if net_dry() {
+        let steps = ["FwpmEngineOpen0 dynamic", "FwpmTransactionBegin0", "FwpmProviderAdd0 knet", "FwpmSubLayerAdd0 knet weight=" + to_string(GUARD_SUBLAYER_WEIGHT), "FwpmTransactionCommit0"]
+        let mut i = 0
+        while i < len(steps) {
+            let code = net_plan(steps[i])
+            if code != 0 {
+                if i > 1 { net_plan("FwpmTransactionAbort0") }
+                if i > 0 { net_plan("FwpmEngineClose0") }
+                return code
+            }
+            i = i + 1
+        }
+        g_set(153, 1)
+        return 0
+    }
+    let keys = g_get(156)
+    let session = mem_new(256)
+    let provider = mem_new(256)
+    let sublayer = mem_new(256)
+    let handle = mem_new(8)
+    guard_session(session)
+    // RPC_C_AUTHN_WINNT
+    let mut code = guard_call("FwpmEngineOpen0", [0, 10, 0, session, handle])
+    if code == 0 {
+        let engine = read_i64(handle)
+        guard_provider(provider, keys)
+        guard_sublayer(sublayer, keys + 16, keys)
+        code = guard_call("FwpmTransactionBegin0", [engine, 0])
+        if code == 0 {
+            code = guard_call("FwpmProviderAdd0", [engine, provider, 0])
+            if code == 0 { code = guard_call("FwpmSubLayerAdd0", [engine, sublayer, 0]) }
+            if code == 0 { code = guard_call("FwpmTransactionCommit0", [engine]) }
+            if code != 0 { guard_call("FwpmTransactionAbort0", [engine]) }
+        }
+        if code == 0 { g_set(153, engine) } else { guard_call("FwpmEngineClose0", [engine]) }
+    }
+    free_bytes(session, 256)
+    free_bytes(provider, 256)
+    free_bytes(sublayer, 256)
+    free_bytes(handle, 8)
+    return code
+}
+
+// Windows' name for a program, as a FWP_BYTE_BLOB it allocated; 0 on failure.
+// Free with guard_app_free.
+@capabilities(ffi)
+fn guard_app_id(path: str) -> i64 {
+    let w = win_wide(path)
+    let out = mem_new(8)
+    let mut blob = 0
+    if guard_call("FwpmGetAppIdFromFileName0", [w, out]) == 0 { blob = read_i64(out) }
+    free_bytes(out, 8)
+    win_wfree(w)
+    return blob
+}
+
+@capabilities(ffi)
+fn guard_app_free(blob: i64) {
+    let p = mem_new(8)
+    write_i64(p, blob)
+    guard_free(p)
+    free_bytes(p, 8)
+}
+
+// Replaces all our filters with the wanted set in one transaction, so there is
+// never a moment with neither. Nothing changes when a step fails. 0 when done.
+@capabilities(ffi)
+fn guard_apply(kill: bool, lan: bool, quic: bool, luid: i64, program: str) -> i64 {
+    if g_get(153) == 0 { return 6 }
+    let want = guard_filters(kill, lan, quic, luid != 0)
+    if len(want) > GUARD_MAX { return 8 }
+    let ids = g_get(154)
+    let old = g_get(155)
+    if net_dry() {
+        let mut code = net_plan("FwpmTransactionBegin0")
+        if code != 0 { return code }
+        if old > 0 { code = net_plan("FwpmFilterDeleteById0 all " + to_string(old) + " old") }
+        let mut i = 0
+        while i < len(want) and code == 0 {
+            code = net_plan("FwpmFilterAdd0 " + guard_describe(want[i], program))
+            i = i + 1
+        }
+        if code == 0 { code = net_plan("FwpmTransactionCommit0") }
+        if code != 0 {
+            net_plan("FwpmTransactionAbort0")
+            return code
+        }
+        g_set(155, len(want))
+        g_set(157, if kill { 1 } else { 0 })
+        return 0
+    }
+    let engine = g_get(153)
+    let keys = g_get(156)
+    let app = guard_app_id(program)
+    if app == 0 { return 2 }
+    let buf = mem_new(GUARD_BUF)
+    let new_ids = mem_new(GUARD_MAX * 8)
+    let id = mem_new(8)
+    let mut code = guard_call("FwpmTransactionBegin0", [engine, 0])
+    if code == 0 {
+        let mut i = 0
+        while i < old and code == 0 {
+            code = guard_call("FwpmFilterDeleteById0", [engine, read_i64(ids + i * 8)])
+            i = i + 1
+        }
+        i = 0
+        while i < len(want) and code == 0 {
+            guard_filter(buf, want[i], keys, keys + 16, app, luid)
+            code = guard_call("FwpmFilterAdd0", [engine, buf, 0, id])
+            write_i64(new_ids + i * 8, read_i64(id))
+            i = i + 1
+        }
+        if code == 0 { code = guard_call("FwpmTransactionCommit0", [engine]) }
+        if code == 0 {
+            mem_copy(ids, new_ids, len(want) * 8)
+            g_set(155, len(want))
+            g_set(157, if kill { 1 } else { 0 })
+        } else {
+            guard_call("FwpmTransactionAbort0", [engine])
+        }
+    }
+    guard_app_free(app)
+    free_bytes(buf, GUARD_BUF)
+    free_bytes(new_ids, GUARD_MAX * 8)
+    free_bytes(id, 8)
+    return code
+}
+
+// Closing the dynamic session removes everything it added.
+@capabilities(ffi)
+fn guard_close() {
+    if g_get(153) == 0 { return }
+    if net_dry() {
+        net_plan("FwpmEngineClose0")
+    } else {
+        guard_call("FwpmEngineClose0", [g_get(153)])
+    }
+    g_set(153, 0)
+    g_set(155, 0)
+    g_set(157, 0)
+}
+
+// How many filters Windows holds under our provider right now: asked from the
+// filter engine, not from our own memory. -1 when it cannot be listed. Needs
+// administrator rights.
+@capabilities(ffi)
+fn guard_count() -> i64 {
+    let engine = g_get(153)
+    if engine == 0 { return 0 }
+    if net_dry() { return g_get(155) }
+    let keys = g_get(156)
+    let list = mem_new(8)
+    let page = mem_new(8)
+    let n = mem_new(8)
+    let mut found = -1
+    if guard_call("FwpmFilterCreateEnumHandle0", [engine, 0, list]) == 0 {
+        found = 0
+        loop {
+            write_i64(page, 0)
+            write_i64(n, 0)
+            if guard_call("FwpmFilterEnum0", [engine, read_i64(list), 512, page, n]) != 0 {
+                found = -1
+                break
+            }
+            let got = read_i32(n) & 4294967295
+            let at = read_i64(page)
+            let mut i = 0
+            while at != 0 and i < got {
+                let key = read_i64(read_i64(at + i * 8) + GUARD_FILTER_PROVIDER)
+                if key != 0 and mem_same(key, keys, 16) { found = found + 1 }
+                i = i + 1
+            }
+            if at != 0 { guard_free(page) }
+            if got < 512 { break }
+        }
+        guard_call("FwpmFilterDestroyEnumHandle0", [engine, read_i64(list)])
+    }
+    free_bytes(list, 8)
+    free_bytes(page, 8)
+    free_bytes(n, 8)
+    return found
+}
+
+// What is really in place, as a sentence for the window.
+@capabilities(ffi)
+fn guard_facts() -> str {
+    let n = guard_count()
+    if n < 0 { return "Windows did not list the filters." }
+    if n == 0 { return "No filters are in place." }
+    if g_get(157) == 1 { return "The kill switch is on: " + to_string(n) + " filters in place." }
+    return "The kill switch is off, other DNS servers are blocked: " + to_string(n) + " filters in place."
+}

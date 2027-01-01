@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Paints recorded states into pictures. draw.exe <list>: on each line a recorded state, the
+// screen's dpi and the BMP file to write, with | between.
+use mem
+use json
+use doc
+use win
+use store
+use gfx
+use look
+use lay
+use draw
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, buf_len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+    fn kryos_file_write(fd: i64, buf: i64, n: i64) -> i64
+    fn kryos_time_steady_millis() -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+}
+
+let ROOM = 8388608
+
+@capabilities(all)
+fn read_into(path: str, buf: i64) -> i64 {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 { return -1 }
+    let mut n = 0
+    while n < ROOM {
+        let got = kryos_file_read(fd, buf + n, ROOM - n)
+        if got <= 0 { break }
+        n = n + got
+    }
+    kryos_file_close(fd)
+    return n
+}
+
+// The recorded node as a node of ours.
+@capabilities(all)
+fn build(j: i64) -> i64 {
+    if jkind(j) == 5 { return say(js(j, "")) }
+    if jis(j, "w") { return say(js(j, "w")) }
+    let n = d_new(1)
+    d_head(n, js(j, "t"))
+    let mut a = jfirst(jm(j, "a"))
+    while a != 0 {
+        let name = jname(a)
+        if name == "style" {
+            for one in split(js(a, ""), ";") {
+                let at = split(one, ":")
+                if len(at) == 2 { css(n, trim(at[0]), trim(at[1])) }
+            }
+        }
+        else { put(n, name, js(a, "")) }
+        a = jnext(a)
+    }
+    if jis(j, "v") { put(n, "data-v", js(j, "v")) }
+    let mut flags = 0
+    if jis(j, "hov") { flags = flags | 1 }
+    let foc = ji(j, "foc")
+    if foc != 0 { flags = flags | 4 }
+    if foc == 2 { flags = flags | 2 }
+    write_i64(n + N_FLAGS, flags)
+    // how far it is scrolled
+    let left = jfirst(jm(j, "sc"))
+    if left != 0 and (ji(left, "") != 0 or ji(jnext(left), "") != 0) {
+        let r = mem_new(R_SIZE)
+        write_i64(r + R_X, ji(left, "") * 64)
+        write_i64(r + R_Y, ji(jnext(left), "") * 64)
+        write_i64(n + N_NOW, r)
+    }
+    let mut c = jfirst(jm(j, "c"))
+    while c != 0 {
+        d_add(n, build(c))
+        c = jnext(c)
+    }
+    return n
+}
+
+@capabilities(ffi)
+fn within(root: i64) {
+    let mut n = root
+    while n != 0 {
+        if read_i64(n) == 1 and (read_i64(n + N_FLAGS) & 4) != 0 {
+            let mut at = n
+            while at != 0 {
+                write_i64(at + N_FLAGS, read_i64(at + N_FLAGS) | 8)
+                at = read_i64(at + N_PARENT)
+            }
+        }
+        n = d_after(n, root)
+    }
+}
+
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let buf = alloc(ROOM)
+    let n = read_into("../../../ui/app.css", buf)
+    if lk_load(buf_to_str(buf, n)) != 0 { println("app.css was not read whole") }
+    let font = alloc(ROOM)
+    gt_open(font, read_into("../../../ui/fonts/inter.woff2", font))
+    let lines = split(buf_to_str(buf, read_into(a[1], buf)), "\n")
+    let room = ar_new()
+    let out = mem_new(16)
+    for line in lines {
+        let part = split(line, "|")
+        if len(part) != 3 { continue }
+        let size = read_into(part[0], buf)
+        ar_reset(room)
+        let j = j_read(room, buf, size)
+        let w = ji(j, "w")
+        let h = ji(j, "h")
+        let dpi = if part[1] == "96" { 96 } elif part[1] == "144" { 144 } elif part[1] == "192" { 192 } else { 120 }
+        doc_begin()
+        let root = build(jm(j, "tree"))
+        // what the page told its lists: how much room there is, and on which side
+        for one in split(js(j, "root"), ";") {
+            let at = split(one, ":")
+            if len(at) == 2 { css(root, trim(at[0]), trim(at[1])) }
+        }
+        within(root)
+        d_identify(root, 0)
+        lk_view(w * 64, h * 64, true)
+        gt_tick()
+        let t0 = mem_ms()
+        ly_bars(640)
+        ly_page(root, w * 64, h * 64)
+        let t1 = mem_ms()
+        let r = dr_page(root, w * dpi / 96, h * dpi / 96, dpi, 1000000)
+        let t2 = mem_ms()
+        println(to_string(r) + " " + to_string(t1 - t0) + " " + to_string(t2 - t1))
+        gx_bmp(out)
+        let f = kryos_file_open(str_to_ptr(part[2]), len(part[2]), 1)
+        kryos_file_write(f, read_i64(out), read_i64(out + 8))
+        kryos_file_close(f)
+        free_bytes(read_i64(out), read_i64(out + 8))
+    }
+}

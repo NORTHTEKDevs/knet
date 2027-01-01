@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Builds the page of recorded states with the views and prints each tree as a line
+// of JSON. compare.py makes the input and compares. See run.sh.
+//   tree.exe <list of case files>      one tree for each
+//   tree.exe bench <case file>         how long one drawing takes, and the memory
+//   tree.exe broken                    names that are no UTF-8, in every place
+use mem
+use doc
+use store
+use v_model
+use v_app
+use std::ffi::{open, sym, call3, read_i64, write_i32}
+
+extern {
+    fn kryos_time_steady_millis() -> i64
+}
+
+// One case: a line "A<tab>name<tab>json" is an answer, "U" a value of the window's
+// own state (a JSON string), "R<tab>id<tab>rate" a rate.
+@capabilities(all)
+fn load(path: str) {
+    udel_all("")
+    rate_clear()
+    for name in ["state", "history", "conns", "settings", "servers", "free", "rules", "addresses", "events",
+        "job.leaks", "job.speed", "job.addresses", "job.devices", "job.ports", "job.dns", "job.trace", "job.ping"] {
+        dj_drop(name)
+    }
+    for line in split(file_read(path), "\n") {
+        let part = split(line, "\t")
+        if len(part) < 3 { continue }
+        if part[0] == "A" {
+            if not dj_text(part[1], part[2]) { println("no JSON: " + part[1] + " in " + path) }
+        } elif part[0] == "U" {
+            dj_text("own", part[2])
+            uset(part[1], js(dj("own"), ""))
+        } else { rate_set(parse_int(part[1]), parse_int(part[2])) }
+    }
+}
+
+@capabilities(all)
+fn draw() -> i64 {
+    doc_begin()
+    return va_root()
+}
+
+// Bytes of memory this program has to itself.
+@capabilities(all)
+fn private_bytes() -> i64 {
+    let k = open("kernel32.dll")
+    let me = 0 - 1
+    let m = mem_new(80)
+    write_i32(m, 80)
+    call3(sym(k, "K32GetProcessMemoryInfo"), me, m, 80)
+    let v = read_i64(m + 72)
+    free_bytes(m, 80)
+    return v
+}
+
+@capabilities(all)
+fn bench(path: str) {
+    load(path)
+    let mut n = draw()
+    let mut nodes = 0
+    let mut at = n
+    while at != 0 {
+        nodes = nodes + 1
+        at = d_after(at, n)
+    }
+    for i in 0..50 { n = draw() }
+    let before = private_bytes()
+    let start = kryos_time_steady_millis()
+    for i in 0..400 { n = draw() }
+    let took = kryos_time_steady_millis() - start
+    let grown = (private_bytes() - before) / 1024
+    println("{nodes} nodes, {took} ms for 400 drawings, {grown} KB more memory after them")
+}
+
+// Bytes that are no UTF-8 where a name from outside can stand.
+@capabilities(all)
+fn broken() {
+    let bad = mem_new(3)
+    ptr_set_byte(bad, 0, 255)
+    ptr_set_byte(bad, 1, 195)
+    let x = "a" + buf_to_str(bad, 2) + "b"
+    let conn = "{{\"id\":1,\"program\":\"{x}.exe\",\"host\":\"{x}.example\",\"via\":\"{x}\",\"state\":\"open\",\"down\":1,\"up\":2,\"since\":1,\"port\":443,\"says\":\"\",\"why\":\"{x}\",\"address\":\"{x}:{x}::1\"}}"
+    let answers = [
+        "state", "{{\"status\":\"problem\",\"why\":\"{x} keeps trying\",\"mode\":\"{x}\",\"service\":\"{x}\",\"server\":{{\"id\":\"{x}\",\"kind\":\"free\",\"name\":\"{x}\",\"country\":\"{x}\",\"chosen_country\":\"{x}\",\"city\":\"{x}\",\"by\":\"{x}\"}},\"network\":{{\"name\":\"{x}\",\"kind\":\"wifi\"}},\"address\":{{\"choice\":\"{x}\",\"current\":\"{x}:{x}\",\"can_generate\":true}},\"seen\":{{\"home4\":{{\"ip\":\"{x}\",\"country\":\"{x}\"}},\"tunnel4\":{{\"ip\":\"{x}\",\"country\":\"{x}\"}}}},\"traffic\":{{\"open\":1}},\"protection\":{{\"holding\":false}},\"proxy\":{{\"port\":1080}}}}",
+        "conns", "{{\"open\":[{conn}],\"recent\":[]}}",
+        "servers", "[{{\"id\":\"{x}\",\"kind\":\"way\",\"name\":\"{x}\",\"host\":\"{x}\",\"chosen\":true}}]",
+        "free", "{{\"countries\":[{{\"code\":\"{x}\",\"name\":\"{x}\",\"by\":\"{x}\"}}],\"home_name\":\"{x}\",\"says\":\"{x}\",\"at\":1}}",
+        "rules", "{{\"programs\":[{{\"id\":1,\"match\":\"{x}\",\"action\":\"{x}\"}}],\"sites\":[{{\"id\":2,\"match\":\"{x}.example\",\"action\":\"block\"}}],\"seen\":[\"{x}\"],\"trackers\":{{\"on\":true}}}}",
+        "settings", "{{\"lan\":\"direct\",\"dns\":\"{x}\",\"move_minutes\":7}}",
+        "events", "[{{\"n\":1,\"kind\":\"{x}\",\"text\":\"{x}\",\"at\":1}}]",
+        "history", "{{\"up\":[1],\"down\":[2]}}"]
+    udel_all("")
+    for i in 0..len(answers) / 2 {
+        if not dj_text(answers[i * 2], answers[i * 2 + 1]) { println("no JSON: " + answers[i * 2]) }
+    }
+    let mut total = 0
+    for page in ["home", "connections", "addresses", "servers", "rules", "tools", "events", "settings"] {
+        for sel in ["", "conn|1", "program|" + x + ".exe", "site|" + x + ".example", "station|server", x] {
+            for menu in ["server", "mode", "choice", "move"] {
+                uset("page", page)
+                uset("sel", sel)
+                uset("menu", menu)
+                uset("find", x)
+                uset("q", x)
+                uset("pal", "1")
+                uset("pal.q", x)
+                uset("toast.text", x)
+                uset("form.newsite", x)
+                uset("chartW", "400")
+                total = total + len(d_dump(draw()))
+            }
+        }
+    }
+    udel("pal")
+    uset("ask2", x)
+    total = total + len(d_dump(draw()))
+    let file = m_way_name(x + ".conf", "# {x}\n", [x])
+    println("broken names: drawn without trouble, {total} bytes of tree, file name of {len(file)} bytes")
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    if len(a) > 2 and a[1] == "bench" { bench(a[2]) }
+    elif len(a) > 1 and a[1] == "broken" { broken() }
+    elif len(a) > 1 {
+        for path in split(file_read(a[1]), "\n") {
+            if path != "" {
+                load(path)
+                println(d_dump(draw()))
+            }
+        }
+    }
+}

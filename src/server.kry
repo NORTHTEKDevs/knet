@@ -1,0 +1,1731 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The tunnel server, the only part strangers can reach. Portable: the same file
+// is the Linux server and the practice server on the PC. See docs/architecture.md.
+//
+// A thread per connection. All tables have a fixed size. Nothing a client sends
+// can end the process: lengths are bounded before use and no text from outside
+// goes into a string function that needs UTF-8.
+use mem
+use addr
+use wire
+use dns
+use nslook
+use inner
+use std::ffi::{open, sym, call2, call3, read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_add64(p: i64, v: i64) -> i64
+    fn kryos_mem_cas64(p: i64, expect: i64, value: i64) -> i64
+    fn kryos_random_bytes(p: i64, n: i64) -> i32
+    fn kryos_net_resolve(host: i64, host_len: i64, out: i64, max: i64) -> i64
+    fn kryos_net_parse_ip(text: i64, len: i64, out: i64) -> i64
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_listen_addr(addr: i64, port: i64, backlog: i64) -> i64
+    fn kryos_tcp_names(fd: i64, local: i64, peer: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tcp_finish(fd: i64) -> i64
+    fn kryos_tcp_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    fn kryos_tls_identity(dir: i64, dir_len: i64) -> i64
+    fn kryos_tls_fingerprint(cert_path: i64, len: i64, out: i64) -> i64
+    fn kryos_tls_server_config13(cert_path: i64, cert_len: i64, key_path: i64, key_len: i64) -> i64
+    fn kryos_tls_accept_within(tcp_fd: i64, cfg: i64, limit_ms: i64) -> i64
+    fn kryos_tls_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tls_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tls_finish(fd: i64) -> i64
+    fn kryos_tls_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    fn kryos_tls_close(fd: i64) -> i32
+    fn kryos_udp_open(addr: i64, port: i64) -> i64
+    fn kryos_udp_send(fd: i64, addr: i64, port: i64, data: i64, len: i64) -> i64
+    fn kryos_udp_recv(fd: i64, buf: i64, room: i64, from: i64, ms: i64) -> i64
+    fn kryos_udp_close(fd: i64) -> i64
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, buf_len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+    fn kryos_fs_rename(from_ptr: i64, from_len: i64, to_ptr: i64, to_len: i64) -> i32
+    fn kryos_chan_new_i64() -> i64
+    fn kryos_chan_send_i64(c: i64, value: i64) -> i64
+    fn kryos_chan_recv_i64(c: i64) -> i64
+    fn kryos_chan_drop_i64(c: i64)
+}
+
+// The server's state is one block; G slot 400 holds where it is. Offsets:
+//   0 lock      8 signed in   16 lookups running   24 TLS settings
+//   32 waiting table   40 TCP lookups of DNS running   48 friends table   56 next friend
+//   64 own addresses   72 how many   80 threads not signed in   88/96 system lets us bind any IPv4/IPv6
+//   104 practice   112 sign-in ms   120 waiting   128 waiting each   136 waiting so far
+//   152 connections   160 idle ms   168 connect ms   176 connect ms in all
+//   184 prefix bits   192 welcome flags   200 listen on loopback
+//   208 prefix   224 public4   240 name server   256 listen address   272 token (32)
+let SERVER_STATE: i64 = 400
+let SERVER_SIZE: i64 = 320
+
+// Table sizes
+let SERVER_FRIENDS: i64 = 64     // entries of 16: block hi, lo (addresses that signed in)
+let SERVER_LEAVING: i64 = 512    // threads of strangers beyond the waiting places, while they end
+let SERVER_HELPERS: i64 = 64     // TCP lookups of DNS in the whole server
+let SERVER_OVER: i64 = 64        // signed in beyond the limit, told "full"
+let SERVER_OWN: i64 = 256        // own addresses, 16 bytes each
+let SERVER_BUF: i64 = 32768
+let SERVER_SEND_LIMIT: i64 = 600000
+let SERVER_AFTER_END: i64 = 60000
+let SERVER_UDP_IDLE: i64 = 120000
+// Through another VPN's tunnel, where a trip around takes up to 1.2 seconds: for
+// a name, for one address when there are more, and in all. The program that asked
+// waits 15 seconds.
+let SERVER_WAY_NAME: i64 = 6000
+let SERVER_WAY_ONE: i64 = 5000
+let SERVER_WAY_ALL: i64 = 13500
+
+// --- setup ----------------------------------------------------------------------
+
+// Makes what is missing and gives the pairing code, or "! " and a sentence.
+@capabilities(ffi, net, crypto, io, fs, process)
+fn server_setup(dir: str, host: str, port: i64, prefix: str) -> str {
+    if len(dir) == 0 { return "! Name the folder for the server with --dir." }
+    if not host_valid(host) { return "! The host must be a name or an address, like vpn.example.org or 203.0.113.7." }
+    if port < 1 or port > 65535 { return "! The port must be a number from 1 to 65535." }
+    let A = mem_new(16)
+    if len(prefix) > 0 and server_prefix(prefix, A) < 0 {
+        return "! The prefix must be an address and a length from 32 to 120, like 2001:db8:1:2::/64."
+    }
+    create_dir(dir)
+    let made = server_identity(dir)
+    if made < 0 { return "! The keys could not be made in " + dir + ". Check that the folder can be written and does not hold only half of cert.pem and key.pem." }
+
+    let token_path = dir + "/token"
+    let token = mem_new(32)
+    if file_exists(token_path) == 1 {
+        if not server_token(token_path, token) { return "! The token file in " + dir + " is damaged. Delete it to make a new one, then pair again." }
+    } else {
+        if kryos_random_bytes(token, 32) != 0 { return "! The system gave no random numbers. Try again." }
+        if file_write(token_path, hex_of(token, 32) + "\n") != 0 { return "! The token file could not be written in " + dir + "." }
+    }
+
+    let public4 = server_public4(host)
+    let mut text = "host = " + host + "\nport = " + to_string(port) + "\n"
+    if len(prefix) > 0 { text = text + "prefix = " + prefix + "\n" }
+    if len(public4) > 0 { text = text + "public4 = " + public4 + "\n" }
+    let conf = dir + "/server.conf"
+    if file_exists(conf) == 1 {
+        let kept = server_kept(conf)
+        if kept == "?" { return "! server.conf in " + dir + " could not be read or is over 64 KB." }
+        text = text + kept
+    }
+    let temp = conf + ".new"
+    if file_write(temp, text) != 0 or not server_rename(temp, conf) { return "! server.conf could not be written in " + dir + "." }
+
+    let pin = mem_new(32)
+    if not server_fingerprint(dir + "/cert.pem", pin) { return "! cert.pem in " + dir + " cannot be read as a certificate." }
+    let code = pair_make(pin, token, host, port)
+    if len(code) == 0 { return "! The pairing code could not be made from that host and port." }
+    return code
+}
+
+@capabilities(ffi, net, fs)
+fn server_identity(dir: str) -> i64 { return kryos_tls_identity(str_to_ptr(dir), len(dir)) }
+
+@capabilities(ffi, net, fs)
+fn server_fingerprint(path: str, out: i64) -> bool {
+    return kryos_tls_fingerprint(str_to_ptr(path), len(path), out) == 1
+}
+
+@capabilities(process)
+fn server_windows() -> bool { return len(env_get("WINDIR")) > 0 }
+
+@capabilities(ffi, fs)
+fn server_rename(from: str, to: str) -> bool {
+    return kryos_fs_rename(str_to_ptr(from), len(from), str_to_ptr(to), len(to)) == 0
+}
+
+// The host itself when it is a public IPv4 address or has one, else the first
+// public IPv4 address of this machine, else "".
+@capabilities(ffi, net, process)
+fn server_public4(host: str) -> str {
+    let list = mem_new(16 * 32)
+    let mut n = server_lookup_now(host, list, 32)
+    let mut pass = 0
+    while pass < 2 {
+        let mut i = 0
+        while i < n {
+            if addr_is4(list + i * 16) and addr_public(list + i * 16) { return addr_text(list + i * 16) }
+            i = i + 1
+        }
+        n = server_lookup_now(env_get("COMPUTERNAME"), list, 32)
+        pass = pass + 1
+    }
+    return ""
+}
+
+@capabilities(ffi, net)
+fn server_lookup_now(host: str, out: i64, max: i64) -> i64 {
+    if len(host) == 0 { return 0 }
+    if addr_read(host, out) { return 1 }
+    let n = kryos_net_resolve(str_to_ptr(host), len(host), out, max)
+    if n < 0 { return 0 }
+    return n
+}
+
+// --- files ----------------------------------------------------------------------
+
+// The whole file in a buffer of 65537 bytes, or -1 (missing, too big).
+@capabilities(ffi, fs)
+fn server_read_file(path: str, buf: i64) -> i64 {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 { return -1 }
+    let mut n = 0
+    loop {
+        let k = kryos_file_read(fd, buf + n, 65537 - n)
+        if k <= 0 { break }
+        n = n + k
+        if n > 65536 { break }
+    }
+    kryos_file_close(fd)
+    if n > 65536 { return -1 }
+    return n
+}
+
+@capabilities(ffi, fs)
+fn server_token(path: str, out: i64) -> bool {
+    let buf = mem_new(65537)
+    let mut n = server_read_file(path, buf)
+    while n > 0 and get8(buf + n - 1) <= 32 { n = n - 1 }
+    let mut ok = n == 64
+    let mut i = 0
+    while ok and i < 32 {
+        let a = hex_digit(get8(buf + i * 2))
+        let b = hex_digit(get8(buf + i * 2 + 1))
+        if a < 0 or b < 0 { ok = false } else { put8(out + i, a * 16 + b) }
+        i = i + 1
+    }
+    mem_zero(buf, 65537)
+    free_bytes(buf, 65537)
+    return ok
+}
+
+fn server_blank(c: i64) -> bool { return c == 32 or c == 9 or c == 13 }
+
+// buf[a..b) without blanks around it, or "?" when it holds other than plain text.
+@capabilities(ffi)
+fn server_word(buf: i64, a: i64, b: i64) -> str {
+    let mut x = a
+    let mut y = b
+    while x < y and server_blank(get8(buf + x)) { x = x + 1 }
+    while y > x and server_blank(get8(buf + y - 1)) { y = y - 1 }
+    let mut i = x
+    while i < y {
+        let c = get8(buf + i)
+        if c < 32 or c > 126 { return "?" }
+        i = i + 1
+    }
+    if y == x { return "" }
+    return buf_to_str(buf + x, y - x)
+}
+
+// The lines of server.conf that setup does not write itself.
+@capabilities(ffi, fs)
+fn server_kept(path: str) -> str {
+    let buf = mem_new(65537)
+    let n = server_read_file(path, buf)
+    if n < 0 { return "?" }
+    let mut out = ""
+    let mut start = 0
+    while start < n {
+        let mut end = start
+        while end < n and get8(buf + end) != 10 { end = end + 1 }
+        let mut eq = start
+        while eq < end and get8(buf + eq) != 61 { eq = eq + 1 }
+        let name = server_word(buf, start, eq)
+        let ours = eq < end and (name == "host" or name == "port" or name == "prefix" or name == "public4")
+        if not ours and end > start { out = out + buf_to_str(buf + start, end - start) + "\n" }
+        start = end + 1
+    }
+    free_bytes(buf, 65537)
+    return out
+}
+
+// A decimal number up to 9 digits, or -1.
+fn server_number(s: str) -> i64 {
+    let n = len(s)
+    if n == 0 or n > 9 { return -1 }
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 or c > 57 { return -1 }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+// "address/len" into A; the length, or -1.
+@capabilities(ffi)
+fn server_prefix(text: str, A: i64) -> i64 {
+    let n = len(text)
+    let mut slash = -1
+    let mut i = 0
+    while i < n {
+        if char_code(substr(text, i, i + 1)) == 47 { slash = i }
+        i = i + 1
+    }
+    if slash < 1 { return -1 }
+    let bits = server_number(substr(text, slash + 1, n))
+    if bits < 32 or bits > 120 or not addr_read(substr(text, 0, slash), A) { return -1 }
+    return bits
+}
+
+// One setting into the state block. "" or what is wrong with it.
+@capabilities(ffi)
+fn server_setting(S: i64, name: str, value: str) -> str {
+    let mut at = 0
+    let mut low = 1
+    let mut high = 0
+    let mut times = 1
+    if name == "signin_seconds" {
+        at = 112  high = 120  times = 1000
+    } elif name == "waiting" {
+        at = 120  high = 4096
+    } elif name == "waiting_each" {
+        at = 128  high = 4096
+    } elif name == "bad_tokens" or name == "bad_minutes" {
+        // of older versions: nobody is shut out any more
+        return ""
+    } elif name == "connections" {
+        at = 152  high = 4096
+    } elif name == "idle_minutes" {
+        at = 160  high = 1440  times = 60000
+    } elif name == "connect_seconds" {
+        at = 168  high = 120  times = 1000
+    } elif name == "connect_seconds_all" {
+        at = 176  high = 120  times = 1000
+    } elif name == "port" {
+        at = 312  high = 65535
+    } elif name == "host" {
+        if not host_valid(value) { return "host must be a name or an address." }
+        return ""
+    } elif name == "prefix" {
+        let bits = server_prefix(value, S + 208)
+        if bits < 0 { return "prefix must look like 2001:db8:1:2::/64, with a length from 32 to 120." }
+        write_i64(S + 184, bits)
+        return ""
+    } elif name == "public4" or name == "nameserver" or name == "listen" {
+        let to = if name == "public4" { S + 224 } elif name == "nameserver" { S + 240 } else { S + 256 }
+        if not addr_read(value, to) { return name + " must be an address." }
+        return ""
+    } else {
+        // the name is not repeated: it could be anything
+        return "there is a setting knet does not know. Known are host, port, prefix, public4, listen, nameserver, signin_seconds, waiting, waiting_each, connections, idle_minutes, connect_seconds and connect_seconds_all."
+    }
+    let v = server_number(value)
+    if v < low or v > high { return name + " must be a number from " + to_string(low) + " to " + to_string(high) + "." }
+    write_i64(S + at, v * times)
+    return ""
+}
+
+// Reads server.conf into the state block. "" or a sentence.
+@capabilities(ffi, fs)
+fn server_config(S: i64, path: str) -> str {
+    let buf = mem_new(65537)
+    let n = server_read_file(path, buf)
+    if n < 0 { return "server.conf could not be read or is over 64 KB. Run knet setup again." }
+    let mut start = 0
+    let mut line = 1
+    let mut wrong = ""
+    while start < n and len(wrong) == 0 {
+        let mut end = start
+        while end < n and get8(buf + end) != 10 { end = end + 1 }
+        let mut first = start
+        while first < end and server_blank(get8(buf + first)) { first = first + 1 }
+        if first < end and get8(buf + first) != 35 {
+            let mut eq = first
+            while eq < end and get8(buf + eq) != 61 { eq = eq + 1 }
+            let name = server_word(buf, first, eq)
+            let value = if eq < end { server_word(buf, eq + 1, end) } else { "?" }
+            if eq == end or name == "?" or value == "?" {
+                wrong = "a line is not of the form name = value in plain letters."
+            } else {
+                wrong = server_setting(S, name, value)
+            }
+            if len(wrong) > 0 { wrong = "server.conf line " + to_string(line) + ": " + wrong }
+        }
+        start = end + 1
+        line = line + 1
+    }
+    free_bytes(buf, 65537)
+    return wrong
+}
+
+// The first nameserver of /etc/resolv.conf, into out.
+@capabilities(ffi, fs, process)
+fn server_resolv(out: i64) {
+    if server_windows() { return }
+    let buf = mem_new(65537)
+    let n = server_read_file("/etc/resolv.conf", buf)
+    let mut start = 0
+    while start < n {
+        let mut end = start
+        while end < n and get8(buf + end) != 10 { end = end + 1 }
+        let line = server_word(buf, start, end)
+        if len(line) > 11 and starts_with(line, "nameserver") {
+            let mut a = 10
+            while a < len(line) and server_blank(char_code(substr(line, a, a + 1))) { a = a + 1 }
+            if addr_read(substr(line, a, len(line)), out) { break }
+        }
+        start = end + 1
+    }
+    free_bytes(buf, 65537)
+}
+
+// --- own addresses --------------------------------------------------------------
+
+// Linux: /proc/net/if_inet6 (32 hex digits, ...). Windows: what the machine's
+// own name resolves to. Returns how many went into out.
+@capabilities(ffi, net, fs, process)
+fn server_own_list(out: i64) -> i64 {
+    if server_windows() { return server_lookup_now(env_get("COMPUTERNAME"), out, SERVER_OWN) }
+    let buf = mem_new(65537)
+    let n = server_read_file("/proc/net/if_inet6", buf)
+    let mut count = 0
+    let mut start = 0
+    while start + 32 <= n and count < SERVER_OWN {
+        let mut i = 0
+        while i < 16 {
+            put8(out + count * 16 + i, (hex_digit(get8(buf + start + i * 2)) * 16 + hex_digit(get8(buf + start + i * 2 + 1))) & 255)
+            i = i + 1
+        }
+        count = count + 1
+        while start < n and get8(buf + start) != 10 { start = start + 1 }
+        start = start + 1
+    }
+    free_bytes(buf, 65537)
+    return count
+}
+
+@capabilities(ffi, net, fs, process)
+fn server_own_refresh(S: i64) {
+    let fresh = mem_new(SERVER_OWN * 16)
+    let n = server_own_list(fresh)
+    let lock = read_i64(S)
+    lock_take(lock)
+    mem_copy(read_i64(S + 64), fresh, n * 16)
+    write_i64(S + 72, n)
+    lock_give(lock)
+    free_bytes(fresh, SERVER_OWN * 16)
+}
+
+// Once a minute the own addresses, once an hour a line of how many are here.
+@capabilities(ffi, net, fs, process)
+fn server_minutes(S: i64) {
+    let mut minute = 0
+    loop {
+        sleep(60000)
+        server_own_refresh(S)
+        minute = minute + 1
+        if minute % 60 == 0 { println("knet server: " + to_string(kryos_mem_add64(S + 8, 0)) + " connections signed in.") }
+    }
+}
+
+@capabilities(ffi, net)
+fn server_can_bind(a: i64) -> bool {
+    let u = kryos_udp_open(a, 0)
+    if u < 0 { return false }
+    kryos_udp_close(u)
+    return true
+}
+
+@capabilities(ffi, net)
+fn server_is_own(S: i64, a: i64) -> bool {
+    let lock = read_i64(S)
+    lock_take(lock)
+    let list = read_i64(S + 64)
+    let n = read_i64(S + 72)
+    let mut found = false
+    let mut i = 0
+    while i < n {
+        if addr_same(a, list + i * 16) { found = true }
+        i = i + 1
+    }
+    lock_give(lock)
+    if found { return true }
+    // A socket binds only to an address of this machine, unless the system is
+    // set to allow any. Loopback is not asked: addr_public refuses it anyway.
+    if addr_is4(a) {
+        if get8(a + 12) == 127 or read_i64(S + 88) == 1 { return false }
+    } elif read_i64(S + 96) == 1 {
+        return false
+    }
+    return server_can_bind(a)
+}
+
+@capabilities(ffi, net)
+fn server_allowed(S: i64, a: i64) -> bool {
+    if not addr_public(a) { return false }
+    // A v4-mapped prefix exists only in tests, where the sites live inside it.
+    let bits = read_i64(S + 184)
+    if bits > 0 and not addr_is4(S + 208) and addr_in(a, S + 208, bits) { return false }
+    if not addr_none(S + 224) and addr_same(a, S + 224) { return false }
+    if server_home(a) { return false }
+    return not server_is_own(S, a)
+}
+
+// On the user's PC: a device at home by its public IPv6 address, which
+// shares the first 64 bits with the PC's own. Never on a rented server.
+@capabilities(ffi)
+fn server_home(a: i64) -> bool {
+    if addr_is4(a) { return false }
+    let lock = SERVER_DIRECT_LOCK
+    lock_take(lock)
+    let range = read_i64(SERVER_DIRECT + 32)
+    lock_give(lock)
+    return range != 0 and range == read_i64(a)
+}
+
+// --- strangers ------------------------------------------------------------------
+
+// One IPv4 address, or one IPv6 /64.
+@capabilities(ffi)
+fn server_block(a: i64) -> (i64, i64) {
+    if addr_is4(a) { return (0, read_i64(a + 8)) }
+    return (read_i64(a), 0)
+}
+
+@capabilities(ffi)
+fn server_friend(S: i64, hi: i64, lo: i64) -> bool {
+    let t = read_i64(S + 48)
+    let mut i = 0
+    while i < SERVER_FRIENDS {
+        if read_i64(t + i * 16) == hi and read_i64(t + i * 16 + 8) == lo { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Those waiting to sign in. A slot is 40 bytes: its number (0 free, a higher
+// one came later), the handle, the address block hi and lo, and what: 1 the
+// handle is TLS, 2 the address has signed in before.
+//
+// A newcomer always gets a place: when its address holds too many, or all are
+// taken, the one that has waited longest is closed for it, strangers before
+// known addresses. Whoever takes a slot's handle out closes it: the thread by
+// leaving, or a newcomer. So nobody who got through can be closed here.
+@capabilities(ffi, net)
+fn server_admit(S: i64, fd: i64, hi: i64, lo: i64) -> (i64, i64) {
+    let lock = read_i64(S)
+    lock_take(lock)
+    let t = read_i64(S + 32)
+    let most = read_i64(S + 120)
+    let mut free = -1
+    let mut same = 0
+    let mut mine = -1
+    let mut stranger = -1
+    let mut any = -1
+    let mut i = 0
+    while i < most {
+        let e = t + i * 40
+        let n = read_i64(e)
+        if n == 0 {
+            free = i
+        } else {
+            if read_i64(e + 16) == hi and read_i64(e + 24) == lo {
+                same = same + 1
+                if mine < 0 or n < read_i64(t + mine * 40) { mine = i }
+            }
+            if (read_i64(e + 32) & 2) == 0 and (stranger < 0 or n < read_i64(t + stranger * 40)) { stranger = i }
+            if any < 0 or n < read_i64(t + any * 40) { any = i }
+        }
+        i = i + 1
+    }
+    // somebody else behind the user's own address (same Wi-Fi, same provider)
+    // must not push the user out while signing in: known addresses get more
+    let friend = server_friend(S, hi, lo)
+    let mut slot = free
+    if same >= read_i64(S + 128) * (if friend { 8 } else { 1 }) {
+        slot = mine
+    } elif free < 0 {
+        slot = if stranger >= 0 { stranger } else { any }
+    }
+    let e = t + slot * 40
+    let taken = read_i64(e) != 0
+    let old = read_i64(e + 8)
+    let what = read_i64(e + 32)
+    let number = read_i64(S + 136) + 1
+    write_i64(S + 136, number)
+    write_i64(e, number)
+    write_i64(e + 8, fd)
+    write_i64(e + 16, hi)
+    write_i64(e + 24, lo)
+    write_i64(e + 32, if friend { 2 } else { 0 })
+    lock_give(lock)
+    // outside the lock: saying goodbye may wait for the other end
+    if taken {
+        if (what & 1) != 0 { kryos_tls_close(old) } else { tcp_close(old) }
+    }
+    return (slot, number)
+}
+
+// The handshake is over: the slot holds the TLS handle now. False when the
+// place was taken meanwhile, and the handle is still the caller's to close.
+@capabilities(ffi)
+fn server_secured(S: i64, slot: i64, number: i64, tls: i64) -> bool {
+    let lock = read_i64(S)
+    let e = read_i64(S + 32) + slot * 40
+    lock_take(lock)
+    let ours = read_i64(e) == number
+    if ours {
+        write_i64(e + 8, tls)
+        write_i64(e + 32, read_i64(e + 32) | 1)
+    }
+    lock_give(lock)
+    return ours
+}
+
+// Gives the place back. False when it was taken for a newcomer, which then
+// closes the handle.
+@capabilities(ffi)
+fn server_leave(S: i64, slot: i64, number: i64) -> bool {
+    let lock = read_i64(S)
+    let e = read_i64(S + 32) + slot * 40
+    lock_take(lock)
+    let ours = read_i64(e) == number
+    if ours { write_i64(e, 0) }
+    lock_give(lock)
+    return ours
+}
+
+// --- reading and writing the client ---------------------------------------------
+
+// Exactly n bytes before the deadline, however slowly they come.
+@capabilities(ffi, net)
+fn server_read(tls: i64, buf: i64, n: i64, deadline: i64) -> bool {
+    let mut got = 0
+    while got < n {
+        let mut left = deadline - mem_ms()
+        if left <= 0 { return false }
+        // 0 would mean no limit
+        if left > 86400000 { left = 86400000 }
+        let k = kryos_tls_recv_within(tls, buf + got, n - got, left)
+        if k <= 0 { return false }
+        got = got + k
+    }
+    return true
+}
+
+@capabilities(ffi, net)
+fn server_send(tls: i64, buf: i64, n: i64) -> bool { return kryos_tls_send(tls, buf, n) == n }
+
+@capabilities(ffi, net)
+fn server_reply(tls: i64, status: i64, local: i64) -> bool {
+    let b = mem_new(24)
+    let n = wire_reply(b, status, local)
+    let ok = server_send(tls, b, n)
+    free_bytes(b, 24)
+    return ok
+}
+
+// --- the way out ------------------------------------------------------------------
+
+// Mode "direct": this PC is the way out for everything on it, and the
+// program's main thread hands over the real adapter once a second. 0 on
+// (2: a tunnel to another VPN is the way out, see server_way), 8 how
+// many name servers, 16 source IPv4, 32 source IPv6, 48 eight name servers.
+let SERVER_DIRECT_LOCK: i64 = lock_new()
+let SERVER_DIRECT: i64 = mem_new(176)
+
+// Called before server_main and then once a second: the real adapter's
+// addresses (16 bytes each, zero for none) and its name servers.
+@capabilities(ffi)
+fn server_direct_set(on: i64, src4: i64, src6: i64, dns: i64, count: i64) {
+    let D = SERVER_DIRECT
+    let lock = SERVER_DIRECT_LOCK
+    let mut n = count
+    if n < 0 { n = 0 }
+    if n > 8 { n = 8 }
+    lock_take(lock)
+    write_i64(D, on)
+    write_i64(D + 8, n)
+    addr_copy(D + 16, src4)
+    addr_copy(D + 32, src6)
+    mem_copy(D + 48, dns, n * 16)
+    lock_give(lock)
+}
+
+@capabilities(ffi)
+fn server_direct() -> bool { return read_i64(SERVER_DIRECT) != 0 }
+
+// --way: a tunnel to another VPN service is the way out. The process that holds
+// it makes every connection (inner.kry) and answers every name (nslook.kry), and
+// no socket of this one leaves the PC: without the tunnel a request fails.
+@capabilities(ffi)
+fn server_way() -> bool { return read_i64(SERVER_DIRECT) == 2 }
+
+// Does the tunnel have IPv6?
+@capabilities(ffi, net)
+fn server_way_six() -> bool {
+    let a = mem_new(32)
+    let six = inner_net(a, a + 16) and not addr_none(a + 16)
+    free_bytes(a, 32)
+    return six
+}
+
+@capabilities(ffi)
+fn server_loop(a: i64) -> bool {
+    if addr_is4(a) { return get8(a + 12) == 127 }
+    return addr_loopback(a)
+}
+
+// The one place that says where a socket to `to` leaves from: every outgoing
+// TCP and UDP socket asks here. Writes the address to bind to into out, all
+// zero for the system's own choice. False: there is no way out, and nothing
+// may be sent. Unbound in mode direct would mean back into knet's own adapter.
+@capabilities(ffi)
+fn server_source(S: i64, exit: i64, to: i64, out: i64) -> bool {
+    let four = addr_is4(to)
+    let direct = server_direct()
+    mem_zero(out, 16)
+    if server_way() { return false }
+    if not addr_none(exit) and addr_is4(exit) == four {
+        addr_copy(out, exit)
+    } elif direct {
+        let lock = SERVER_DIRECT_LOCK
+        lock_take(lock)
+        addr_copy(out, SERVER_DIRECT + (if four { 16 } else { 32 }))
+        lock_give(lock)
+    } elif four and read_i64(S + 200) == 1 and addr_is4(S + 256) and server_loop(S + 256) == server_loop(to) {
+        // told to listen on one address, it leaves from there too; from loopback
+        // only loopback can be reached
+        addr_copy(out, S + 256)
+    }
+    if not direct { return true }
+    // loopback never goes through an adapter, and cannot be reached from one
+    if server_loop(to) {
+        if addr_none(out) or not server_loop(out) { mem_zero(out, 16) }
+        return true
+    }
+    return not addr_none(out)
+}
+
+// A UDP socket bound to what server_source said.
+@capabilities(ffi, net)
+fn server_udp_open(source: i64, four: bool) -> i64 {
+    let a = mem_new(16)
+    addr_copy(a, source)
+    // all zero would open both families; IPv4 has its own "any"
+    if four and addr_none(a) { put16(a + 10, 65535) }
+    let u = kryos_udp_open(a, 0)
+    free_bytes(a, 16)
+    return u
+}
+
+// The handed name server that has a way out, starting with number `turn`.
+@capabilities(ffi)
+fn server_direct_ns(S: i64, exit: i64, turn: i64, out: i64) -> bool {
+    let lock = SERVER_DIRECT_LOCK
+    let source = mem_new(16)
+    let list = mem_new(128)
+    lock_take(lock)
+    let n = read_i64(SERVER_DIRECT + 8)
+    mem_copy(list, SERVER_DIRECT + 48, n * 16)
+    lock_give(lock)
+    let mut found = false
+    let mut i = 0
+    while i < n and not found {
+        let a = list + ((turn + i) % n) * 16
+        if server_source(S, exit, a, source) {
+            addr_copy(out, a)
+            found = true
+        }
+        i = i + 1
+    }
+    free_bytes(source, 16)
+    free_bytes(list, 128)
+    return found
+}
+
+@capabilities(ffi)
+fn server_direct_has(a: i64) -> bool {
+    let lock = SERVER_DIRECT_LOCK
+    let mut found = false
+    lock_take(lock)
+    let n = read_i64(SERVER_DIRECT + 8)
+    let mut i = 0
+    while i < n {
+        if addr_same(a, SERVER_DIRECT + 48 + i * 16) { found = true }
+        i = i + 1
+    }
+    lock_give(lock)
+    return found
+}
+
+// --- names ----------------------------------------------------------------------
+
+// Block: 0 state (0 looking, 1 done, 2 nobody waits), 8 count, 16 16 addresses.
+@capabilities(ffi, net, crypto)
+fn server_resolver(S: i64, host: str, R: i64) {
+    write_i64(R + 8, kryos_net_resolve(str_to_ptr(host), len(host), R + 16, 16))
+    kryos_mem_add64(S + 16, -1)
+    if kryos_mem_cas64(R, 0, 1) == 0 { free_bytes(R, 272) }
+}
+
+// (status, count): addresses of a host into out (room 16), within the limit.
+@capabilities(ffi, net, crypto)
+fn server_resolve(S: i64, host: str, out: i64) -> (i64, i64) {
+    if addr_read(host, out) { return (0, 1) }
+    // lookups that outlive their limit still hold a thread: bound them
+    if kryos_mem_add64(S + 16, 1) >= 512 {
+        kryos_mem_add64(S + 16, -1)
+        return (6, 0)
+    }
+    if server_way() {
+        let n = nslook_find_way(host, server_way_six(), out, 16, SERVER_WAY_NAME)
+        kryos_mem_add64(S + 16, -1)
+        return if n > 0 { (0, n) } elif n == 0 { (2, 0) } else { (4, 0) }
+    }
+    let R = mem_new(272)
+    spawn server_resolver(S, host, R)
+    let end = mem_ms() + read_i64(S + 176)
+    let mut nap = 1
+    loop {
+        if kryos_mem_add64(R, 0) == 1 { break }
+        if mem_ms() >= end and kryos_mem_cas64(R, 0, 2) == 1 { return (4, 0) }
+        sleep(nap)
+        if nap < 32 { nap = nap * 2 }
+    }
+    let n = read_i64(R + 8)
+    if n > 0 { mem_copy(out, R + 16, n * 16) }
+    free_bytes(R, 272)
+    if n <= 0 { return (2, 0) }
+    return (0, n)
+}
+
+// --- TCP ------------------------------------------------------------------------
+
+// The connection to the site: (status, handle).
+@capabilities(ffi, net, crypto)
+fn server_dial(S: i64, host: str, port: i64, exit: i64, family: i64) -> (i64, i64) {
+    let way = server_way()
+    let began = mem_ms()
+    let found = mem_new(256)
+    let (status, n) = server_resolve(S, host, found)
+    if status != 0 {
+        free_bytes(found, 256)
+        return (status, 0)
+    }
+    // allowed ones of the wanted family, those of the exit's family first
+    let list = mem_new(256)
+    let mut m = 0
+    let mut wanted = 0
+    let mut pass = 0
+    while pass < 2 {
+        let mut i = 0
+        while i < n {
+            let a = found + i * 16
+            let four = addr_is4(a)
+            let fits = family == 0 or (family == 4 and four) or (family == 6 and not four)
+            let first = addr_none(exit) or four == addr_is4(exit)
+            if fits and first == (pass == 0) {
+                wanted = wanted + 1
+                if server_allowed(S, a) {
+                    addr_copy(list + m * 16, a)
+                    m = m + 1
+                }
+            }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+    let mut result = 1
+    let mut handle = 0
+    if wanted == 0 {
+        if family == 6 { result = 5 }
+    } elif m == 0 {
+        result = 3
+    } else {
+        let end = if way { began + SERVER_WAY_ALL } else { mem_ms() + read_i64(S + 176) }
+        let most = if not way { read_i64(S + 168) } elif m == 1 { SERVER_WAY_ALL } else { SERVER_WAY_ONE }
+        let source = mem_new(16)
+        let mut i = 0
+        while i < m and i < 8 and handle == 0 {
+            let a = list + i * 16
+            // no way out to this one: perhaps to the next
+            if not way and not server_source(S, exit, a, source) {
+                i = i + 1
+                continue
+            }
+            let mut limit = end - mem_ms()
+            if limit <= 0 {
+                result = 4
+                break
+            }
+            if limit > most { limit = most }
+            let c = if way { inner_tcp(a, port, limit) } else { kryos_tcp_connect_addr(a, port, if addr_none(source) { 0 } else { source }, limit) }
+            if c > 0 {
+                handle = c
+                result = 0
+            } elif c == -3 {
+                // the source cannot be bound: no way out, not "not allowed"
+                result = 1
+                break
+            } elif way and (c == -6 or c == -8) {
+                // no room or no tunnel: the next address fares no better
+                result = if c == -6 { 6 } else { 1 }
+                break
+            } else {
+                result = if c == -2 { 4 } else { 1 }
+            }
+            i = i + 1
+        }
+        free_bytes(source, 16)
+    }
+    free_bytes(found, 256)
+    free_bytes(list, 256)
+    return (result, handle)
+}
+
+// One direction until it ends. Block: 0 directions over, 8 when data last moved.
+// True when it ended cleanly and the end was passed on.
+@capabilities(ffi, net)
+fn server_copy_one(from_tls: bool, tls: i64, tcp: i64, B: i64) -> bool {
+    let buf = alloc(SERVER_BUF)
+    let mut clean = false
+    loop {
+        let n = if from_tls { kryos_tls_recv_within(tls, buf, SERVER_BUF, 0) } else { kryos_tcp_recv_within(tcp, buf, SERVER_BUF, 0) }
+        if n == 0 {
+            clean = true
+            break
+        }
+        if n < 0 { break }
+        write_i64(B + 8, mem_ms())
+        let sent = if from_tls { kryos_tcp_send(tcp, buf, n) } else { kryos_tls_send(tls, buf, n) }
+        if sent != n { break }
+        write_i64(B + 8, mem_ms())
+    }
+    free_bytes(buf, SERVER_BUF)
+    if clean {
+        if from_tls { kryos_tcp_finish(tcp) } else { kryos_tls_finish(tls) }
+    }
+    return clean
+}
+
+// The direction that ends first stays to watch the other: 60 seconds without
+// data and both are closed. The other only says that it is over.
+@capabilities(ffi, net)
+fn server_direction(from_tls: bool, tls: i64, tcp: i64, B: i64) {
+    let clean = server_copy_one(from_tls, tls, tcp, B)
+    let mut closed = false
+    if not clean {
+        closed = true
+        tcp_close(tcp)
+        kryos_tls_close(tls)
+    }
+    if kryos_mem_add64(B, 1) != 0 { return }
+    write_i64(B + 8, mem_ms())
+    let mut nap = 1
+    while kryos_mem_add64(B, 0) < 2 {
+        if not closed and mem_ms() - read_i64(B + 8) >= SERVER_AFTER_END {
+            closed = true
+            tcp_close(tcp)
+            kryos_tls_close(tls)
+        }
+        sleep(nap)
+        if nap < 250 { nap = nap * 2 }
+    }
+    tcp_close(tcp)
+    kryos_tls_close(tls)
+    free_bytes(B, 16)
+}
+
+@capabilities(ffi, net)
+fn server_tcp(tls: i64, tcp: i64) {
+    // No send limit: a paused download, or a site that does not read for a
+    // while, waits as long as it likes. Keepalive finds the dead ones.
+    kryos_tls_tune(tls, 0, 60)
+    kryos_tcp_tune(tcp, 0, 60)
+    let B = mem_new(16)
+    spawn server_direction(false, tls, tcp, B)
+    server_direction(true, tls, tcp, B)
+}
+
+// --- UDP ------------------------------------------------------------------------
+
+// Block: 0 stop, 8 last frame, 16 readers running, 24 next slot, 32 and on the
+// 64 addresses this flow has sent to, 1056 and 1064 the IPv4 and IPv6 socket in
+// use, 1072 and 1088 what they are bound to.
+@capabilities(ffi, net)
+fn server_udp_back(S: i64, tls: i64, u: i64, U: i64, now_at: i64) {
+    let buf = alloc(65556)
+    let from = mem_new(24)
+    let lock = read_i64(S)
+    // ends with the flow, or when another socket has taken its place
+    while kryos_mem_add64(U, 0) == 0 and kryos_mem_add64(U + now_at, 0) == u {
+        let n = kryos_udp_recv(u, buf + 20, 65535, from, 1000)
+        if n >= 0 {
+            let mut known = false
+            lock_take(lock)
+            let mut i = 0
+            while i < 64 {
+                if addr_same(from, U + 32 + i * 16) { known = true }
+                i = i + 1
+            }
+            lock_give(lock)
+            if known {
+                wire_frame_head(buf, n, from, read_i64(from + 16))
+                write_i64(U + 8, mem_ms())
+                if not server_send(tls, buf, 20 + n) { break }
+            }
+        } elif n == -1 {
+            sleep(10)
+        }
+    }
+    free_bytes(buf, 65556)
+    free_bytes(from, 24)
+    kryos_mem_add64(U + 16, -1)
+}
+
+// Exactly n bytes of the client's next frame; false when it is time to end.
+@capabilities(ffi, net)
+fn server_frame(tls: i64, buf: i64, n: i64, last: i64, idle: i64) -> bool {
+    let mut got = 0
+    while got < n {
+        let k = kryos_tls_recv_within(tls, buf + got, n - got, 1000)
+        if k == -2 {
+            if mem_ms() - read_i64(last) >= idle { return false }
+        } elif k <= 0 {
+            return false
+        } else {
+            got = got + k
+        }
+    }
+    return true
+}
+
+// UDP through another VPN's tunnel: the frames of the client and those of the inner
+// link are the same, and as many as there are go in one piece. Block as above, with
+// 1056 the flow in use.
+@capabilities(ffi, net)
+fn server_udp_way_back(S: i64, tls: i64, u: i64, U: i64) {
+    let buf = alloc(131072)
+    let lock = read_i64(S)
+    let mut have = 0
+    while kryos_mem_add64(U, 0) == 0 {
+        let k = kryos_tcp_recv_within(u, buf + have, 131072 - have, 0)
+        if k <= 0 { break }
+        have = have + k
+        let (used, kept) = server_frames(S, buf, have, U, lock, false, 0)
+        if kept > 0 {
+            write_i64(U + 8, mem_ms())
+            if not server_send(tls, buf, kept) { break }
+        }
+        have = have - used
+        if have > 0 { kryos_mem_copy(buf, buf + used, have) }
+    }
+    // the next frame of the client opens another
+    kryos_mem_cas64(U + 1056, u, 0)
+    tcp_close(u)
+    free_bytes(buf, 131072)
+    kryos_mem_add64(U + 16, -1)
+}
+
+// Goes through the whole frames in n bytes: those that may pass are moved to the
+// front. Out: only to addresses that may be reached, which are noted. Back: only
+// from noted ones. (bytes gone through, bytes that may pass)
+@capabilities(ffi, net)
+fn server_frames(S: i64, buf: i64, n: i64, U: i64, lock: i64, out: bool, family: i64) -> (i64, i64) {
+    let mut at = 0
+    let mut kept = 0
+    while n - at >= 20 {
+        let p = buf + at
+        let size = 20 + get16(p)
+        if n - at < size { break }
+        let a = p + 2
+        let mut may = true
+        if out {
+            may = get16(p + 18) != 0 and (family == 0 or (family == 4) == addr_is4(a)) and server_allowed(S, a)
+        }
+        if may {
+            lock_take(lock)
+            // most go where the one before went
+            let mut known = addr_same(a, U + 32 + read_i64(U + 1064) * 16)
+            let mut i = 0
+            while i < 64 and not known {
+                if addr_same(a, U + 32 + i * 16) {
+                    known = true
+                    write_i64(U + 1064, i)
+                }
+                i = i + 1
+            }
+            if not known and out {
+                let slot = read_i64(U + 24)
+                addr_copy(U + 32 + slot * 16, a)
+                write_i64(U + 1064, slot)
+                write_i64(U + 24, (slot + 1) % 64)
+            }
+            lock_give(lock)
+            may = known or out
+        }
+        if may {
+            if kept != at { kryos_mem_copy(buf + kept, p, size) }
+            kept = kept + size
+        }
+        at = at + size
+    }
+    return (at, kept)
+}
+
+@capabilities(ffi, net)
+fn server_udp_way(S: i64, tls: i64, family: i64) {
+    let U = mem_new(1104)
+    write_i64(U + 8, mem_ms())
+    let buf = alloc(131072)
+    let lock = read_i64(S)
+    let mut have = 0
+    let mut failed = 0
+    loop {
+        let k = kryos_tls_recv_within(tls, buf + have, 131072 - have, 1000)
+        if k == -2 {
+            if mem_ms() - read_i64(U + 8) >= SERVER_UDP_IDLE { break }
+            continue
+        }
+        if k <= 0 { break }
+        have = have + k
+        let (used, kept) = server_frames(S, buf, have, U, lock, true, family)
+        let now = mem_ms()
+        if used > 0 { write_i64(U + 8, now) }
+        if kept > 0 {
+            let mut u = kryos_mem_add64(U + 1056, 0)
+            // while there is no tunnel the frames are lost, as on any broken line
+            if u == 0 and now - failed > 500 {
+                let fresh = inner_udp()
+                if fresh > 0 {
+                    u = fresh
+                    write_i64(U + 1056, u)
+                    kryos_tcp_tune(u, 10000, 0)
+                    kryos_mem_add64(U + 16, 1)
+                    spawn server_udp_way_back(S, tls, u, U)
+                } else {
+                    failed = now
+                }
+            }
+            if u > 0 and kryos_tcp_send(u, buf, kept) != kept { tcp_close(u) }
+        }
+        have = have - used
+        if have > 0 { kryos_mem_copy(buf, buf + used, have) }
+    }
+    kryos_mem_add64(U, 1)
+    let u = kryos_mem_add64(U + 1056, 0)
+    if u > 0 { tcp_close(u) }
+    // closing frees a reader stuck sending to a client that does not read
+    kryos_tls_close(tls)
+    while kryos_mem_add64(U + 16, 0) > 0 { sleep(5) }
+    free_bytes(buf, 131072)
+    free_bytes(U, 1104)
+}
+
+@capabilities(ffi, net)
+fn server_udp(S: i64, tls: i64, exit: i64, family: i64) {
+    if server_way() {
+        server_udp_way(S, tls, family)
+        return
+    }
+    let U = mem_new(1104)
+    write_i64(U + 8, mem_ms())
+    let buf = alloc(65556)
+    let to = mem_new(16)
+    let source = mem_new(16)
+    let lock = read_i64(S)
+    while server_frame(tls, buf, 20, U + 8, SERVER_UDP_IDLE) {
+        let (n, port) = wire_frame_read(buf, to)
+        if n > 0 and not server_frame(tls, buf + 20, n, U + 8, SERVER_UDP_IDLE) { break }
+        write_i64(U + 8, mem_ms())
+        let four = addr_is4(to)
+        let fits = family == 0 or (family == 4) == four
+        if port == 0 or not fits or not server_allowed(S, to) { continue }
+        if not server_source(S, exit, to, source) { continue }
+        let now_at = if four { 1056 } else { 1064 }
+        let bound = U + (if four { 1072 } else { 1088 })
+        let mut u = read_i64(U + now_at)
+        // one socket per family, made again when the way out has changed
+        if u == 0 or not addr_same(source, bound) {
+            let fresh = server_udp_open(source, four)
+            let old = u
+            u = 0
+            if fresh > 0 {
+                u = fresh
+                addr_copy(bound, source)
+            }
+            write_i64(U + now_at, u)
+            if u > 0 {
+                kryos_mem_add64(U + 16, 1)
+                spawn server_udp_back(S, tls, u, U, now_at)
+            }
+            if old > 0 { kryos_udp_close(old) }
+        }
+        if u <= 0 { continue }
+        lock_take(lock)
+        let mut known = false
+        let mut i = 0
+        while i < 64 {
+            if addr_same(to, U + 32 + i * 16) { known = true }
+            i = i + 1
+        }
+        if not known {
+            let slot = read_i64(U + 24)
+            addr_copy(U + 32 + slot * 16, to)
+            write_i64(U + 24, (slot + 1) % 64)
+        }
+        lock_give(lock)
+        kryos_udp_send(u, to, port, buf + 20, n)
+    }
+    kryos_mem_add64(U, 1)
+    let u4 = read_i64(U + 1056)
+    let u6 = read_i64(U + 1064)
+    if u4 > 0 { kryos_udp_close(u4) }
+    if u6 > 0 { kryos_udp_close(u6) }
+    // closing frees a reader stuck sending to a client that does not read
+    kryos_tls_close(tls)
+    while kryos_mem_add64(U + 16, 0) > 0 { sleep(5) }
+    free_bytes(buf, 65556)
+    free_bytes(to, 16)
+    free_bytes(source, 16)
+    free_bytes(U, 1104)
+}
+
+// --- DNS ------------------------------------------------------------------------
+
+// Block: 0 stop, 8 last message, 16 helpers running, 24 TCP lookups running,
+// 32 next slot, 40 name server (16), 56 its port, 64 and on 32 open questions
+// of 1240 bytes (length, bytes), 39744 the socket in use, 39752 what it is
+// bound to, 39768 the handed name servers are used.
+let SERVER_DNS_SIZE: i64 = 39776
+
+// An answer that was cut short: ask again by TCP. q: the name server that said
+// so (16 bytes), then the question.
+@capabilities(ffi, net)
+fn server_dns_tcp(S: i64, tls: i64, D: i64, q: i64, n: i64, exit: i64) {
+    let source = mem_new(16)
+    let mut c = 0
+    if server_source(S, exit, q, source) {
+        c = kryos_tcp_connect_addr(q, read_i64(D + 56), if addr_none(source) { 0 } else { source }, 4000)
+    }
+    if c > 0 {
+        let buf = alloc(65540)
+        kryos_tcp_tune(c, 5000, 0)
+        put16(buf, n)
+        mem_copy(buf + 2, q + 16, n)
+        let end = mem_ms() + 5000
+        let mut got = 0
+        let mut need = 2
+        if kryos_tcp_send(c, buf, n + 2) == n + 2 {
+            while got < need {
+                let left = end - mem_ms()
+                if left <= 0 or left > 5000 { break }
+                let k = kryos_tcp_recv_within(c, buf + got, need - got, left)
+                if k <= 0 { break }
+                got = got + k
+                if got == 2 and need == 2 { need = 2 + get16(buf) }
+            }
+        }
+        // the answer must be to this question's id
+        if got == need and need > 4 and get16(buf + 2) == get16(q + 16) { server_send(tls, buf, need) }
+        tcp_close(c)
+        free_bytes(buf, 65540)
+    }
+    free_bytes(source, 16)
+    free_bytes(q, 16 + n)
+    kryos_mem_add64(S + 40, -1)
+    kryos_mem_add64(D + 24, -1)
+    kryos_mem_add64(D + 16, -1)
+}
+
+@capabilities(ffi, net)
+fn server_dns_back(S: i64, tls: i64, u: i64, D: i64, exit: i64) {
+    let buf = alloc(65540)
+    let from = mem_new(24)
+    let lock = read_i64(S)
+    while kryos_mem_add64(D, 0) == 0 and kryos_mem_add64(D + 39744, 0) == u {
+        let n = kryos_udp_recv(u, buf + 2, 65535, from, 1000)
+        if n == -1 { sleep(10) }
+        if n < 12 or read_i64(from + 16) != read_i64(D + 56) { continue }
+        lock_take(lock)
+        let asked = addr_same(from, D + 40)
+        lock_give(lock)
+        if not asked and not (read_i64(D + 39768) == 1 and server_direct_has(from)) { continue }
+        // 4 lookups by TCP for one connection, SERVER_HELPERS for all of them
+        if (get8(buf + 4) & 2) != 0 and kryos_mem_add64(D + 24, 0) < 4 {
+            let id = get16(buf + 2)
+            let mut q = 0
+            let mut m = 0
+            lock_take(lock)
+            let mut i = 0
+            while i < 32 and q == 0 {
+                let e = D + 64 + i * 1240
+                m = read_i64(e)
+                if m >= 12 and get16(e + 8) == id {
+                    q = alloc(16 + m)
+                    addr_copy(q, from)
+                    mem_copy(q + 16, e + 8, m)
+                }
+                i = i + 1
+            }
+            lock_give(lock)
+            if q != 0 {
+                if kryos_mem_add64(S + 40, 1) < SERVER_HELPERS {
+                    kryos_mem_add64(D + 24, 1)
+                    kryos_mem_add64(D + 16, 1)
+                    spawn server_dns_tcp(S, tls, D, q, m, exit)
+                    continue
+                }
+                kryos_mem_add64(S + 40, -1)
+                free_bytes(q, 16 + m)
+            }
+        }
+        put16(buf, n)
+        write_i64(D + 8, mem_ms())
+        if not server_send(tls, buf, n + 2) { break }
+    }
+    free_bytes(buf, 65540)
+    free_bytes(from, 24)
+    kryos_mem_add64(D + 16, -1)
+}
+
+// The socket for a question to ns: the one there is, or a new one when the way
+// out has changed. 0 when there is none.
+@capabilities(ffi, net)
+fn server_dns_socket(S: i64, tls: i64, D: i64, exit: i64, ns: i64) -> i64 {
+    let source = mem_new(16)
+    let mut u = read_i64(D + 39744)
+    if not server_source(S, exit, ns, source) {
+        u = 0
+    } elif u == 0 or not addr_same(source, D + 39752) or addr_is4(ns) != addr_is4(D + 40) {
+        let fresh = server_udp_open(source, addr_is4(ns))
+        if fresh > 0 {
+            let old = u
+            u = fresh
+            addr_copy(D + 39752, source)
+            let lock = read_i64(S)
+            lock_take(lock)
+            addr_copy(D + 40, ns)
+            lock_give(lock)
+            write_i64(D + 39744, u)
+            kryos_mem_add64(D + 16, 1)
+            spawn server_dns_back(S, tls, u, D, exit)
+            if old > 0 { kryos_udp_close(old) }
+        } else {
+            u = 0
+        }
+    }
+    free_bytes(source, 16)
+    return u
+}
+
+// DNS through another VPN's tunnel (nslook.kry): the answers for this client come
+// one by one through channel c, 0 ends it. D: 0 readers running, 8 last message.
+@capabilities(ffi, net)
+fn server_dns_way_back(tls: i64, D: i64, c: i64) {
+    let buf = alloc(65540)
+    let mut good = true
+    loop {
+        let number = kryos_chan_recv_i64(c)
+        if number <= 0 { break }
+        let m = nslook_take(number, buf + 2, 65535)
+        if m > 0 and good {
+            put16(buf, m)
+            write_i64(D + 8, mem_ms())
+            good = server_send(tls, buf, m + 2)
+            // the client is gone or reads no more: whoever reads it notices
+            if not good { kryos_tls_close(tls) }
+        }
+    }
+    free_bytes(buf, 65540)
+    kryos_mem_add64(D, -1)
+}
+
+@capabilities(ffi, net, crypto)
+fn server_dns_way(S: i64, tls: i64) {
+    if not server_reply(tls, 0, 0) { return }
+    kryos_tls_tune(tls, 5000, 60)
+    let D = mem_new(16)
+    let c = kryos_chan_new_i64()
+    write_i64(D, 1)
+    write_i64(D + 8, mem_ms())
+    spawn server_dns_way_back(tls, D, c)
+    let buf = alloc(65540)
+    let small = mem_new(302)
+    let idle = read_i64(S + 160)
+    while server_frame(tls, buf, 2, D + 8, idle) {
+        let n = get16(buf)
+        if n > 0 and not server_frame(tls, buf + 2, n, D + 8, idle) { break }
+        if n < 12 { continue }
+        write_i64(D + 8, mem_ms())
+        let (name, kind) = dns_question(buf + 2, n)
+        if kind == 28 and not server_way_six() {
+            // an IPv6 address would only lead nowhere
+            let m = dns_only6(buf + 2, n, small + 2)
+            put16(small, m)
+            if m > 0 and not server_send(tls, small, m + 2) { break }
+            continue
+        }
+        nslook_put(buf + 2, n, c)
+    }
+    // from here on nobody sends anything to c but this
+    nslook_drop(c)
+    kryos_chan_send_i64(c, 0)
+    kryos_tls_close(tls)
+    while kryos_mem_add64(D, 0) > 0 { sleep(5) }
+    kryos_chan_drop_i64(c)
+    free_bytes(small, 302)
+    free_bytes(buf, 65540)
+    free_bytes(D, 16)
+}
+
+// own: the request named no name server. In mode direct the handed ones are
+// used, and a question asked again goes to the next of them.
+@capabilities(ffi, net)
+fn server_dns(S: i64, tls: i64, exit: i64, ns: i64, port: i64, own: bool) {
+    let D = mem_new(SERVER_DNS_SIZE)
+    write_i64(D + 56, port)
+    write_i64(D + 8, mem_ms())
+    let handed = own and server_direct()
+    if handed { write_i64(D + 39768, 1) }
+    let to = mem_new(16)
+    addr_copy(to, ns)
+    let u = server_dns_socket(S, tls, D, exit, to)
+    if u <= 0 {
+        // an exit address that cannot be bound
+        server_reply(tls, 3, 0)
+    } elif server_reply(tls, 0, 0) {
+        let buf = alloc(65540)
+        let lock = read_i64(S)
+        let idle = read_i64(S + 160)
+        let mut turn = 0
+        while server_frame(tls, buf, 2, D + 8, idle) {
+            let n = get16(buf)
+            if n > 0 and not server_frame(tls, buf + 2, n, D + 8, idle) { break }
+            if n < 12 { continue }
+            write_i64(D + 8, mem_ms())
+            if n <= 1232 {
+                lock_take(lock)
+                let mut i = 0
+                let mut again = false
+                while i < 32 {
+                    let e = D + 64 + i * 1240
+                    if read_i64(e) == n and get16(e + 8) == get16(buf + 2) { again = true }
+                    i = i + 1
+                }
+                let slot = read_i64(D + 32)
+                let e = D + 64 + slot * 1240
+                write_i64(e, n)
+                mem_copy(e + 8, buf + 2, n)
+                write_i64(D + 32, (slot + 1) % 32)
+                lock_give(lock)
+                if again { turn = turn + 1 }
+            }
+            if handed and not server_direct_ns(S, exit, turn, to) { continue }
+            let now = server_dns_socket(S, tls, D, exit, to)
+            if now <= 0 { continue }
+            // same way out, another name server of the same family
+            lock_take(lock)
+            addr_copy(D + 40, to)
+            lock_give(lock)
+            kryos_udp_send(now, to, port, buf + 2, n)
+        }
+        free_bytes(buf, 65540)
+    }
+    kryos_mem_add64(D, 1)
+    let last = read_i64(D + 39744)
+    if last > 0 { kryos_udp_close(last) }
+    kryos_tls_close(tls)
+    while kryos_mem_add64(D + 16, 0) > 0 { sleep(5) }
+    free_bytes(to, 16)
+    free_bytes(D, SERVER_DNS_SIZE)
+}
+
+// --- one connection -------------------------------------------------------------
+
+// May this be the source address?
+@capabilities(ffi, net)
+fn server_exit_ok(S: i64, exit: i64) -> bool {
+    // (with --way nothing is bound to it: everything comes from the other VPN)
+    if addr_none(exit) or server_way() { return true }
+    if read_i64(S + 104) == 1 { return server_can_bind(exit) }
+    let bits = read_i64(S + 184)
+    return bits > 0 and addr_in(exit, S + 208, bits)
+}
+
+// The request loop of a signed-in client.
+@capabilities(ffi, net, crypto)
+fn server_requests(S: i64, tls: i64, full: bool) {
+    let buf = mem_new(512)
+    let exit = mem_new(16)
+    let local = mem_new(16)
+    let idle = read_i64(S + 160)
+    loop {
+        // a full server does not keep the extra ones for long
+        let k = kryos_tls_recv_within(tls, buf, 19, if full { 30000 } else { idle })
+        if k <= 0 { break }
+        let end = mem_ms() + 10000
+        if not server_read(tls, buf + k, 19 - k, end) { break }
+        let rest = wire_request_head(buf)
+        if rest < 0 {
+            // where the next one begins is unknown now
+            server_reply(tls, 7, 0)
+            break
+        }
+        if not server_read(tls, buf + 19, rest, end) { break }
+        let (kind, family, host, port) = wire_request_read(buf, exit)
+        let mut status = 0
+        if kind == 0 {
+            status = 7
+        } elif full {
+            status = 6
+        } elif kind != 3 and not server_exit_ok(S, exit) {
+            status = 3
+        }
+        if status == 0 and kind == 1 {
+            let (s, c) = server_dial(S, host, port, exit, family)
+            if s == 0 {
+                mem_zero(local, 16)
+                // with --way this would be the inner link's
+                if not server_way() { kryos_tcp_names(c, local, 0) }
+                if server_reply(tls, 0, local) { server_tcp(tls, c) } else { tcp_close(c) }
+                break
+            }
+            status = s
+        } elif status == 0 and kind == 2 {
+            if server_reply(tls, 0, 0) { server_udp(S, tls, exit, family) }
+            break
+        } elif status == 0 and kind == 4 and server_way() {
+            server_dns_way(S, tls)
+            break
+        } elif status == 0 and kind == 4 {
+            let ns = mem_new(16)
+            if len(host) == 0 {
+                if server_direct() {
+                    if not server_direct_ns(S, exit, 0, ns) { status = 1 }
+                } else {
+                    // the practice server has no name server of its own
+                    if read_i64(S + 104) == 0 { addr_copy(ns, S + 240) }
+                    if addr_none(ns) { status = 3 }
+                }
+                // often on loopback, which an exit address cannot reach
+                mem_zero(exit, 16)
+            } elif not addr_read(host, ns) or not server_allowed(S, ns) {
+                status = 3
+            }
+            if status == 0 and server_direct() {
+                // refused like a TCP request: the connection stays usable
+                let source = mem_new(16)
+                if not server_source(S, exit, ns, source) { status = 1 }
+                free_bytes(source, 16)
+            }
+            if status == 0 {
+                // the server's own name server: port 53, whatever is asked
+                server_dns(S, tls, exit, ns, if len(host) == 0 or port == 0 { 53 } else { port }, len(host) == 0)
+                free_bytes(ns, 16)
+                break
+            }
+            free_bytes(ns, 16)
+        }
+        if not server_reply(tls, status, 0) { break }
+    }
+    free_bytes(buf, 512)
+    free_bytes(exit, 16)
+    free_bytes(local, 16)
+}
+
+// From accept to close. Handshake and sign-in share one deadline.
+@capabilities(ffi, net, crypto)
+fn server_conn(S: i64, fd: i64, slot: i64, number: i64, hi: i64, lo: i64) {
+    let limit = read_i64(S + 112)
+    let deadline = mem_ms() + limit
+    let tls = kryos_tls_accept_within(fd, read_i64(S + 24), limit)
+    if tls <= 0 {
+        server_leave(S, slot, number)
+        kryos_mem_add64(S + 80, -1)
+        return
+    }
+    if not server_secured(S, slot, number, tls) {
+        kryos_tls_close(tls)
+        kryos_mem_add64(S + 80, -1)
+        return
+    }
+    kryos_tls_tune(tls, SERVER_SEND_LIMIT, 60)
+    let buf = mem_new(64)
+    let token = mem_new(32)
+    let mut ok = server_read(tls, buf, 33, deadline)
+    if ok {
+        let version = wire_hello_read(buf, token)
+        ok = mem_same(token, S + 272, 32) and version == 2
+        // no answer: what else it sends is thrown away until the limit
+        if not ok {
+            while server_read(tls, buf, 1, deadline) {}
+        }
+    }
+    // From here nobody can push this one out. When somebody did just before,
+    // it is not signed in, and the newcomer closes it.
+    let kept = server_leave(S, slot, number)
+    kryos_mem_add64(S + 80, -1)
+    mem_zero(buf, 64)
+    mem_zero(token, 32)
+    free_bytes(buf, 64)
+    free_bytes(token, 32)
+    if not kept { return }
+    if ok {
+        let lock = read_i64(S)
+        lock_take(lock)
+        if not server_friend(S, hi, lo) {
+            let at = read_i64(S + 56)
+            let e = read_i64(S + 48) + at * 16
+            write_i64(e, hi)
+            write_i64(e + 8, lo)
+            write_i64(S + 56, (at + 1) % SERVER_FRIENDS)
+        }
+        lock_give(lock)
+        let before = kryos_mem_add64(S + 8, 1)
+        if before < read_i64(S + 152) + SERVER_OVER {
+            let w = mem_new(48)
+            let flags = if not server_way() { read_i64(S + 192) } elif server_way_six() { 5 } else { 4 }
+            let n = wire_welcome(w, flags, S + 208, read_i64(S + 184), S + 224)
+            let sent = server_send(tls, w, n)
+            free_bytes(w, 48)
+            if sent { server_requests(S, tls, before >= read_i64(S + 152)) }
+        }
+        kryos_mem_add64(S + 8, -1)
+    }
+    kryos_tls_close(tls)
+}
+
+// --- the server -----------------------------------------------------------------
+
+// Ends this process when the given one ends.
+@capabilities(ffi, fs, process)
+fn server_watch(pid: i64) {
+    if server_windows() {
+        let k = open("kernel32.dll")
+        let h = call3(sym(k, "OpenProcess"), 1048576, 0, pid)
+        if h != 0 { call2(sym(k, "WaitForSingleObject"), h, 4294967295) }
+    } else {
+        let stat = "/proc/" + to_string(pid) + "/stat"
+        while file_exists(stat) == 1 { sleep(1000) }
+    }
+    // without a word: who read them is gone, and println then ends in a crash report
+    exit(0)
+}
+
+// The state block with the default limits, its tables made.
+@capabilities(ffi)
+fn server_state() -> i64 {
+    let S = mem_new(SERVER_SIZE)
+    write_i64(S, lock_new())
+    write_i64(S + 48, mem_new(SERVER_FRIENDS * 16))
+    write_i64(S + 64, mem_new(SERVER_OWN * 16))
+    write_i64(S + 112, 8000)
+    write_i64(S + 120, 256)
+    write_i64(S + 128, 8)
+    write_i64(S + 152, 2048)
+    write_i64(S + 160, 600000)
+    write_i64(S + 168, 4000)
+    write_i64(S + 176, 12000)
+    return S
+}
+
+@capabilities(ffi, net, fs)
+fn server_tls(cert: str, key: str) -> i64 {
+    return kryos_tls_server_config13(str_to_ptr(cert), len(cert), str_to_ptr(key), len(key))
+}
+
+// Runs until the process ends. 2 when it cannot start, after saying why.
+@capabilities(ffi, net, crypto, io, fs, process)
+fn server_main(dir: str, practice: bool, port: i64, parent: i64) -> i64 {
+    let mut folder = dir
+    if len(folder) == 0 and practice { folder = env_get("LOCALAPPDATA") + "/knet/practice" }
+    if len(folder) == 0 { return server_no("Name the folder of the server with --dir.") }
+    let conf = folder + "/server.conf"
+    if file_exists(conf) != 1 { return server_no("There is no server.conf in " + folder + ". Run knet setup first.") }
+    let S = server_state()
+    let wrong = server_config(S, conf)
+    if len(wrong) > 0 { return server_no(wrong) }
+    let token = folder + "/token"
+    if file_exists(token) != 1 or not server_token(token, S + 272) {
+        return server_no("The token file in " + folder + " is missing or damaged. Run knet setup again.")
+    }
+    let cert = folder + "/cert.pem"
+    let key = folder + "/key.pem"
+    if file_exists(cert) != 1 or file_exists(key) != 1 { return server_no("cert.pem or key.pem is missing in " + folder + ". Run knet setup again.") }
+    let cfg = server_tls(cert, key)
+    if cfg <= 0 { return server_no("cert.pem and key.pem in " + folder + " could not be loaded. Delete both and run knet setup again.") }
+    write_i64(S + 24, cfg)
+    write_i64(S + 32, mem_new(read_i64(S + 120) * 40))
+    write_i64(S + 104, if practice { 1 } else { 0 })
+    if addr_none(S + 240) { server_resolv(S + 240) }
+
+    // does the system bind addresses it does not have?
+    let t = mem_new(16)
+    addr_read("192.0.2.1", t)
+    write_i64(S + 88, if server_can_bind(t) { 1 } else { 0 })
+    addr_read("2001:db8::1", t)
+    write_i64(S + 96, if server_can_bind(t) { 1 } else { 0 })
+    server_own_refresh(S)
+
+    let mut where_to = 0
+    if practice {
+        addr_read("127.0.0.1", S + 256)
+        where_to = S + 256
+    } elif not addr_none(S + 256) {
+        where_to = S + 256
+    }
+    // (not the practice server: it listens on loopback and leads to the internet)
+    if not practice and where_to != 0 and server_loop(where_to) {
+        write_i64(S + 200, 1)
+    }
+
+    let bits = read_i64(S + 184)
+    let mut flags = 4
+    if bits > 0 { flags = flags | 2 }
+    let mut has6 = bits > 0 and not addr_is4(S + 208)
+    let mut i = 0
+    while i < read_i64(S + 72) {
+        let a = read_i64(S + 64) + i * 16
+        if not addr_is4(a) and addr_public(a) { has6 = true }
+        i = i + 1
+    }
+    if has6 { flags = flags | 1 }
+    write_i64(S + 192, flags)
+
+    let p = if port > 0 { port } else { read_i64(S + 312) }
+    if p < 1 or p > 65535 { return server_no("server.conf has no port. Add a line like port = 443.") }
+    let l = kryos_tcp_listen_addr(where_to, p, 1024)
+    if l <= 0 { return server_no("Port " + to_string(p) + " cannot be opened. Another program uses it, or it needs more rights. Choose another port.") }
+    g_set(SERVER_STATE, S)
+    if parent > 0 { spawn server_watch(parent) }
+    spawn server_minutes(S)
+    println("knet server: started on port " + to_string(p) + ".")
+
+    let peer = mem_new(16)
+    loop {
+        let c = tcp_accept(l)
+        if c <= 0 {
+            sleep(50)
+            continue
+        }
+        if kryos_tcp_names(c, 0, peer) < 0 {
+            tcp_close(c)
+            continue
+        }
+        let (hi, lo) = server_block(peer)
+        let (slot, number) = server_admit(S, c, hi, lo)
+        // those pushed out end in no time; a flood is taken no faster than that,
+        // or its threads would pile up until the system refuses one
+        while kryos_mem_add64(S + 80, 0) >= read_i64(S + 120) + SERVER_LEAVING { sleep(1) }
+        kryos_mem_add64(S + 80, 1)
+        spawn server_conn(S, c, slot, number, hi, lo)
+    }
+    return 0
+}
+
+fn server_no(why: str) -> i64 {
+    println("knet server: " + why)
+    return 2
+}

@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Our side of the tunnel's process (docs/architecture.md): start it, stop it, how it is.
+//
+// One tunnel at a time. The process (`knet tunnel`) gets everything secret on
+// its standard input. That stays open and is what ties the two together: when it
+// closes, also because this program was ended hard, the process ends. What it
+// says on its standard output is kept here for every thread that asks.
+use mem
+use addr
+use win
+use netcfg
+use std::ffi::{open, sym, call2, call5, read_i64, write_i64}
+
+// WAY, in bytes:
+//   0 which start this is     8 state (0 none, 1 to 4)     16 its port, 0 not known yet
+//  24 names                  32 ms to the server, -1       40 how often it ended by itself
+//  48 process   56 our end of its standard input (handles, 0 none)
+//  64 start: where, 72 how many bytes (kept to start it again)
+//  80 started at   88 up since   96 has said something     104 the secret is made
+// 112 v4   128 v6   144 secret (32)   176 sentence (text slot)
+// 1000 does anything get through to the other side of the server: 0 not known, 1, -1
+let WAY: i64 = mem_new(1024)
+let WAY_SAYS_ROOM: i64 = 408
+// for WAY, held for moments
+let WAY_LOCK: i64 = lock_new()
+// one start or stop at a time, held for as long as that takes
+let WAY_TURN: i64 = lock_new()
+let WAY_MAX: i64 = 60000
+// ended by itself this often in a row: no more tries
+let WAY_TRIES: i64 = 3
+
+@capabilities(all)
+fn way_k(name: str) -> i64 { return sym(open("kernel32.dll"), name) }
+
+// --- what the program calls --------------------------------------------------
+
+// kind: 1 WireGuard, 2 OpenVPN. names: 0 the tunnel's own name servers, 1 names
+// over TLS (volunteers' servers). "" or a sentence. The tunnel there was has
+// ended before the new one starts.
+@capabilities(all)
+fn way_start(kind: i64, text: str, user: str, pass: str, names: i64) -> str {
+    let n = 44 + len(text) + len(user) + len(pass)
+    if len(text) == 0 { return "There is no file for this server." }
+    if n > WAY_MAX { return "The file for this server is too long." }
+    let w = WAY
+    let turn = WAY_TURN
+    lock_take(turn)
+    way_end(w)
+    let mut says = ""
+    if read_i64(w + 104) == 0 {
+        // the same for every tunnel of this program, so what stands in front of
+        // the tunnel need not start again with it
+        if net_random(w + 144, 32) { write_i64(w + 104, 1) } else { says = "Windows gave no random numbers." }
+    }
+    if says == "" {
+        let b = mem_new(n)
+        mem_copy(b, w + 144, 32)
+        put8(b + 32, kind)
+        put8(b + 33, names)
+        put32(b + 36, len(text))
+        put16(b + 40, len(user))
+        put16(b + 42, len(pass))
+        way_copy(b + 44, text)
+        way_copy(b + 44 + len(text), user)
+        way_copy(b + 44 + len(text) + len(user), pass)
+        let l = WAY_LOCK
+        lock_take(l)
+        write_i64(w + 24, names)
+        write_i64(w + 40, 0)
+        write_i64(w + 64, b)
+        write_i64(w + 72, n)
+        lock_give(l)
+        if not way_open(w) {
+            way_end(w)
+            says = "The tunnel could not be started."
+        }
+    }
+    lock_give(turn)
+    return says
+}
+
+@capabilities(all)
+fn way_stop() {
+    let turn = WAY_TURN
+    lock_take(turn)
+    way_end(WAY)
+    lock_give(turn)
+}
+
+// (0 none | 1 starting | 2 up | 3 the server does not answer | 4 failed for good,
+// a sentence or "")
+@capabilities(all)
+fn way_state() -> (i64, str) {
+    let w = WAY
+    let l = WAY_LOCK
+    lock_take(l)
+    let state = read_i64(w + 8)
+    let says = text_get(w + 176)
+    // not one word since it was started: it is ended, which counts as a crash
+    if state == 1 and read_i64(w + 96) == 0 and read_i64(w + 48) != 0 and mem_ms() - read_i64(w + 80) > 15000 {
+        write_i64(w + 80, mem_ms())
+        call2(way_k("TerminateProcess"), read_i64(w + 48), 1)
+    }
+    lock_give(l)
+    return (state, says)
+}
+
+// Our addresses in the tunnel, zeros for a family it does not have. False (and
+// zeros) while it is not up.
+@capabilities(all)
+fn way_net(v4: i64, v6: i64) -> bool {
+    let w = WAY
+    let l = WAY_LOCK
+    mem_zero(v4, 16)
+    mem_zero(v6, 16)
+    lock_take(l)
+    let up = read_i64(w + 8) == 2
+    if up {
+        mem_copy(v4, w + 112, 16)
+        mem_copy(v6, w + 128, 16)
+    }
+    lock_give(l)
+    return up
+}
+
+// Milliseconds to the server and back, -1 not known.
+@capabilities(all)
+fn way_far() -> i64 {
+    let w = WAY
+    return if read_i64(w + 8) == 2 { read_i64(w + 32) } else { -1 }
+}
+
+// Up, but does it lead anywhere? 1 somebody on the other side of the server
+// answered, -1 the server lets us in and passes nothing on, 0 not known (yet).
+@capabilities(all)
+fn way_reach() -> i64 {
+    let w = WAY
+    return if read_i64(w + 8) == 2 { read_i64(w + 1000) } else { 0 }
+}
+
+// What follows --way for the practice server: how it asks names, and the port,
+// so that the words change with it. "" while there is nothing to stand in front of.
+@capabilities(all)
+fn way_words() -> str {
+    let w = WAY
+    let l = WAY_LOCK
+    lock_take(l)
+    let there = read_i64(w + 8) != 0
+    let port = read_i64(w + 16)
+    let names = read_i64(w + 24)
+    lock_give(l)
+    if not there or port == 0 { return "" }
+    return (if names == 1 { "tls-" } else { "tunnel-" }) + to_string(port)
+}
+
+// The practice server's standard input: secret(32) | port(2). Returns the bytes
+// (34, room for 64), 0 when there is nothing to stand in front of.
+@capabilities(all)
+fn way_feed(out: i64) -> i64 {
+    let w = WAY
+    let l = WAY_LOCK
+    lock_take(l)
+    let port = if read_i64(w + 8) != 0 { read_i64(w + 16) } else { 0 }
+    if port != 0 {
+        mem_copy(out, w + 144, 32)
+        put16(out + 32, port)
+    }
+    lock_give(l)
+    return if port != 0 { 34 } else { 0 }
+}
+
+// --- the process -------------------------------------------------------------
+
+@capabilities(all)
+fn way_copy(to: i64, s: str) {
+    if len(s) > 0 { mem_copy(to, str_to_ptr(s), len(s)) }
+}
+
+// Program and arguments: this program itself, or in tests what KNET_TUNNEL says.
+@capabilities(all)
+fn way_program() -> [str] {
+    let mut words = [win_pid_path(win_own_pid()), "tunnel"]
+    if env_get("KNET_TEST") != "" and env_get("KNET_TUNNEL") != "" { words = way_split(env_get("KNET_TUNNEL")) }
+    return words
+}
+
+// Words divided by spaces; quotes keep spaces.
+@capabilities(all)
+fn way_split(line: str) -> [str] {
+    let mut words: [str] = []
+    let p = str_to_ptr(line)
+    let n = len(line)
+    let b = mem_new(n + 1)
+    let mut m = 0
+    let mut quoted = false
+    let mut any = false
+    let mut i = 0
+    while i <= n {
+        let c = if i < n { get8(p + i) } else { 32 }
+        if c == 34 {
+            quoted = not quoted
+            any = true
+        } elif c == 32 and (not quoted or i == n) {
+            if m > 0 or any { words = push(words, buf_to_str(b, m)) }
+            m = 0
+            any = false
+        } else {
+            put8(b + m, c)
+            m = m + 1
+        }
+        i = i + 1
+    }
+    free_bytes(b, n + 1)
+    return words
+}
+
+// Starts the process with what WAY holds and somebody who listens to it. The
+// caller has the turn.
+@capabilities(all)
+fn way_open(w: i64) -> bool {
+    let words = way_program()
+    let mut args: [str] = []
+    let mut i = 1
+    while i < len(words) {
+        args = push(args, words[i])
+        i = i + 1
+    }
+    args = push(push(args, "--parent"), to_string(win_own_pid()))
+    // the port of the last one again, when there was one
+    if read_i64(w + 16) != 0 { args = push(push(args, "--port"), to_string(read_i64(w + 16))) }
+    let pipes = mem_new(16)
+    let p = win_start_piped(words[0], args, read_i64(w + 64), read_i64(w + 72), pipes)
+    let ours = read_i64(pipes)
+    let hears = read_i64(pipes + 8)
+    free_bytes(pipes, 16)
+    if p.handle == 0 { return false }
+    let l = WAY_LOCK
+    lock_take(l)
+    let gen = read_i64(w) + 1
+    write_i64(w, gen)
+    write_i64(w + 8, 1)
+    write_i64(w + 1000, 0)
+    text_put(w + 176, WAY_SAYS_ROOM, "")
+    write_i64(w + 32, -1)
+    write_i64(w + 48, p.handle)
+    write_i64(w + 56, ours)
+    write_i64(w + 80, mem_ms())
+    write_i64(w + 88, 0)
+    write_i64(w + 96, 0)
+    lock_give(l)
+    spawn way_hear(hears, gen)
+    return true
+}
+
+// Ends the tunnel, when there is one, and forgets what it was started with. The
+// caller has the turn.
+@capabilities(all)
+fn way_end(w: i64) {
+    let l = WAY_LOCK
+    lock_take(l)
+    write_i64(w, read_i64(w) + 1)
+    write_i64(w + 8, 0)
+    write_i64(w + 32, -1)
+    mem_zero(w + 112, 32)
+    text_put(w + 176, WAY_SAYS_ROOM, "")
+    lock_give(l)
+    way_gone(w, 2000)
+    way_forget(w)
+}
+
+@capabilities(all)
+fn way_forget(w: i64) {
+    let b = read_i64(w + 64)
+    let n = read_i64(w + 72)
+    write_i64(w + 64, 0)
+    write_i64(w + 72, 0)
+    if b != 0 {
+        mem_zero(b, n)
+        free_bytes(b, n)
+    }
+}
+
+// Closes what we hold of the process. It has `ms` to say goodbye to the server;
+// then it is ended. The caller has the turn.
+@capabilities(all)
+fn way_gone(w: i64, ms: i64) {
+    let l = WAY_LOCK
+    lock_take(l)
+    let process = read_i64(w + 48)
+    let ours = read_i64(w + 56)
+    write_i64(w + 48, 0)
+    write_i64(w + 56, 0)
+    lock_give(l)
+    if ours != 0 { win_close(ours) }
+    if process == 0 { return }
+    if not win_wait(process, ms) {
+        call2(way_k("TerminateProcess"), process, 1)
+        win_wait(process, 2000)
+    }
+    win_close(process)
+}
+
+// --- what it says ------------------------------------------------------------
+
+// A thread for each process: its lines, until its standard output closes.
+@capabilities(all)
+fn way_hear(pipe: i64, gen: i64) {
+    let read = way_k("ReadFile")
+    let room = 4096
+    let b = mem_new(room)
+    let got = mem_new(8)
+    let mut have = 0
+    loop {
+        write_i64(got, 0)
+        if (call5(read, pipe, b + have, room - have, got, 0) & 4294967295) == 0 { break }
+        let n = read_i64(got) & 4294967295
+        if n == 0 { break }
+        have = have + n
+        let mut from = 0
+        let mut i = have - n
+        while i < have {
+            if get8(b + i) == 10 {
+                way_line(b + from, i - from, gen)
+                from = i + 1
+            }
+            i = i + 1
+        }
+        if from > 0 {
+            have = have - from
+            // the rest is moved to the front, first byte first
+            mem_copy(b, b + from, have)
+        }
+        // no line of ours is that long
+        if have == room { have = 0 }
+    }
+    win_close(pipe)
+    free_bytes(got, 8)
+    free_bytes(b, room)
+    way_ended(gen)
+}
+
+// One line. Only letters, digits and signs get further, whatever was sent.
+@capabilities(all)
+fn way_line(p: i64, count: i64, gen: i64) {
+    let mut n = count
+    if n > 0 and get8(p + n - 1) == 13 { n = n - 1 }
+    let mut i = 0
+    while i < n {
+        let c = get8(p + i)
+        if c < 32 or c > 126 { put8(p + i, 63) }
+        i = i + 1
+    }
+    let line = if n > 0 { buf_to_str(p, n) } else { "" }
+    let words = line.split(" ")
+    if len(words) < 2 { return }
+    let w = WAY
+    let l = WAY_LOCK
+    let a = mem_new(32)
+    lock_take(l)
+    if read_i64(w) == gen {
+        write_i64(w + 96, 1)
+        if words[0] == "port" {
+            let port = way_number(words[1])
+            if port > 0 and port < 65536 { write_i64(w + 16, port) }
+        } elif words[0] == "state" {
+            let state = way_number(words[1])
+            if state >= 1 and state <= 4 {
+                if state == 2 and read_i64(w + 8) != 2 { write_i64(w + 88, mem_ms()) }
+                if state != 2 { write_i64(w + 1000, 0) }
+                write_i64(w + 8, state)
+                text_put(w + 176, WAY_SAYS_ROOM, if n > 8 and state != 2 { buf_to_str(p + 8, n - 8) } else { "" })
+            }
+        } elif words[0] == "net" and len(words) > 2 {
+            // "-" is not an address and leaves zeros
+            if not addr_read(words[1], a) { mem_zero(a, 16) }
+            if not addr_read(words[2], a + 16) { mem_zero(a + 16, 16) }
+            mem_copy(w + 112, a, 32)
+        } elif words[0] == "reach" {
+            write_i64(w + 1000, if words[1] == "1" { 1 } else { -1 })
+        } elif words[0] == "far" {
+            let ms = way_number(words[1])
+            if ms >= 0 { write_i64(w + 32, ms) }
+        }
+    }
+    lock_give(l)
+    free_bytes(a, 32)
+}
+
+// A decimal number, or -1 for anything else.
+@capabilities(all)
+fn way_number(s: str) -> i64 {
+    if len(s) == 0 or len(s) > 9 { return -1 }
+    let mut n = 0
+    let mut i = 0
+    while i < len(s) {
+        let c = byte_at(s, i)
+        if c < 48 or c > 57 { return -1 }
+        n = n * 10 + c - 48
+        i = i + 1
+    }
+    return n
+}
+
+// The process is gone. When nobody asked for that it is started again, a few
+// times in a row at most.
+@capabilities(all)
+fn way_ended(gen: i64) {
+    let w = WAY
+    let l = WAY_LOCK
+    let turn = WAY_TURN
+    lock_take(turn)
+    if read_i64(w) != gen {
+        lock_give(turn)
+        return
+    }
+    way_gone(w, 1000)
+    lock_take(l)
+    let failed = read_i64(w + 8) == 4
+    let since = read_i64(w + 88)
+    let ended = if since != 0 and mem_ms() - since > 60000 { 1 } else { read_i64(w + 40) + 1 }
+    write_i64(w + 40, ended)
+    write_i64(w + 32, -1)
+    let again = not failed and ended <= WAY_TRIES
+    if not failed {
+        write_i64(w + 8, if again { 1 } else { 4 })
+        text_put(w + 176, WAY_SAYS_ROOM, if again { "The tunnel ended by itself and starts again." } else { "The tunnel ended by itself again and again." })
+    }
+    lock_give(l)
+    if not again { way_forget(w) }
+    lock_give(turn)
+    if not again { return }
+    // half a second, one, two
+    let mut left = 250 << ended
+    while left > 0 {
+        sleep(50)
+        left = left - 50
+        if read_i64(w) != gen { return }
+    }
+    lock_take(turn)
+    if read_i64(w) == gen and not way_open(w) {
+        lock_take(l)
+        write_i64(w + 8, 4)
+        text_put(w + 176, WAY_SAYS_ROOM, "The tunnel could not be started.")
+        lock_give(l)
+        way_forget(w)
+    }
+    lock_give(turn)
+}

@@ -1,0 +1,1022 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The other seven pages (design/web/pages.js).
+use doc
+use store
+use about
+use v_model
+use v_parts
+use v_free
+use v_home
+
+// --- pieces ------------------------------------------------------------------------------
+@capabilities(all)
+fn pg_head(title: str, lead: str, right: i64) -> i64 {
+    return p_k("div.head", "head", [p_e("div", [p_t("h1", title), p_t("p.lead", lead)]), right])
+}
+@capabilities(all)
+fn pg_page(name: str, kids: [i64]) -> i64 {
+    let dot = m_index(name, ".", 0)
+    return p_k("div.page." + name, if dot < 0 { name } else { substr(name, 0, dot) }, kids)
+}
+@capabilities(all)
+fn pg_h2(text: str, key: str) -> i64 { return p_k("h2", "h:" + key, [say(text)]) }
+@capabilities(all)
+fn pg_item(key: str, kids: [i64]) -> i64 { return p_k("div.item", key, kids) }
+// Rows that belong together lie on one surface.
+@capabilities(all)
+fn pg_group(key: str, rows: [i64]) -> i64 { return p_k("section.card.group", "g:" + key, rows) }
+
+// A title with up to two small lines under it; "" is no line.
+@capabilities(all)
+fn pg_txt(title: str, small: str) -> i64 {
+    let line = if small != "" { p_t("small", small) } else { 0 }
+    return p_e("div.txt", [p_t("b", title), line])
+}
+
+// One row of a table: every cell is a node, or words.
+@capabilities(all)
+fn pg_row(cells: [i64]) -> i64 {
+    let mut tds: [i64] = []
+    for c in cells { push(tds, p_e("td", [c])) }
+    return p_e("tr", tds)
+}
+@capabilities(all)
+fn pg_words(cells: [str]) -> i64 {
+    let mut out: [i64] = []
+    for c in cells { push(out, say(c)) }
+    return pg_row(out)
+}
+@capabilities(all)
+fn pg_table(cols: [str], rows: [i64]) -> i64 {
+    let mut ths: [i64] = []
+    for c in cols { push(ths, p_t("th", c)) }
+    let mut all: [i64] = [p_e("tr", ths)]
+    for r in rows { push(all, r) }
+    return p_k("table", "table", all)
+}
+
+// --- connections --------------------------------------------------------------------------
+@capabilities(all)
+fn pg_filters() -> [str] { return ["open", "Open", "ended", "Ended", "blocked", "Blocked", "all", "All"] }
+
+@capabilities(all)
+fn pg_passes(filter: str, c: i64) -> bool {
+    if filter == "blocked" { return js(c, "via") == "blocked" }
+    let state = js(c, "state")
+    if filter == "open" { return state == "open" or state == "opening" }
+    if filter == "ended" { return state == "ended" or state == "failed" }
+    return true
+}
+
+@capabilities(all)
+fn pg_filter() -> str {
+    let f = us("filter")
+    return if f == "ended" or f == "blocked" or f == "all" { f } else { "open" }
+}
+
+// The open connections, with the ended ones behind them.
+@capabilities(all)
+fn pg_every(ended: bool) -> [i64] {
+    let conns = dj("conns")
+    let mut all: [i64] = []
+    let mut c = jfirst(jg(conns, "open"))
+    while c != 0 {
+        push(all, c)
+        c = jnext(c)
+    }
+    if ended {
+        c = jfirst(jg(conns, "recent"))
+        while c != 0 {
+            push(all, c)
+            c = jnext(c)
+        }
+    }
+    return all
+}
+
+// The connections the filter and the typed words leave, the newest first.
+@capabilities(all)
+fn pg_visible() -> [i64] {
+    let q = m_low(us("q"))
+    let filter = pg_filter()
+    let mut list: [i64] = []
+    let mut since: [i64] = []
+    let mut ids: [i64] = []
+    for c in pg_every(filter != "open") {
+        if pg_passes(filter, c) and m_has(m_low(p_program_name(c) + " " + js(c, "host")), q) {
+            push(list, c)
+            push(since, ji(c, "since"))
+            push(ids, 0 - ji(c, "id"))
+        }
+    }
+    let mut out: [i64] = []
+    for i in h_order(since, ids) { push(out, list[i]) }
+    return out
+}
+
+// Rows do not move about under the pointer or the keyboard: while either is on them
+// the order is kept, a row that ends stays in its place, and new ones wait. The
+// rows, and how many wait.
+@capabilities(all)
+fn pg_shown() -> ([i64], i64) {
+    let list = pg_visible()
+    if us("hold") == "" { return (list, 0) }
+    let every = pg_every(true)
+    let mut ids: [str] = []
+    for c in every { push(ids, m_text(jg(c, "id"))) }
+    let hold = m_split(us("hold"), ",")
+    let mut held: [i64] = []
+    for id in hold {
+        for i in 0..len(ids) {
+            if ids[i] == id {
+                push(held, every[i])
+                break
+            }
+        }
+    }
+    if len(held) == 0 { return (list, 0) }
+    let mut waiting = 0
+    for c in list {
+        let id = m_text(jg(c, "id"))
+        let mut there = false
+        for h in hold {
+            if h == id {
+                there = true
+                break
+            }
+        }
+        if not there { waiting = waiting + 1 }
+    }
+    return (held, waiting)
+}
+
+@capabilities(all)
+fn pg_cell(key: str, arg: str, words: str, title: str) -> i64 {
+    return el("button.cell.cut", ["type", "button", "data-k", key, "data-act", "subject", "data-arg", arg, "title", title, "tabindex", "-1"], [say(words)])
+}
+
+@capabilities(all)
+fn pg_conn_row(c: i64, place: bool, now: i64, rules: [i64]) -> i64 {
+    let (next, by) = m_changed_in(rules, c)
+    let note = p_next_note(c, next, by)
+    let state = js(c, "state")
+    let over = state == "ended" or state == "failed"
+    let id = m_text(jg(c, "id"))
+    let name = p_program_name(c)
+    let host = js(c, "host")
+    let via = js(c, "via")
+    let port = m_text(jg(c, "port"))
+    let says = p_route_says(c)
+    let blocked = via == "blocked"
+    let down = if blocked { "" } else { char_from(8595) + " " + m_bytes(ji(c, "down") as f64) }
+    let up = if blocked { "0 B" } else { char_from(8593) + " " + m_bytes(ji(c, "up") as f64) }
+    let lasted = m_age((if over { ji(c, "ended") } else { now }) - ji(c, "since"))
+    let tag = "div.conn" + (if over { ".over" } else { "" }) + (if note != 0 { ".two" } else { "" })
+    let word = m_via_word(via)
+    return el(tag, ["data-k", "c" + id, "data-row", id, "role", "row", "tabindex", "0", "aria-label", "{name} to {host}, {word}"], [
+        pg_cell("prog", "program|" + js(c, "program"), name, name),
+        pg_cell("host", "site|" + host, host, "{host}, port {port}. {says}"),
+        if place { 0 } else { p_k("span.cut.addrcell", "addr", [p_used_address(c)]) },
+        p_route_mark(via),
+        p_k("span.num.moved", "moved", [p_t("span", down), p_t("span", up)]),
+        el("span.num.dim", ["data-k", "age", "title", if over { "How long it lasted" } else { "How long it has been open" }], [say(lasted)]),
+        p_k("span.rowacts", "acts", p_conn_actions(c, next, by)),
+        note])
+}
+
+@capabilities(all)
+fn pg_box(title: str, kids: [i64]) -> i64 {
+    let mut all: [i64] = [p_t("b", title)]
+    for k in kids { push(all, k) }
+    return p_k("div.empty", "empty:" + title, all)
+}
+
+@capabilities(all)
+fn pg_empty_conns() -> i64 {
+    let conns = dj("conns")
+    if conns == 0 { return p_loading("conns") }
+    let has = jn(jg(conns, "open")) + jn(jg(conns, "recent"))
+    if us("q") != "" or (has > 0 and pg_filter() != "open") { return pg_box("Nothing matches", [p_t("p", "Try another word or filter.")]) }
+    if not m_wanted() { return pg_box("knet is off", [p_t("p", "Connections appear here while knet is on."), p_e("div.acts", [p_btn("Turn knet on", "toggle", "", ".pri")])]) }
+    if js(m_st(), "mode") == "apps" { return pg_box("No connections yet", [h_proxy_steps()]) }
+    return pg_box("No connections yet", [p_t("p", "Open a web page and it shows up here.")])
+}
+
+@capabilities(all)
+fn pg_connections() -> i64 {
+    let (list, waiting) = pg_shown()
+    let (kind, arg) = h_sel()
+    let place = m_place()
+    let filter = pg_filter()
+    let words = pg_filters()
+    let mut choices: [i64] = []
+    for i in 0..4 {
+        let k = words[i * 2]
+        push(choices, el("button", ["type", "button", "data-act", "filter", "data-arg", k, "data-k", "f:" + k, "aria-pressed", to_string(filter == k)], [say(words[i * 2 + 1])]))
+    }
+    let close_all = p_sure_btn("Close all", "Click again to close all", "closeAll", "", "")
+    put(close_all, "disabled", flag(jn(jg(dj("conns"), "open")) == 0))
+    let mut heads: [i64] = [p_t("span", "Program"), p_t("span", "Site"), if place { 0 } else { p_t("span.addrcell", "Address it used") },
+        p_t("span", "Route"), p_t("span.num", "Moved"), p_t("span.num", "Time"), el("span", [], [])]
+    let now = ji(m_st(), "now")
+    let mut rows: [i64] = []
+    let rules = m_rule_table()
+    for c in list { push(rows, pg_conn_row(c, place, now, rules)) }
+    if len(list) == 0 { push(rows, pg_empty_conns()) }
+    let shown = len(list)
+    let waits = if waiting > 0 { "{waiting} new, added when you move away. " } else { "" }
+    // One address for everything needs no column: the route says it.
+    return pg_page(if place { "conns.one" } else { "conns" }, [
+        pg_head("Connections", "What is talking right now. This list is never saved.", 0),
+        p_k("div.filters", "filters", [
+            el("input", ["type", "search", "data-k", "q", "data-in", "q", "value", us("q"), "placeholder", "Find a program or site ( / )", "aria-label", "Find a program or site"], []),
+            el("div.seg", ["role", "group", "aria-label", "Which to show"], choices),
+            close_all]),
+        if kind == "program" or kind == "site" { p_subject(kind, arg) } else { 0 },
+        p_k("div.thead", "thead", heads),
+        el("div.rows", ["data-k", "rows", "id", "rows", "role", "table", "aria-label", "Connections"], rows),
+        p_k("p.hint", "hint", [say("{shown} shown. {waits}"), p_t("kbd", char_from(8593)), p_t("kbd", char_from(8595)), say(" move "), p_t("kbd", "X"), say(" close "), p_t("kbd", "D"), say(" direct next time "), p_t("kbd", "B"), say(" block next time")])])
+}
+
+// --- addresses ----------------------------------------------------------------------------------
+// A row of the table "with and without knet".
+@capabilities(all)
+fn pg_cmp(key: str, label: str, value: str) -> i64 {
+    let shown = if value != "" { say(value) } else { p_t("span.dim", "Not checked yet") }
+    return p_k("tr", key, [el("th", ["scope", "row"], [say(label)]), p_e("td", [shown])])
+}
+
+@capabilities(all)
+fn pg_radio(act: str, now: str, id: str, name: str, does: str, off: bool) -> i64 {
+    let small = if does != "" { p_t("small", does) } else { 0 }
+    return el("button.choice", ["type", "button", "role", "radio", "data-act", act, "data-arg", id, "data-k", "ch:" + id, "aria-checked", to_string(now == id), "disabled", flag(off)], [
+        el("span.radio", [], []), p_e("span", [p_t("b", name), small])])
+}
+
+@capabilities(all)
+fn pg_radios(list: [i64]) -> i64 {
+    return el("div.card.group.radios", ["data-k", "choices", "role", "radiogroup", "aria-label", "When addresses change"], list)
+}
+
+// Both home addresses, the one first that is named first.
+@capabilities(all)
+fn pg_both(a: str, b: str) -> str { return if a != "" and b != "" { a + " and " + b } else { a + b } }
+
+@capabilities(all)
+fn pg_in_use(on: bool) -> i64 {
+    if not on { return el("p.note", ["data-k", "nonow"], [say("This list shows while knet is connected.")]) }
+    let list = jg(dj("addresses"), "now")
+    if jkind(list) < 2 { return p_loading("addresses") }
+    if jn(list) == 0 { return el("p.note", ["data-k", "none"], [say("No site has asked for anything yet.")]) }
+    let mut rows: [i64] = []
+    let mut x = jfirst(list)
+    while x != 0 {
+        let site = js(x, "site")
+        let (r, kind) = m_rule_for("", site)
+        let mut next = 0
+        if r != 0 and js(r, "action") != "tunnel" { next = p_t("span.next", if js(r, "action") == "direct" { "Next time: direct, it sees your home address" } else { "Next time: blocked" }) }
+        push(rows, pg_row([p_e("span", [say(site), next]), p_t("span.ip", js(x, "address")), say(m_clock(ji(x, "since"))), say(m_text(jg(x, "connections")))]))
+        x = jnext(x)
+    }
+    return pg_table(["Site", "Address it sees", "Since", "Connections"], rows)
+}
+
+@capabilities(all)
+fn pg_addresses() -> i64 {
+    let st = m_st()
+    let gen = m_generates()
+    let p = m_phase()
+    let on = p == "on"
+    let can = jok(st, "address.can_generate")
+    let place = m_place()
+    let free = m_free()
+    let pr = m_practice()
+    let home4 = js(st, "seen.home4.ip")
+    let home6 = js(st, "seen.home6.ip")
+    let four = js(st, "seen.tunnel4.ip")
+    let six = js(st, "seen.tunnel6.ip")
+    let was = us("was")
+    let current = js(st, "address.current")
+    // Nothing stands between sites and the home address.
+    let bare = (p == "off" or p == "failed" or p == "refused" or p == "trying" or p == "connecting" or p == "asking") and not jok(st, "protection.holding")
+    let choice = if can { js(st, "address.choice") } else { "server" }
+    let mut ip = ""
+    if gen { ip = m_made(current) }
+    elif place { ip = m_made(if on and four != "" { four } else { was }) }
+    else { ip = m_made(if six != "" { six } else { four }) }
+    let live = on and not (place and four == "")
+    let homes = if place { pg_both(home4, home6) } else { pg_both(home6, home4) }
+
+    let mut fresh = 0
+    if not m_way() {
+        fresh = p_btn_kids([p_icon("renew"), say("New address")], "newAddress", "", "")
+        put(fresh, "disabled", flag(not on or not (gen or jok(st, "address.can_move"))))
+        put(fresh, "title", if free { "Goes to " + m_moves() + ". (N)" } else { "Shortcut: N" })
+    }
+    let lead = if place { "The address sites see. It belongs to the server, and you share it with others." } elif not can { "This setup has one address until spare ones are added." }
+        elif pr { "knet makes these addresses from your home network. There are as many as you gave this PC." } else { "knet makes these itself, as many as you like." }
+
+    let mut card: [i64] = []
+    if place { push(card, p_t("p.sub", if live or ip == "" { "Sites see" } else { "Not in use right now. The last one sites saw was" })) }
+    elif not live and ip != "" { push(card, p_t("p.sub", "Not in use right now. This shows the last address knet made.")) }
+    if ip != "" { push(card, p_address(ip, ji(st, "address.prefix_len"), "page", if live { ".hero6" } else { ".hero6.dim" }, not live)) }
+    elif place and bare and homes != "" { push(card, p_address(if home4 != "" { home4 } else { home6 }, 64, "page", ".hero6.dim", true)) }
+    else {
+        let empty = if on or bare { "Not checked yet" } elif p == "switching" { "No address yet" } elif p == "gone" { "Not known" } else { "No address right now" }
+        push(card, h_plain(empty, "noaddr"))
+    }
+    if place {
+        let would = if homes != "" { homes } else { "your home address (not checked yet)" }
+        push(card, p_k("p.sub", "instead", [say(if bare and ip == "" { "Your home address. It tells them roughly where you are." } else { "Without knet they would see {would}." })]))
+    }
+    if ip != "" and gen {
+        let whose = if pr { "your home" } else { "your server" }
+        push(card, p_t("p.sub", "Quiet half: the network of {whose}. It stays. Bright half: made up by knet. This is what changes."))
+    }
+
+    let mut page: [i64] = [pg_head("Addresses", lead, fresh), p_k("section.card.addr", "card", card)]
+    if not (can or place) {
+        push(page, el("p.note.warn", ["data-k", "cannot"], [say(if pr { "The practice server has no spare addresses. Give this PC some in Settings, and Windows will ask for your approval." } else { "This server has no spare addresses, so every site sees its own." })]))
+    }
+    if not place {
+        let c6 = if on { if gen { m_made(current) } else { six } } elif bare { home6 } else { "" }
+        let c4 = if on { if gen and jok(dj("settings"), "only_generated") { "nothing: knet refuses it, as you chose" } else { four } } elif bare { home4 } else { "" }
+        push(page, pg_h2("With and without knet", "cmp"))
+        push(page, pg_group("cmp", [p_k("table.cmp", "cmp", [
+            pg_cmp("c6", "A site with IPv6 sees", c6),
+            pg_cmp("c4", "An older site (IPv4 only) sees", c4),
+            pg_cmp("cw", "Without knet they would see", homes)])]))
+    }
+    let again = M_COOKIES + " Clear them, or use a private window, to look new."
+    let limits = if free { "Free servers carry the older kind of address (IPv4). Nearly every site has it; the few that only have the newer one do not load. {again}" }
+        elif place { again } else { "Some sites treat every address with the same quiet half as one visitor. " + M_COOKIES }
+    push(page, p_k("p.sub", "limits", [say(limits)]))
+    if not m_way() { push(page, pg_h2("When addresses change", "choices")) }
+    if free {
+        let minutes_set = m_opt(dj("settings"), "move_minutes")
+        let now = if minutes_set == "" { "0" } else { minutes_set }
+        let mut list: [i64] = []
+        for m in m_moves_list() { push(list, pg_radio("move", now, m, m_move(m), "", false)) }
+        push(page, pg_radios(list))
+        push(page, p_k("p.sub", "moves", [say("knet then goes to " + m_moves() + ". Downloads and calls that are running stop.")]))
+    } elif not place {
+        let mut list: [i64] = []
+        for k in m_choices() {
+            let mut does = m_choice(k)[2]
+            if k == "site" and m_shared() != "" { does = m_shared() }
+            push(list, pg_radio("choice", choice, k, m_choice(k)[0], does, not can and k != "server"))
+        }
+        push(page, pg_radios(list))
+    }
+    if choice == "timer" {
+        push(page, pg_item("mins", [pg_txt("Minutes between changes", "Shorter means harder to follow and more sign-outs."),
+            el("input", ["type", "number", "min", "1", "max", "1440", "value", m_opt(st, "address.minutes"), "data-change", "minutes", "data-k", "minutes", "aria-label", "Minutes between changes"], [])]))
+    }
+    if gen {
+        push(page, pg_group("show", [pg_item("show", [pg_txt("Show me my new addresses", "Asks an outside web service five times and lists what it saw. That service learns those addresses."), p_btn("Show me", "runTool", "addresses", "")])]))
+        push(page, pg_h2("In use now", "now"))
+        push(page, pg_in_use(on))
+    }
+    return pg_page("addresses", page)
+}
+
+// --- servers ------------------------------------------------------------------------------------
+@capabilities(all)
+fn pg_out(href: str, text: str) -> i64 { return el("a.btn", ["href", href, "target", "_blank", "rel", "noopener noreferrer"], [say(text)]) }
+
+// A field of a form: its value is what is typed. The caller adds what else it is.
+@capabilities(all)
+fn pg_field(name: str, kind: str, placeholder: str, label: str) -> i64 {
+    return el("input", ["data-k", name, "data-in", "form", "data-arg", name, "value", us("form." + name), "autocomplete", "off", "spellcheck", "false",
+        "type", kind, "placeholder", opt(placeholder != "", placeholder), "aria-label", label], [])
+}
+
+@capabilities(all)
+fn pg_server_row(v: i64) -> i64 {
+    let kind = js(v, "kind")
+    let pr = kind == "practice"
+    let wy = kind == "way"
+    let id = m_text(jg(v, "id"))
+    let name = js(v, "name")
+    let mut title = 0
+    if uhas("renaming") and us("renaming") == id {
+        title = el("form.form", ["data-k", "renform", "data-submit", "rename", "data-arg", id], [
+            el("input", ["type", "text", "data-k", "rename", "data-in", "form", "data-arg", "rename", "value", opt(uhas("form.rename"), us("form.rename")), "aria-label", "New name"], []),
+            el("button.btn", ["type", "submit"], [say("Save")]), p_btn("Cancel", "renameCancel", "", ".flat")])
+    } else { title = el("b", ["title", name], [say(name)]) }
+    let host = js(v, "host")
+    let port = m_text(jg(v, "port"))
+    let can = if (ji(v, "flags") & 2) != 0 { "Can make new addresses." } else { "Has one address only." }
+    let about = if pr { "To try things out. Traffic still leaves from your home connection, so it hides nothing." }
+        elif wy { "From a file, at {host}. Many people share its address." } else { "{host}, port {port}. {can}" }
+    let said = us("tested." + id)
+    let tested = if said != "" { el("small.tested", ["role", "status"], [say(said)]) } else { 0 }
+    let used = if jok(v, "chosen") { p_k("span.st.good", "use", [p_icon("check"), say(if m_in_use(v) { "In use" } else { "Chosen" })]) } else { p_btn("Use", "useServer", id, "") }
+    let sure = if m_in_use(v) { "Click again to remove and turn knet off" } else { "Click again to remove" }
+    return pg_item("s:" + id, [p_icon(if pr { "laptop" } elif wy { "file" } else { "server" }),
+        p_e("div.txt", [title, p_t("small", about), tested]),
+        used,
+        p_btn("Test", "test", id, ".flat"),
+        if pr { 0 } else { p_btn("Rename", "renameStart", id, ".flat") },
+        if pr { 0 } else { p_sure_btn("Remove", sure, "removeServer", id, ".flat") }])
+}
+
+@capabilities(all)
+fn pg_step(kids: [i64]) -> i64 { return p_e("li", kids) }
+
+// A file of another VPN service: choose or drop it, and a sign-in only when the file asks for one.
+@capabilities(all)
+fn pg_add_way() -> i64 {
+    let busy = us("busy")
+    let open = us("add") == "way"
+    let toggle = p_btn(if open { "Close" } else { "Where to get one" }, "addServer", "way", ".flat")
+    put(toggle, "aria-expanded", to_string(open))
+    let pick = el("input", ["type", "file", "multiple", "", "accept", ".conf,.ovpn", "disabled", flag(busy == "way"), "data-k", "files", "data-change", "files", "aria-label", "Choose files"], [])
+    let row = pg_item("way", [p_icon("file"), pg_txt("A file from another VPN service", "WireGuard (.conf) or OpenVPN (.ovpn). Choose several at once, or drop them anywhere in this window."),
+        toggle, p_k("label.btn.file", "pickfiles", [say(if busy == "way" { "Adding" } else { "Choose files" }), pick])])
+
+    let mut wrong = 0
+    if us("wayError") != "" {
+        let mut lines: [i64] = []
+        for x in m_split(us("wayError"), "\n") { push(lines, p_t("p", x)) }
+        wrong = el("div.note.bad", ["role", "alert", "data-k", "wayerror"], lines)
+    }
+    let mut signin = 0
+    if uhas("login") {
+        let names = m_split(us("login"), "\n")
+        let count = len(names)
+        let first = names[0]
+        let heading = if count == 1 { "{first} needs the user name and password of its service" } else { "{count} files need the user name and password of their service" }
+        let add = el("button.btn.pri", ["type", "submit", "disabled", flag(busy == "login")], [say(if busy == "login" { "Adding" } else { "Add" })])
+        let error = us("loginError")
+        signin = el("form.signin", ["data-k", "login", "data-submit", "login"], [
+            p_t("b", heading),
+            p_t("p.sub", "Often these are not the ones you sign in with. Many services show a separate pair for OpenVPN on your account page there."),
+            p_e("div.form", [pg_field("wuser", "text", "User name", "User name"), pg_field("wpass", "password", "Password", "Password"), add, p_btn("Cancel", "loginCancel", "", ".flat")]),
+            if error != "" { el("p.note.bad", ["role", "alert"], [say(error)]) } else { 0 }])
+    }
+    let mut steps = 0
+    if open {
+        steps = p_k("ol.steps", "waysteps", [
+            pg_step([p_t("b", "Get a free account"), p_t("p", "Proton VPN is free in several countries, without a data limit. One account is all you need."), pg_out("https://protonvpn.com/free-vpn", "Open Proton VPN")]),
+            pg_step([p_t("b", "Download one file per country"), p_t("p", "Sign in there and open Downloads, then WireGuard configuration. Choose Windows and a free server, press Create, then Download."), pg_out("https://account.protonvpn.com/downloads", "Open the downloads page")]),
+            pg_step([p_t("b", "Give the files to knet"), p_t("p", "A file holds a key to your account. knet keeps it protected by Windows; delete the download afterwards.")])])
+    }
+    return p_k("div.adder", "addway", [row, wrong, signin, steps])
+}
+
+// The form a pairing code is pasted into.
+@capabilities(all)
+fn pg_code() -> i64 {
+    let busy = us("busy") == "pair"
+    let code = pg_field("code", "text", "knet1.", "Pairing code")
+    put(code, "class", "wide")
+    let error = us("pairError")
+    return el("form", ["data-k", "pairform", "data-submit", "pair"], [
+        p_e("div.form", [code, pg_field("name", "text", "Name (optional)", "Name for this server"),
+            el("button.btn.pri", ["type", "submit", "disabled", flag(busy)], [say(if busy { "Adding" } else { "Add server" })])]),
+        p_t("p.sub", "The code is a key to your server. Do not share it."),
+        if error != "" { el("p.note.bad", ["role", "alert"], [say(error)]) } else { 0 }])
+}
+
+// A server the user rents: paste its code, or set it up from here.
+@capabilities(all)
+fn pg_add_rented() -> i64 {
+    let tab = us("add")
+    let have = p_btn(if tab == "code" { "Close" } else { "I have a code" }, "addServer", "code", ".flat")
+    put(have, "aria-expanded", to_string(tab == "code"))
+    let set_up = p_btn(if tab == "install" { "Close" } else { "Set one up" }, "addServer", "install", "")
+    put(set_up, "aria-expanded", to_string(tab == "install"))
+    let row = pg_item("rented", [p_icon("server"), pg_txt("A server you rent", "Yours alone, and knet can make new addresses on it. The company charges you for it."), have, set_up])
+    let mut under = 0
+    if tab == "code" { under = p_k("div.under", "withcode", [p_t("p.sub", "Paste the code your server printed when it was set up."), pg_code()]) }
+    elif tab == "install" {
+        let host = pg_field("host", "text", "Server address", "Server address")
+        put(host, "class", "wide")
+        let port = pg_field("port", "number", "", "Sign-in port")
+        put(port, "min", "1")
+        put(port, "max", "65535")
+        let note = us("installNote")
+        under = p_k("ol.steps", "steps", [
+            pg_step([p_t("b", "Rent a small Linux server"), p_t("p", "Choose one that comes with IPv6, or knet cannot make new addresses on it.")]),
+            pg_step([p_t("b", "Tell knet where it is"), p_t("p", "The company sends you these."),
+                p_e("div.form", [host, pg_field("user", "text", "User name", "User name"), port])]),
+            pg_step([p_t("b", "Install"), p_t("p", "A window opens and shows every command. You type your server password there; knet never sees it."),
+                p_btn("Open it and install", "install", "", ""), if note != "" { el("p.sub", ["role", "status"], [say(note)]) } else { 0 }]),
+            pg_step([p_t("b", "Paste the code it prints"), p_t("p", "It is the last line in that window."), pg_code()])])
+    }
+    return p_k("div.adder", "addrented", [row, under])
+}
+
+@capabilities(all)
+fn pg_servers() -> i64 {
+    let list = dj("servers")
+    let busy = us("busy") == "fastest"
+    let mut own: [i64] = []
+    let mut practice: [i64] = []
+    let mut v = jfirst(list)
+    while v != 0 {
+        let kind = js(v, "kind")
+        if kind == "way" or kind == "rented" { push(own, pg_server_row(v)) }
+        elif kind == "practice" { push(practice, pg_server_row(v)) }
+        v = jnext(v)
+    }
+    let mut fastest = 0
+    if m_ways() > 1 {
+        fastest = p_btn(if busy { "Asking each one" } else { "Use the fastest file" }, "fastest", "", ".flat")
+        put(fastest, "disabled", flag(busy))
+    }
+    let mut mine = 0
+    if list == 0 { mine = p_loading("servers") }
+    else {
+        push(own, pg_add_way())
+        push(own, pg_add_rented())
+        mine = pg_group("servers", own)
+    }
+    let mut page: [i64] = [
+        pg_head("Servers", "Where your traffic comes out, and so the country sites see.", 0),
+        p_k("div.h2row", "freehead", [pg_h2("Free servers", "free"), f_finder()]),
+        el("section.card.free", ["data-k", "free", "aria-label", "Free servers"], [f_countries(false)]),
+        p_k("div.h2row", "ownhead", [pg_h2("Your own", "own"), fastest]),
+        mine]
+    if len(practice) > 0 {
+        push(page, pg_h2("For practice", "practice"))
+        push(page, pg_group("practice", practice))
+    }
+    return pg_page("servers", page)
+}
+
+// --- rules --------------------------------------------------------------------------------------
+// What happens to a program or a site: the three choices.
+@capabilities(all)
+fn pg_seg(kind: str, match_: str, current: str) -> i64 {
+    let mut choices: [i64] = []
+    for a in m_actions() {
+        push(choices, el("button", ["type", "button", "data-act", "rule", "data-arg", "{kind}|{a}|{match_}", "data-k", "a:" + a, "aria-pressed", to_string(current == a)], [say(m_action(a))]))
+    }
+    return el("div.seg", ["role", "group", "aria-label", "What happens to " + match_], choices)
+}
+
+@capabilities(all)
+fn pg_rule(kind: str, match_: str, action: str, hits: i64, id: str) -> i64 {
+    let used = if hits != 0 { p_t("small", "Used " + m_plural(hits, "time")) } else { 0 }
+    let mut remove = 0
+    if id != "" {
+        remove = p_btn("Remove", "removeRule", id, ".flat")
+        put(remove, "aria-label", "Remove the rule for " + match_)
+    } else { remove = el("span.blank", [], []) }
+    return pg_item("r:" + match_, [p_e("div.txt", [el("b.cut", ["title", match_], [say(match_)]), used]), pg_seg(kind, match_, action), remove])
+}
+
+// The rule of the list as a row.
+@capabilities(all)
+fn pg_kept(kind: str, r: i64) -> i64 {
+    return pg_rule(kind, js(r, "match"), js(r, "action"), ji(r, "hits"), if jok(r, "id") { m_text(jg(r, "id")) } else { "" })
+}
+
+@capabilities(all)
+fn pg_rule_list(kind: str, title: str, example: str, entries: [i64], empty: str) -> i64 {
+    let act = us("form.act" + kind)
+    let mut options: [i64] = []
+    for a in m_actions() { push(options, el("option", ["value", a], [say(m_action(a))])) }
+    let form = el("form.form", ["data-k", "form", "data-submit", "addRule", "data-arg", kind], [
+        el("input.wide", ["type", "text", "data-k", "new", "data-in", "form", "data-arg", "new" + kind, "value", us("form.new" + kind), "placeholder", example, "aria-label", "Add a " + kind, "autocomplete", "off", "spellcheck", "false"], []),
+        el("select", ["data-k", "sel", "data-in", "form", "data-arg", "act" + kind, "value", if act != "" { act } else { "direct" }, "aria-label", "What to do with it"], options),
+        el("button.btn", ["type", "submit"], [say("Add")])])
+    let list = if len(entries) > 0 { pg_group("list", entries) } else { el("p.note", ["data-k", "none"], [say(empty)]) }
+    return el("section", ["data-k", kind, "aria-label", title], [pg_h2(title, title), form, list])
+}
+
+@capabilities(all)
+fn pg_rules() -> i64 {
+    let rules = dj("rules")
+    if rules == 0 { return pg_page("rules", [pg_head("Rules", "What goes through the tunnel, what goes direct and what is blocked.", 0), p_loading("rules")]) }
+    let on = jok(rules, "trackers.on")
+    let updated = if jok(rules, "trackers.updated") { "Updated " + m_day(ji(rules, "trackers.updated"), ji(m_st(), "now")) + "." } else { "Not updated yet." }
+    let busy = us("busy") == "trackers"
+    let update = p_btn(if busy { "Updating" } else { "Update the list" }, "trackersUpdate", "", "")
+    put(update, "disabled", flag(busy))
+
+    let mut named: [str] = []
+    let mut programs: [i64] = []
+    let mut r = jfirst(jg(rules, "programs"))
+    while r != 0 {
+        push(named, m_low(js(r, "match")))
+        push(programs, pg_kept("program", r))
+        r = jnext(r)
+    }
+    // Programs knet has seen that have no rule of their own.
+    let mut p = jfirst(jg(rules, "seen"))
+    while p != 0 {
+        let name = js(p, "")
+        let low = m_low(name)
+        let mut has = false
+        for n in named {
+            if n == low { has = true }
+        }
+        if not has { push(programs, pg_rule("program", name, "tunnel", 0, "")) }
+        p = jnext(p)
+    }
+    let mut sites: [i64] = []
+    r = jfirst(jg(rules, "sites"))
+    while r != 0 {
+        push(sites, pg_kept("site", r))
+        r = jnext(r)
+    }
+    let mode = js(m_st(), "mode")
+    return pg_page("rules", [
+        pg_head("Rules", "Tunnel sends it through the server in use. Direct skips the tunnel, so the site sees your home address. Block stops it loading.", 0),
+        pg_group("trackers", [
+            pg_item("trackers", [pg_txt("Block known trackers", "Stops sites on the tracker list from loading. Now and then a page breaks because of it."), p_sw("Block known trackers", on, "trackers", "")]),
+            pg_item("tlist", [pg_txt("Tracker list", updated), update])]),
+        p_k("div.two", "two", [
+            p_k("div", "p", [
+                pg_rule_list("program", "Programs knet has seen", "Program name, like steam", programs, "None yet. Programs appear here once they use knet."),
+                p_t("p.sub", if mode == "everything" { "A program rule wins over a site rule." } else { "Only programs that use knet appear, and rules only reach those. A program rule wins over a site rule." }),
+                if mode == "apps" { h_proxy_steps() } else { 0 }]),
+            p_k("div", "s", [
+                pg_rule_list("site", "Sites", "Site, like example.com", sites, "No site rules yet. Add one here, or from a row in Connections."),
+                p_t("p.sub", "A site rule also covers its subdomains.")])])])
+}
+
+// --- tools --------------------------------------------------------------------------------------
+@capabilities(all)
+fn pg_tool_ids() -> [str] { return ["leaks", "speed", "addresses", "devices", "ports", "dns", "trace", "ping"] }
+
+// name, what it does, what it needs typed ("" nothing)
+@capabilities(all)
+fn pg_tool(k: str) -> [str] {
+    if k == "leaks" { return ["Leak check", "Looks for your home address showing through.", ""] }
+    if k == "speed" { return ["Speed test", "With and without the tunnel. Uses some data.", ""] }
+    if k == "addresses" { return ["My addresses", "Asks a web service five times what it sees.", ""] }
+    if k == "devices" { return ["Devices on my Wi-Fi", "Lists what answers on your home network.", ""] }
+    if k == "ports" { return ["Open doors on a machine (port check)", "Sees which ones answer.", "Machine, like example.com"] }
+    if k == "dns" { return ["Look up a name (DNS)", "Turns a name into addresses.", "Name, like example.com"] }
+    if k == "trace" { return ["Stops on the way (trace)", "Shows the path to a site.", "Site, like example.com"] }
+    if k == "ping" { return ["Time to reach a site (ping)", "How fast it answers.", "Site, like example.com"] }
+    return ["", "", ""]
+}
+
+@capabilities(all)
+fn pg_st(kind: str, text: str) -> i64 {
+    return p_e("span.st." + kind, [p_icon(if kind == "good" { "check" } elif kind == "bad" { "x" } else { "warn" }), say(text)])
+}
+
+@capabilities(all)
+fn pg_speed_sentence(r: i64, off: bool) -> str {
+    let a = jg(r, "through")
+    let b = jg(r, "without")
+    if not (jf(b, "down_mbit") > 0.0) { return "The speed without the tunnel could not be measured. Run it again." }
+    let through = jok(r, "through")
+    if not through and not off { return "Through the tunnel nothing could be measured. Check the server." }
+    if not through {
+        let down = m_text(jg(b, "down_mbit"))
+        return "Without the tunnel you get {down} Mbit/s down. Turn knet on to compare."
+    }
+    let kept = m_round((jf(a, "down_mbit") / jf(b, "down_mbit")) * 100.0)
+    let extra = m_round(jf(a, "ms") - jf(b, "ms"))
+    let more = if extra >= 0 { extra } else { 0 - extra }
+    let way = if extra >= 0 { "longer" } else { "less" }
+    return "Through the tunnel you get {kept}% of your download speed, and sites take {more} ms {way} to answer."
+}
+
+// A list of the result, as rows of a table.
+@capabilities(all)
+fn pg_port(p: i64) -> i64 {
+    let open = jok(p, "open")
+    return pg_row([say(m_text(jg(p, "port"))), say(m_opt(p, "use")), pg_st(if open { "good" } else { "warn" }, if open { "Open" } else { "Closed" })])
+}
+
+@capabilities(all)
+fn pg_leak(x: i64) -> i64 {
+    let null_through = jkind(jg(x, "through")) == 1
+    let null_without = jkind(jg(x, "without")) == 1
+    let through = m_opt(x, "through")
+    let without = m_opt(x, "without")
+    let verdict = if null_through or null_without { pg_st("warn", "Not checked") } elif jok(x, "hidden") { pg_st("good", "Hidden") } else { pg_st("warn", "Shows") }
+    return pg_row([say(m_opt(x, "what")), say(if jis(x, "through") { through } else { "Not checked yet" }), say(if jis(x, "without") { without } else { "Not checked yet" }), verdict])
+}
+
+@capabilities(all)
+fn pg_result(name: str, r: i64) -> i64 {
+    for key in ["addresses", "devices", "ports", "records", "stops", "times"] {
+        let x = jg(r, key)
+        if jkind(x) == 6 and jn(x) == 0 { return p_k("p", "sum", [say("Nothing answered.")]) }
+    }
+    let off = js(m_st(), "status") == "off"
+    let mut rows: [i64] = []
+    if name == "leaks" {
+        let mut x = jfirst(jg(r, "rows"))
+        while x != 0 {
+            push(rows, pg_leak(x))
+            x = jnext(x)
+        }
+        let says = js(r, "says")
+        let note = js(r, "note")
+        return bundle([
+            p_k("p", "sum", [pg_st(if jok(r, "ok") { "good" } else { "warn" }, says)]),
+            pg_table(["Asked", "Through knet", "Without knet", "Verdict"], rows),
+            if note != "" and note != says { el("p.note.warn", ["data-k", "note"], [say(note)]) } else { 0 }])
+    }
+    if name == "speed" {
+        let labels = ["Download", "down_mbit", " Mbit/s", "Upload", "up_mbit", " Mbit/s", "Answer time", "ms", " ms"]
+        for i in 0..3 {
+            let key = labels[i * 3 + 1]
+            let unit = labels[i * 3 + 2]
+            let through = if jok(r, "through") { m_text(jg(r, "through." + key)) + unit } elif off { "Not checked yet" } else { "Not measured" }
+            let without = if jok(r, "without") { m_text(jg(r, "without." + key)) + unit } else { "Not checked yet" }
+            push(rows, pg_words([labels[i * 3], through, without]))
+        }
+        return bundle([p_k("p", "sum", [say(pg_speed_sentence(r, off))]), pg_table(["", "Through the tunnel", "Without it"], rows)])
+    }
+    if name == "addresses" {
+        let prefix = ji(m_st(), "address.prefix_len")
+        let mut i = 0
+        let mut ip = jfirst(jg(r, "addresses"))
+        while ip != 0 {
+            push(rows, p_address(js(ip, ""), prefix, "tool{i}", ".small", false))
+            i = i + 1
+            ip = jnext(ip)
+        }
+        let count = jn(jg(r, "addresses"))
+        return bundle([p_k("p", "sum", [say("The web service saw these {count}:")]), p_k("div", "five", rows)])
+    }
+    if name == "devices" {
+        let mut d = jfirst(jg(r, "devices"))
+        while d != 0 {
+            let called = js(d, "name")
+            push(rows, pg_words([if called != "" { called } else { "No name" }, m_opt(d, "address"), js(d, "note")]))
+            d = jnext(d)
+        }
+        return pg_table(["Name", "Address", "Note"], rows)
+    }
+    if name == "ports" {
+        let mut p = jfirst(jg(r, "ports"))
+        while p != 0 {
+            push(rows, pg_port(p))
+            p = jnext(p)
+        }
+        return pg_table(["Port", "What usually uses it", "State"], rows)
+    }
+    if name == "dns" {
+        let mut x = jfirst(jg(r, "records"))
+        while x != 0 {
+            push(rows, pg_words([m_opt(x, "kind"), m_opt(x, "value")]))
+            x = jnext(x)
+        }
+        return pg_table(["Kind", "Answer"], rows)
+    }
+    if name == "trace" {
+        let mut x = jfirst(jg(r, "stops"))
+        while x != 0 {
+            let address = js(x, "address")
+            let ms = if jkind(jg(x, "ms")) == 1 { "" } else { m_text(jg(x, "ms")) + " ms" }
+            push(rows, pg_words([m_text(jg(x, "n")), if address != "" { address } else { "No answer" }, ms]))
+            x = jnext(x)
+        }
+        return pg_table(["Stop", "Address", "Time"], rows)
+    }
+    let mut i = 1
+    let mut t = jfirst(jg(r, "times"))
+    while t != 0 {
+        push(rows, pg_words([to_string(i), if jkind(t) == 1 { "No answer" } else { m_text(t) + " ms" }]))
+        i = i + 1
+        t = jnext(t)
+    }
+    return pg_table(["Try", "Answered in"], rows)
+}
+
+@capabilities(all)
+fn pg_tools() -> i64 {
+    let tool = us("tool")
+    let k = if pg_tool(tool)[0] != "" { tool } else { "leaks" }
+    let about = pg_tool(k)
+    let name = about[0]
+    let needs = about[2]
+    let job = dj("job." + k)
+    let state = js(job, "state")
+    let running = state == "running"
+
+    let mut list: [i64] = []
+    for id in pg_tool_ids() {
+        let t = pg_tool(id)
+        let other = dj("job." + id)
+        let mut small = t[1]
+        if other != 0 {
+            let how = js(other, "state")
+            let word = if how == "running" { "Running" } elif how == "done" { "Done" } elif how == "failed" { "Failed" } else { "undefined" }
+            small = word + ". " + small
+        }
+        push(list, el("button.tool", ["type", "button", "data-act", "tool", "data-arg", id, "data-k", "tool:" + id, "aria-current", to_string(id == k)], [p_t("b", t[0]), p_t("small", small)]))
+    }
+
+    let mut target = 0
+    if needs != "" {
+        target = el("input.wide", ["type", "text", "data-k", "target", "data-in", "form", "data-arg", "t" + k, "value", us("form.t" + k), "placeholder", needs, "aria-label", needs, "autocomplete", "off", "spellcheck", "false"], [])
+    }
+    let mut run = 0
+    if running {
+        run = p_btn("Stop", "stopTool", k, "")
+        put(run, "data-k", "stop")
+    } else { run = el("button.btn.pri", ["type", "submit", "data-k", "go"], [say(if job != 0 { "Run again" } else { "Run" })]) }
+
+    let says = js(job, "says")
+    let mut out: [i64] = [p_t("h2", name), p_t("p.sub", about[1]),
+        el("form.form", ["data-k", "run", "data-submit", "runTool", "data-arg", k], [target, run])]
+    if job == 0 { push(out, el("p.note", ["data-k", "never"], [say("Not checked yet.")])) }
+    if running {
+        push(out, el("progress", ["data-k", "bar", "max", "1", "value", m_opt(job, "progress"), "aria-label", name + " running"], []))
+        push(out, p_k("p.sub", "says", [say(if says != "" { says } else { "Working." })]))
+    }
+    if state == "failed" { push(out, el("p.note.bad", ["data-k", "failed", "role", "alert"], [say(if says != "" { says } else { "It could not finish. Try again in a moment." })])) }
+    if state == "done" {
+        if says != "" and says != "Done." and says != js(job, "result.says") { push(out, p_k("p.sub", "note-done", [say(says)])) }
+        if jok(job, "result") { push(out, p_k("div.result", "result", [pg_result(k, jg(job, "result"))])) }
+    }
+    return pg_page("tools", [
+        pg_head("Tools", "Nothing runs until you press the button.", 0),
+        p_k("div.toolgrid", "grid", [
+            p_k("div", "list", list),
+            el("section.card.out", ["data-k", "out:" + k, "aria-label", name, "aria-live", "polite"], out)])])
+}
+
+// --- events -------------------------------------------------------------------------------------
+@capabilities(all)
+fn pg_event(e: i64) -> i64 {
+    let kind = js(e, "kind")
+    let cls = if kind == "good" { "good" } elif kind == "warning" { "warn" } elif kind == "bad" { "bad" } else { "" }
+    let word = if kind == "good" { "Good" } elif kind == "warning" { "Warning" } elif kind == "bad" { "Problem" } else { "Note" }
+    let mark = if cls != "" { pg_st(cls, word) } else { p_e("span.st", [p_icon("dot"), say(word)]) }
+    return pg_item("e" + m_text(jg(e, "n")), [p_t("time.dim", m_clock(ji(e, "at"))), mark, p_e("div.txt", [say(js(e, "text"))])])
+}
+
+@capabilities(all)
+fn pg_events() -> i64 {
+    let mut rows: [i64] = []
+    let mut e = jfirst(dj("events"))
+    while e != 0 {
+        push(rows, e)
+        e = jnext(e)
+    }
+    let mut body = 0
+    if len(rows) == 0 { body = if us("err.events") != "" { p_loading("events") } else { el("p.note", ["data-k", "none"], [say("Nothing yet.")]) } }
+    else {
+        // The newest first.
+        let mut items: [i64] = []
+        let mut i = len(rows) - 1
+        while i >= 0 {
+            push(items, pg_event(rows[i]))
+            i = i - 1
+        }
+        body = pg_group("events", items)
+    }
+    return pg_page("events", [pg_head("What happened", "What knet did since it started. It never writes down which sites or programs you used.", 0), body])
+}
+
+// --- settings -----------------------------------------------------------------------------------
+// key, name, one short line, kind, the rest of the story behind "More". A "sel" has
+// its choices in pg_options, a "num" its smallest and largest there.
+@capabilities(all)
+fn pg_settings_groups() -> [str] { return ["Starting", "Free servers", "Protection", "Made-up addresses, with a server you rent", "Programs you set up yourself"] }
+
+@capabilities(all)
+fn pg_settings_rows(group: i64) -> [str] {
+    if group == 0 {
+        return ["start_with_windows", "Start when you sign in", "knet waits in the background.", "sw", "",
+            "connect_on_start", "Turn on when it starts", "The tunnel is up without a click.", "sw", "If the server is down, you see a warning at sign-in.",
+            "auto_on", "Turn on by itself on new networks", "On any network you have not marked as trusted.", "sw", "For Wi-Fi in cafes, hotels and airports. It turns on the way you last used it. If Windows still has to approve, it asks.",
+            "keep_running", "Keep running when the window closes", "The tunnel stays up.", "sw", "Switched off, closing the window stops knet."]
+    }
+    if group == 1 {
+        return ["riseup", "Riseup's servers", "The free servers of a small non-profit.", "sw", "knet takes one of them unless you choose something else. Riseup can see your home address and which sites you visit, and says it keeps no record of your address. It lives on donations: riseup.net/donate. Switched off, knet asks before it uses them again.",
+            "volunteers", "Servers of volunteers", "More countries, on computers of strangers.", "sw", "They, and the project that lists them, can see your home address and which sites you visit, and keep records of both for weeks or months. What you type on https sites stays private. knet uses them only for a country you choose yourself, never for the fastest.",
+            "move_minutes", "Address changes", "When knet goes to another free server.", "sel", "It stays in the country you chose; with the fastest one the country can change. Downloads and calls that are running stop each time.",
+            "auto_next", "Use another country when one does not answer", "knet takes the fastest one that does.", "sw", "Also for the files you added: knet goes on with the next one. Sites then see another country, and Home says so. Switched off, knet keeps trying the one you chose."]
+    }
+    if group == 2 {
+        return ["kill_switch", "Kill switch", "If the tunnel drops, what uses it stops instead of going out from home.", "sw", "Only works when everything goes through knet. Nothing leaves then except your home network (unless you block it) and what you send direct; a program you send direct reaches only sites it has looked up before. Linux (WSL) and virtual machines on this PC are not covered: they can keep using your normal connection. Switched off, your normal connection returns after 10 seconds without the tunnel. It protects against a lost tunnel, not against a program on this PC that attacks knet.",
+            "try_first", "Try everything for a minute first", "It goes back by itself unless you press Keep.", "sw", "For the first time everything goes through knet. knet switches this off after your first Keep.",
+            "lan", "Home network", "Printers and other devices near you.", "sel", "Reaching them directly is convenient. With Block, knet carries nothing to them. To keep others on a shared Wi-Fi away from this PC, also send everything through knet and leave the kill switch on.",
+            "dns", "Who looks up site names", "With a free server or a file, knet chooses this itself.", "sel", "Your choice counts when everything goes through a server you rent or the practice server; a public service then sees the names. Free servers and files use the name servers of that service. With servers of volunteers, Cloudflare and Quad9 are asked, encrypted so that the volunteer cannot read it.",
+            "block_quic", "Keep browsers on the older web connection", "It runs better through the tunnel.", "sw", "The newer one, called QUIC, is blocked. Some video may start a little slower.",
+            "check_address", "Check what sites see", "Asks an outside web service, which sees the address.", "sw", "After connecting, and now and then while this window is open."]
+    }
+    if group == 3 {
+        return ["only_generated", "Only ever show made-up addresses", "Some older sites will not load.", "sw", "Refuses sites that only know the older kind of address (IPv4).",
+            "close_on_new", "Close connections on a new address", "Downloads and calls are cut off.", "sw", "The old address is dropped at once instead of when its connections end.",
+            "laptop_addresses", "Spare addresses on this PC", "For the practice server. 0 means none.", "num", "Made from your home range, and shared by sites. Windows asks for approval."]
+    }
+    return ["proxy_port", "Port for programs", "They connect to 127.0.0.1 on this number.", "num", "Change it only if something else uses it."]
+}
+
+// value, words, for each choice of a "sel"; smallest and largest of a "num".
+@capabilities(all)
+fn pg_options(key: str) -> [str] {
+    if key == "move_minutes" {
+        let mut out: [str] = []
+        for m in m_moves_list() {
+            push(out, m)
+            push(out, m_move(m))
+        }
+        return out
+    }
+    if key == "lan" { return ["direct", "Reach directly", "block", "Block"] }
+    if key == "dns" { return ["server", "The server in use", "1.1.1.1", "Cloudflare (1.1.1.1)", "9.9.9.9", "Quad9 (9.9.9.9)", "other", "Another address"] }
+    if key == "laptop_addresses" { return ["0", "64"] }
+    if key == "proxy_port" { return ["1024", "65535"] }
+    let nothing: [str] = []
+    return nothing
+}
+
+// The short line, and more behind a word when there is more.
+@capabilities(all)
+fn pg_told(key: str, title: str, does: str, more: str, note: str) -> i64 {
+    let open = uhas("more." + key)
+    let mut short: [i64] = [say(does)]
+    if more != "" {
+        push(short, say(" "))
+        push(short, el("button.more", ["type", "button", "data-act", "more", "data-arg", key, "data-k", "more", "aria-expanded", to_string(open), "aria-label", (if open { "Less about: " } else { "More about: " }) + title], [say(if open { "Less" } else { "More" })]))
+    }
+    return p_e("div.txt", [p_t("b", title), p_e("small", short),
+        if more != "" and open { p_k("small.story", "story", [say(more)]) } else { 0 },
+        if note != "" { p_k("small", "note", [say(note)]) } else { 0 }])
+}
+
+@capabilities(all)
+fn pg_control(key: str, title: str, does: str, kind: str, more: str) -> i64 {
+    let settings = dj("settings")
+    let v = m_opt(settings, key)
+    let choices = pg_options(key)
+    let mut listed = false
+    let mut ctl = 0
+    if kind == "sw" { ctl = p_sw(title, jok(settings, key), "flip", key) }
+    elif kind == "num" { ctl = el("input", ["type", "number", "min", choices[0], "max", choices[1], "value", opt(jis(settings, key), v), "data-k", "set", "data-change", "setting", "data-arg", key, "aria-label", title], []) }
+    else {
+        let mut options: [i64] = []
+        for i in 0..len(choices) / 2 {
+            push(options, el("option", ["value", choices[i * 2]], [say(choices[i * 2 + 1])]))
+            if choices[i * 2] == v { listed = true }
+        }
+        ctl = el("select", ["value", opt(jis(settings, key), v), "data-k", "set", "data-change", "setting", "data-arg", key, "aria-label", title], options)
+    }
+    // Who looks up names can be any address.
+    let other = key == "dns" and (uon("otherDns") or not listed)
+    let mut typed = 0
+    if other {
+        put(ctl, "value", "other")
+        let kept = if uhas("form.dns") { us("form.dns") } elif listed { "" } else { v }
+        typed = el("input", ["type", "text", "data-k", "dns", "data-in", "form", "data-arg", "dns", "data-change", "dns", "value", kept, "placeholder", "Like 9.9.9.9", "aria-label", "Address that looks up names"], [])
+    }
+    let note = if key == "laptop_addresses" { m_part_note() } else { "" }
+    return pg_item("set:" + key, [pg_told(key, title, does, more, note), typed, ctl])
+}
+
+// Two things that are not settings of knet but of this PC: the approval, and this network.
+@capabilities(all)
+fn pg_approval() -> i64 {
+    let how = js(m_st(), "service")
+    if how == "" { return 0 }
+    let ready = how == "ready"
+    let says = if ready { "Given. knet turns on without asking." } elif how == "old" { "Given to another version. Approve this one once." } else { "Windows asks each time everything is switched on." }
+    return pg_item("approval", [
+        pg_told("approval", "Windows approval", says, "Approving once installs a small part of knet that Windows starts by itself. Only your Windows account can use it. A harmful program running under your account could then use it too, without a question. Removing it brings the question back.", ""),
+        if ready { p_sure_btn("Remove", "Click again to remove", "unapprove", "", ".flat") } else { p_btn("Approve once", "approve", "", "") }])
+}
+
+@capabilities(all)
+fn pg_this_network() -> i64 {
+    let n = jg(m_st(), "network")
+    if jkind(n) < 2 or js(n, "kind") == "none" { return 0 }
+    let name = js(n, "name")
+    let known = jok(n, "known")
+    let says = if known { "You trust the network you are on now." } else { "You have not marked this network as trusted." }
+    return pg_item("network", [pg_told("network", if name != "" { name } else { "This network" }, says, "", ""),
+        if known { p_btn("Stop trusting", "known", "no", ".flat") } else { p_btn("Trust it", "known", "yes", "") }])
+}
+
+@capabilities(all)
+fn pg_settings() -> i64 {
+    let mut page: [i64] = [pg_head("Settings", "Changes are saved as you make them.", 0)]
+    if dj("settings") == 0 { push(page, p_loading("settings")) }
+    else {
+        let titles = pg_settings_groups()
+        for g in 0..len(titles) {
+            let rows = pg_settings_rows(g)
+            let mut items: [i64] = []
+            for i in 0..len(rows) / 5 { push(items, pg_control(rows[i * 5], rows[i * 5 + 1], rows[i * 5 + 2], rows[i * 5 + 3], rows[i * 5 + 4])) }
+            if g == 0 {
+                push(items, pg_this_network())
+                push(items, pg_approval())
+            }
+            push(page, pg_h2(titles[g], titles[g]))
+            push(page, pg_group(titles[g], items))
+        }
+    }
+    let quit = p_sure_btn("Quit", "Click again to quit", "quit", "", "")
+    push(page, pg_group("quit", [pg_item("quit", [pg_txt("Quit knet", "Stops the tunnel and puts your normal connection back."), quit])]))
+    // what it is, under which licence, and where its source is
+    push(page, pg_h2("About", "About"))
+    push(page, pg_group("about", [pg_item("about", [pg_txt("knet " + js(m_st(), "version"), "Free software under the GNU General Public License, version 3 or later. It comes without any warranty. The licences of its parts are in the file licences.txt next to the program."), pg_out(about_home(), "Source and help")])]))
+    return pg_page("settings", page)
+}

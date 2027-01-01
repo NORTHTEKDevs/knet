@@ -1,0 +1,2330 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The free servers (docs/architecture.md): Riseup's gateways and the relays of VPN Gate. Gets the
+// lists, keeps them in memory and in free.json, and says which server to use now.
+//
+// Everything in these lists was written by strangers. A server is taken only with a
+// public IPv4 address, good ports and a country we know. Its .ovpn text is written
+// here from the few values we understand; nothing is ever copied from a file.
+//
+// What the rest of the program calls:
+//   free_open(dir)                 reads the saved lists (dir\free.json, no secret in the clear)
+//   free_load(limit_ms) -> str     gets lists and pass when there are none or they are old; "" or a sentence
+//   free_at() -> i64               when the list was made (Unix seconds), 0 none
+//   free_countries(w)              the countries as a JSON array into the writer
+//   free_known(code) -> bool       is there a server in this country
+//   free_pick(country, other) -> i the server to try now, -1 none. country "": the best of Riseup's
+//   free_text(i) -> str            its .ovpn file          free_login(i) -> (user, pass)
+//   free_place(i) -> (code, city, by)    by: "riseup", "university", "volunteer"
+//   free_mark(i, good)             it worked, or it did not (then not again for a while)
+//   free_home(code)                the user's own country, "" not known: free_pick("") goes there only when no other can be used
+//   free_home_code() -> str        what was set
+//   free_again(limit_ms) -> str    as free_load, but everything is asked for again (at most once a minute) and waited for
+//   free_nudge()                   the network changed: what failed may be asked for again now
+//   free_allow(yes)                the user said yes to Riseup; before that nothing of theirs is used
+//   free_loading() -> bool         a list is on its way now
+//   free_says() -> str             a plain sentence about what is missing, "" when nothing is
+//   free_mute(i)                   it lets us in and passes nothing on: not again for hours, also after a new start
+// The number of a server is a ticket: it stays good when the lists are read again,
+// and later names nothing, never another server.
+use mem
+use win
+use addr
+use json
+use web
+use about
+use around
+use config
+use netcfg
+use ovpn
+use std::utf8::{is_valid}
+use std::ffi::{read_i64, write_i64, cstr}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+    fn kryos_base64_decode(input: i64, input_len: i64, out: i64, out_cap: i64, needed: i64) -> i64
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_udp_open(addr: i64, port: i64) -> i64
+    fn kryos_udp_send(fd: i64, addr: i64, port: i64, data: i64, len: i64) -> i64
+    fn kryos_udp_recv(fd: i64, buf: i64, room: i64, from: i64, ms: i64) -> i64
+    fn kryos_udp_close(fd: i64) -> i64
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, buf_len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+}
+
+// A way out in one of these makes no sense: their networks are filtered or watched
+// by the state. This is the only place that says so.
+let FREE_NOT: str = " CN RU IR BY KP TM CU SY MM "
+
+// Riseup's own authority for its gateways ("LEAP Root CA", good until November
+// 2031), for when the one on their site cannot be fetched.
+let FREE_CA: str = "-----BEGIN CERTIFICATE-----\nMIIBYjCCAQigAwIBAgIBATAKBggqhkjOPQQDAjAXMRUwEwYDVQQDEwxMRUFQIFJv\nb3QgQ0EwHhcNMjYxMTAzMTkwNDQ4WhcNMzExMTAzMTkwOTQ4WjAXMRUwEwYDVQQD\nEwxMRUFQIFJvb3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQxOXBGu+gf\npjHzVteGTWL6XnFxtEnKMFpKaJkA/VOHmESzoLsZRQxt88GssxaqC01J17idQiqv\nzgNpedmtvFtyo0UwQzAOBgNVHQ8BAf8EBAMCAqQwEgYDVR0TAQH/BAgwBgEB/wIB\nATAdBgNVHQ4EFgQUZdoUlJrCIUNFrpffAq+LQjnwEz4wCgYIKoZIzj0EAwIDSAAw\nRQIgAQj003fHNaIWVth97ldbW7RFHIlPBMOpzlnIAXGRGqsCIQDM0Jup2mwcolhm\n4tgylCf58Z5pmt7bXAn6fBtoFbwjmA==\n-----END CERTIFICATE-----\n"
+
+// The block. 0 lock, 8 lock of the file, 16 tickets given out, 24 test answers are
+// used (1). Riseup's pass: 32 certificate, 40 key, 48 authority (places among the
+// texts, -1 none), 56 when the certificate ends (Unix seconds). 64 the user's own
+// country, 0 not known. 72 times that were measured before this (ms) count no more.
+// 80 the user said yes to Riseup (1): before that no pass is asked for and none of its
+// servers is used.
+// 128: the four things we ask for, 32 bytes each: when it was got (Unix seconds, 0
+// never), on its way (1), what the last try came to (0 good or not tried, else as
+// free_ask), when that was (ms).
+// 256 the data folder, 1344 the folder with test answers (text).
+// 2432: 128 texts (authorities, certificates, keys, option lines), place and length;
+// the volunteers' have the first 96, so that they never take the room of Riseup's.
+// 4480: 1024 rows. After them for each of the four things we ask for, 16 bytes: how often
+// in a row it could not be had, and until when it is left alone for that (ms).
+let FREE_REST = 307584
+let FREE_TEXTS = 128
+let FREE_THEIRS = 96
+let FREE_ROWS = 1024
+let FREE_ROW = 296
+let FREE_AT = 4480
+// servers in one list
+let FREE_MOST = 256
+// seconds that one is left alone which passes nothing on
+let FREE_MUTE = 21600
+// A row. 0 state: 0 empty, 1 in the list, 2 not any more. 8 ticket. 16 kind: 1
+// Riseup's, 2 a volunteer's, 3 the university's. 24 which server: address, port, tcp
+// in one number (Riseup: only the address). 32 address. 40 country (two letters).
+// 48 speed in Mbit/s. 56 sessions. 64 texts: option lines, 72 authority, 80
+// certificate, 88 key (-1: Riseup's pass).
+// 96 ms: -1 not measured, -2 silent. 104 when it was measured. 112 being measured
+// since. 120 the way in over TCP that answered, 0 when UDP did. 128 left alone until.
+// 136 last picked. 144 last worked.
+// 152 how many ways in, 160 eight of them: port * 2 + tcp. 224 passes nothing on: left
+// alone until then (Unix seconds, kept in the file), 0. 240 city.
+let FREE: i64 = free_new()
+
+@capabilities(all)
+fn free_new() -> i64 {
+    let b = mem_new(4480 + 1024 * 296 + 64)
+    write_i64(b, lock_new())
+    write_i64(b + 8, lock_new())
+    write_i64(b + 32, -1)
+    write_i64(b + 40, -1)
+    write_i64(b + 48, -1)
+    return b
+}
+
+// --- countries ---------------------------------------------------------------
+
+// Every country, in the order of the names.
+let FREE_COUNTRIES: str = "AF Afghanistan|AX Aland Islands|AL Albania|DZ Algeria|AS American Samoa|AD Andorra|AO Angola|AI Anguilla|AQ Antarctica|AG Antigua and Barbuda|AR Argentina|AM Armenia|AW Aruba|AU Australia|AT Austria|AZ Azerbaijan|BS Bahamas|BH Bahrain|BD Bangladesh|BB Barbados|BY Belarus|BE Belgium|BZ Belize|BJ Benin|BM Bermuda|BT Bhutan|BO Bolivia|BA Bosnia and Herzegovina|BW Botswana|BV Bouvet Island|BR Brazil|IO British Indian Ocean Territory|VG British Virgin Islands|BN Brunei|BG Bulgaria|BF Burkina Faso|BI Burundi|KH Cambodia|CM Cameroon|CA Canada|CV Cape Verde|BQ Caribbean Netherlands|KY Cayman Islands|CF Central African Republic|TD Chad|CL Chile|CN China|CX Christmas Island|CC Cocos Islands|CO Colombia|KM Comoros|CG Congo|CK Cook Islands|CR Costa Rica|HR Croatia|CU Cuba|CW Curacao|CY Cyprus|CZ Czechia|DK Denmark|DJ Djibouti|DM Dominica|DO Dominican Republic|CD DR Congo|TL East Timor|EC Ecuador|EG Egypt|SV El Salvador|GQ Equatorial Guinea|ER Eritrea|EE Estonia|SZ Eswatini|ET Ethiopia|FK Falkland Islands|FO Faroe Islands|FJ Fiji|FI Finland|FR France|GF French Guiana|PF French Polynesia|TF French Southern Territories|GA Gabon|GM Gambia|GE Georgia|DE Germany|GH Ghana|GI Gibraltar|GR Greece|GL Greenland|GD Grenada|GP Guadeloupe|GU Guam|GT Guatemala|GG Guernsey|GN Guinea|GW Guinea-Bissau|GY Guyana|HT Haiti|HM Heard and McDonald Islands|HN Honduras|HK Hong Kong|HU Hungary|IS Iceland|IN India|ID Indonesia|IR Iran|IQ Iraq|IE Ireland|IM Isle of Man|IL Israel|IT Italy|CI Ivory Coast|JM Jamaica|JP Japan|JE Jersey|JO Jordan|KZ Kazakhstan|KE Kenya|KI Kiribati|XK Kosovo|KW Kuwait|KG Kyrgyzstan|LA Laos|LV Latvia|LB Lebanon|LS Lesotho|LR Liberia|LY Libya|LI Liechtenstein|LT Lithuania|LU Luxembourg|MO Macao|MG Madagascar|MW Malawi|MY Malaysia|MV Maldives|ML Mali|MT Malta|MH Marshall Islands|MQ Martinique|MR Mauritania|MU Mauritius|YT Mayotte|MX Mexico|FM Micronesia|MD Moldova|MC Monaco|MN Mongolia|ME Montenegro|MS Montserrat|MA Morocco|MZ Mozambique|MM Myanmar|NA Namibia|NR Nauru|NP Nepal|NL Netherlands|NC New Caledonia|NZ New Zealand|NI Nicaragua|NE Niger|NG Nigeria|NU Niue|NF Norfolk Island|KP North Korea|MK North Macedonia|MP Northern Mariana Islands|NO Norway|OM Oman|PK Pakistan|PW Palau|PS Palestine|PA Panama|PG Papua New Guinea|PY Paraguay|PE Peru|PH Philippines|PN Pitcairn Islands|PL Poland|PT Portugal|PR Puerto Rico|QA Qatar|RE Reunion|RO Romania|RU Russia|RW Rwanda|BL Saint Barthelemy|SH Saint Helena|KN Saint Kitts and Nevis|LC Saint Lucia|MF Saint Martin|PM Saint Pierre and Miquelon|VC Saint Vincent and the Grenadines|WS Samoa|SM San Marino|ST Sao Tome and Principe|SA Saudi Arabia|SN Senegal|RS Serbia|SC Seychelles|SL Sierra Leone|SG Singapore|SX Sint Maarten|SK Slovakia|SI Slovenia|SB Solomon Islands|SO Somalia|ZA South Africa|GS South Georgia|KR South Korea|SS South Sudan|ES Spain|LK Sri Lanka|SD Sudan|SR Suriname|SJ Svalbard and Jan Mayen|SE Sweden|CH Switzerland|SY Syria|TW Taiwan|TJ Tajikistan|TZ Tanzania|TH Thailand|TG Togo|TK Tokelau|TO Tonga|TT Trinidad and Tobago|TN Tunisia|TR Turkey|TM Turkmenistan|TC Turks and Caicos Islands|TV Tuvalu|UG Uganda|UA Ukraine|AE United Arab Emirates|GB United Kingdom|US United States|UY Uruguay|UM US Outlying Islands|VI US Virgin Islands|UZ Uzbekistan|VU Vanuatu|VA Vatican City|VE Venezuela|VN Vietnam|WF Wallis and Futuna|EH Western Sahara|YE Yemen|ZM Zambia|ZW Zimbabwe|"
+
+// A country is one number, 26 * first letter + second letter + 1, 0 none. For each
+// one 16 bytes: where its name is and how long. After the 677 of them, from 10832 on:
+// how many there are, then their numbers in the order of the names.
+let FREE_NAMES: i64 = free_names_new()
+
+@capabilities(all)
+fn free_names_new() -> i64 {
+    let b = mem_new(10832 + 8 + 300 * 8)
+    let text = FREE_COUNTRIES
+    let n = len(text)
+    let own = alloc(n)
+    kryos_mem_copy(own, win_ptr(text), n)
+    let mut at = 0
+    let mut count = 0
+    while at < n {
+        let mut end = at + 3
+        while ptr_byte_at(own, end) != 124 { end = end + 1 }
+        let c = (ptr_byte_at(own, at) - 65) * 26 + ptr_byte_at(own, at + 1) - 64
+        write_i64(b + c * 16, own + at + 3)
+        write_i64(b + c * 16 + 8, end - at - 3)
+        write_i64(b + 10840 + count * 8, c)
+        count = count + 1
+        at = end + 1
+    }
+    write_i64(b + 10832, count)
+    return b
+}
+
+// Two letters, large or small, to the country's number. 0: no such country.
+@capabilities(all)
+fn free_code(s: str) -> i64 {
+    if len(s) != 2 { return 0 }
+    let p = str_to_ptr(s)
+    let a = ptr_byte_at(p, 0) & 223
+    let b = ptr_byte_at(p, 1) & 223
+    if a < 65 or a > 90 or b < 65 or b > 90 { return 0 }
+    let c = (a - 65) * 26 + b - 64
+    return if read_i64(FREE_NAMES + c * 16) == 0 { 0 } else { c }
+}
+
+@capabilities(all)
+fn free_letters(c: i64) -> str {
+    if c < 1 or c > 676 { return "" }
+    return char_from(65 + (c - 1) / 26) + char_from(65 + (c - 1) % 26)
+}
+
+@capabilities(all)
+fn free_name(c: i64) -> str {
+    let at = FREE_NAMES + c * 16
+    return buf_to_str(read_i64(at), read_i64(at + 8))
+}
+
+// The number of a country a server may be in, else 0.
+@capabilities(all)
+fn free_allowed(s: str) -> i64 {
+    let c = free_code(s)
+    return if c != 0 and contains(FREE_NOT, " " + free_letters(c) + " ") { 0 } else { c }
+}
+
+// --- reading what strangers wrote --------------------------------------------
+
+// A whole number of at most 15 digits, else -1.
+@capabilities(all)
+fn free_number(p: i64, n: i64) -> i64 {
+    if n < 1 or n > 15 { return -1 }
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        let c = ptr_byte_at(p, i)
+        if c < 48 or c > 57 { return -1 }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    return v
+}
+
+@capabilities(all)
+fn free_is(p: i64, n: i64, word: str) -> bool {
+    if len(word) != n { return false }
+    let w = str_to_ptr(word)
+    let mut i = 0
+    while i < n {
+        if ptr_byte_at(p, i) != ptr_byte_at(w, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Where `what` begins at or after `at`, -1 nowhere before n.
+@capabilities(all)
+fn free_find(p: i64, at: i64, n: i64, what: str) -> i64 {
+    let k = len(what)
+    let first = ptr_byte_at(str_to_ptr(what), 0)
+    let mut i = at
+    while i + k <= n {
+        if ptr_byte_at(p, i) == first and free_is(p + i, k, what) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// The address in this text as a number, when it is an IPv4 address that a server of
+// a list may have: public. Tests may also use 127.x. Else -1.
+@capabilities(all)
+fn free_address(text: str) -> i64 {
+    let a = mem_new(16)
+    let mut v = -1
+    if addr_read(text, a) and addr_is4(a) and (addr_public(a) or (read_i64(FREE + 24) == 1 and addr_loopback(a))) { v = get32(a + 12) }
+    free_bytes(a, 16)
+    return v
+}
+
+@capabilities(all)
+fn free_address_put(v: i64, a: i64) {
+    mem_zero(a, 16)
+    put16(a + 10, 65535)
+    put32(a + 12, v)
+}
+
+// Latin letters, digits, spaces and a few marks of a text, at most `most` bytes: fit for the screen.
+@capabilities(all)
+fn free_clean(s: str, most: i64) -> str {
+    let n = len(s)
+    let p = str_to_ptr(s)
+    let out = alloc(most + 4)
+    let mut o = 0
+    let mut i = 0
+    while i < n and o < most {
+        let c = ptr_byte_at(p, i)
+        let k = json_utf8(p + i, n - i)
+        let plain = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 32 or c == 39 or (c >= 44 and c <= 46)
+        // two bytes from U+00C0 to U+027F
+        if (plain or (k == 2 and c >= 195 and c <= 201)) and o + k <= most and not (c == 32 and o == 0) {
+            kryos_mem_copy(out + o, p + i, k)
+            o = o + k
+        }
+        i = i + (if k > 0 { k } else { 1 })
+    }
+    while o > 0 and ptr_byte_at(out, o - 1) == 32 { o = o - 1 }
+    let mut t = ""
+    if o > 0 { t = buf_to_str(out, o) }
+    free_bytes(out, most + 4)
+    return t
+}
+
+// One DER value at `at`: tag, start and end of what is in it. Tag -1: there is none.
+@capabilities(all)
+fn free_der(p: i64, at: i64, end: i64) -> (i64, i64, i64) {
+    if at + 2 > end { return (-1, 0, 0) }
+    let tag = ptr_byte_at(p, at)
+    let mut size = ptr_byte_at(p, at + 1)
+    let mut from = at + 2
+    if size >= 128 {
+        let k = size - 128
+        if k < 1 or k > 3 or from + k > end { return (-1, 0, 0) }
+        size = 0
+        let mut i = 0
+        while i < k {
+            size = size * 256 + ptr_byte_at(p, from + i)
+            i = i + 1
+        }
+        from = from + k
+    }
+    if size > end - from { return (-1, 0, 0) }
+    return (tag, from, from + size)
+}
+
+// The certificates in this text (or the private keys), written anew: at most `most`,
+// each one whole. "" when there is none, or one of them is broken.
+@capabilities(all)
+fn free_pem(p: i64, n: i64, key: bool, most: i64) -> str {
+    if n < 1 or n > 65536 { return "" }
+    let out = alloc(n * 2 + 256)
+    let der = alloc(n)
+    let mut o = 0
+    let mut found = 0
+    let mut good = true
+    let mut at = free_find(p, 0, n, "-----BEGIN ")
+    while good and at >= 0 {
+        let label = at + 11
+        let stop = free_find(p, label, n, "-----")
+        let from = stop + 5
+        let end = if stop < 0 { -1 } else { free_find(p, from, n, "-----END ") }
+        if end < 0 {
+            good = false
+            break
+        }
+        let size = stop - label
+        let ours = if key { free_is(p + label, size, "PRIVATE KEY") or free_is(p + label, size, "RSA PRIVATE KEY") or free_is(p + label, size, "EC PRIVATE KEY") } else { free_is(p + label, size, "CERTIFICATE") }
+        if ours {
+            found = found + 1
+            let m = kryos_base64_decode(p + from, end - from, der, n, 0)
+            let (tag, a, z) = free_der(der, 0, m)
+            good = found <= most and tag == 48 and z == m and o + (end - from) * 2 + 100 < n * 2 + 256
+            if good {
+                kryos_mem_copy(out + o, p + at, from - at)
+                o = o + from - at
+                ptr_set_byte(out, o, 10)
+                o = o + 1
+                let mut column = 0
+                let mut i = from
+                while i < end {
+                    let c = ptr_byte_at(p, i)
+                    i = i + 1
+                    if c == 10 or c == 13 or c == 32 { continue }
+                    ptr_set_byte(out, o, c)
+                    o = o + 1
+                    column = column + 1
+                    if column == 64 {
+                        ptr_set_byte(out, o, 10)
+                        o = o + 1
+                        column = 0
+                    }
+                }
+                if column > 0 {
+                    ptr_set_byte(out, o, 10)
+                    o = o + 1
+                }
+                let tail = "-----END " + buf_to_str(p + label, size) + "-----\n"
+                kryos_mem_copy(out + o, win_ptr(tail), len(tail))
+                o = o + len(tail)
+            }
+        }
+        at = free_find(p, end + 9, n, "-----BEGIN ")
+    }
+    let mut text = ""
+    if good and found > 0 { text = buf_to_str(out, o) }
+    kryos_mem_zero(out, n * 2 + 256)
+    kryos_mem_zero(der, n)
+    free_bytes(out, n * 2 + 256)
+    free_bytes(der, n)
+    return text
+}
+
+// Days from 1970 to this date.
+fn free_days(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let of_era = y - era * 400
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+    return era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+// 261126231921Z or 20261126231921Z as Unix seconds, else 0.
+@capabilities(all)
+fn free_time(p: i64, n: i64) -> i64 {
+    let k = n - 11
+    if (k != 2 and k != 4) or ptr_byte_at(p, n - 1) != 90 { return 0 }
+    let mut year = free_number(p, k)
+    let month = free_number(p + k, 2)
+    let day = free_number(p + k + 2, 2)
+    let hour = free_number(p + k + 4, 2)
+    let minute = free_number(p + k + 6, 2)
+    let second = free_number(p + k + 8, 2)
+    if year < 0 or month < 1 or month > 12 or day < 1 or day > 31 or hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 60 { return 0 }
+    if k == 2 { year = year + (if year < 50 { 2000 } else { 1900 }) }
+    if year < 1970 { return 0 }
+    return free_days(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+}
+
+// When the first certificate in a text of free_pem ends (Unix seconds), 0 not known.
+@capabilities(all)
+fn free_ends(pem: str) -> i64 {
+    let n = len(pem)
+    let p = str_to_ptr(pem)
+    let from = free_find(p, 0, n, "-----\n") + 6
+    let end = free_find(p, from, n, "-----END ")
+    if from < 6 or end < 0 { return 0 }
+    let der = alloc(n)
+    let m = kryos_base64_decode(p + from, end - from, der, n, 0)
+    let mut ends = 0
+    let (whole, a0, z0) = free_der(der, 0, m)
+    let (body, a1, z1) = free_der(der, a0, z0)
+    if whole == 48 and body == 48 {
+        let mut at = a1
+        // the version is not there in version 1
+        let (first, a2, z2) = free_der(der, at, z1)
+        if first == 160 { at = z2 }
+        // serial number, algorithm, issuer, then the times
+        let (t3, a3, z3) = free_der(der, at, z1)
+        let (t4, a4, z4) = free_der(der, z3, z1)
+        let (t5, a5, z5) = free_der(der, z4, z1)
+        let (t6, a6, z6) = free_der(der, z5, z1)
+        if t3 == 2 and t4 == 48 and t5 == 48 and t6 == 48 {
+            let (t7, a7, z7) = free_der(der, a6, z6)
+            let (t8, a8, z8) = free_der(der, z7, z6)
+            if (t7 == 23 or t7 == 24) and (t8 == 23 or t8 == 24) { ends = free_time(der + a8, z8 - a8) }
+        }
+    }
+    free_bytes(der, n)
+    return ends
+}
+
+// --- a list ------------------------------------------------------------------
+
+// What a list, or the saved file, came to: rows as in the block, whose texts are places in `texts`.
+struct FreeList {
+    rows: i64,
+    count: i64,
+    texts: [str]
+}
+
+@capabilities(all)
+fn free_rows_new() -> i64 { return mem_new(FREE_MOST * FREE_ROW) }
+@capabilities(all)
+fn free_rows_free(rows: i64) { free_bytes(rows, FREE_MOST * FREE_ROW) }
+
+// The place of a text in the list of texts, put there when it is new. -1: there are too many.
+@capabilities(all)
+fn free_place_of(texts: [str], text: str) -> i64 {
+    let mut i = 0
+    while i < len(texts) {
+        if texts[i] == text { return i }
+        i = i + 1
+    }
+    if i >= FREE_TEXTS or len(text) > 16384 { return -1 }
+    push(texts, text)
+    return i
+}
+
+// One more way in, unless it is there already or all eight are taken.
+@capabilities(all)
+fn free_way(row: i64, port: i64, tcp: i64) {
+    let n = read_i64(row + 152)
+    if port < 1 or port > 65535 or n >= 8 { return }
+    let v = port * 2 + tcp
+    let mut i = 0
+    while i < n {
+        if read_i64(row + 160 + i * 8) == v { return }
+        i = i + 1
+    }
+    write_i64(row + 160 + n * 8, v)
+    write_i64(row + 152, n + 1)
+}
+
+// "cipher AES-256-GCM" when the value is one we can do (for data-ciphers: what is left of the list), else "".
+@capabilities(all)
+fn free_option(name: str, value: str) -> str {
+    let known = if name == "auth" { ":SHA1:SHA256:SHA384:SHA512:" } else { ":AES-256-GCM:AES-128-GCM:AES-192-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC:AES-192-CBC:" }
+    if len(value) > 200 or not is_valid(value) { return "" }
+    let mut kept = ""
+    for part in split(value, ":") {
+        if len(part) > 0 and contains(known, ":" + part + ":") and not contains(":" + kept + ":", ":" + part + ":") {
+            kept = kept + (if kept == "" { "" } else { ":" }) + part
+        }
+    }
+    if kept == "" or (name != "data-ciphers" and kept != value) { return "" }
+    return name + " " + kept + "\n"
+}
+
+// --- Riseup's list (JSON) ----------------------------------------------------
+//
+// json_read takes at most 1,024 values, which is 37 gateways. So the text is cut
+// into its gateways first, and each of them is read on its own.
+
+@capabilities(all)
+fn free_space(p: i64, at: i64, n: i64) -> i64 {
+    let mut i = at
+    while i < n and (ptr_byte_at(p, i) == 32 or (ptr_byte_at(p, i) >= 9 and ptr_byte_at(p, i) <= 13)) { i = i + 1 }
+    return i
+}
+
+// Where the JSON value that starts at `at` ends, -1 nowhere. Looks only at quotes and brackets.
+@capabilities(all)
+fn free_value(p: i64, at: i64, n: i64) -> i64 {
+    let mut i = at
+    let mut depth = 0
+    while i < n {
+        let c = ptr_byte_at(p, i)
+        if c == 34 {
+            i = i + 1
+            while i < n and ptr_byte_at(p, i) != 34 { i = i + (if ptr_byte_at(p, i) == 92 { 2 } else { 1 }) }
+            if i >= n { return -1 }
+            i = i + 1
+            if depth == 0 { return i }
+        } elif c == 123 or c == 91 {
+            depth = depth + 1
+            i = i + 1
+        } elif c == 125 or c == 93 {
+            if depth == 0 { return i }
+            depth = depth - 1
+            i = i + 1
+            if depth == 0 { return i }
+        } elif c == 44 and depth == 0 {
+            return i
+        } else {
+            i = i + 1
+        }
+    }
+    return if depth == 0 { n } else { -1 }
+}
+
+// Where the member `name` of the object at the start of the text is. (0, 0): not there.
+@capabilities(all)
+fn free_member(p: i64, n: i64, name: str) -> (i64, i64) {
+    let mut at = free_space(p, 0, n)
+    if at >= n or ptr_byte_at(p, at) != 123 { return (0, 0) }
+    loop {
+        at = free_space(p, at + 1, n)
+        if at >= n or ptr_byte_at(p, at) != 34 { return (0, 0) }
+        let key = at + 1
+        let quote = free_value(p, at, n)
+        if quote < 0 { return (0, 0) }
+        at = free_space(p, quote, n)
+        if at >= n or ptr_byte_at(p, at) != 58 { return (0, 0) }
+        at = free_space(p, at + 1, n)
+        let end = free_value(p, at, n)
+        if end < 0 { return (0, 0) }
+        if free_is(p + key, quote - 1 - key, name) { return (at, end) }
+        at = free_space(p, end, n)
+        if at >= n or ptr_byte_at(p, at) != 44 { return (0, 0) }
+    }
+    return (0, 0)
+}
+
+@capabilities(all)
+fn free_json_port(d: i64, node: i64) -> i64 {
+    let s = json_text(d, node)
+    return if s == "" { json_int(d, node, 0) } else { free_number(win_ptr(s), len(s)) }
+}
+
+// The ports of one way of carrying, the ones in `first` before the others.
+@capabilities(all)
+fn free_ports(row: i64, d: i64, ports: i64, tcp: i64, first: [i64]) {
+    let mut n = json_count(d, ports)
+    if n > 16 { n = 16 }
+    for want in first {
+        for i in 0..n {
+            if free_json_port(d, json_at(d, ports, i)) == want { free_way(row, want, tcp) }
+        }
+    }
+    for i in 0..n { free_way(row, free_json_port(d, json_at(d, ports, i)), tcp) }
+}
+
+@capabilities(all)
+fn free_speaks(d: i64, t: i64, name: str) -> bool {
+    let list = json_get(d, t, "protocols")
+    let mut i = 0
+    while i < json_count(d, list) and i < 16 {
+        if json_text(d, json_at(d, list, i)) == name { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// One gateway into an empty row. False: not one we can use.
+@capabilities(all)
+fn free_gateway(row: i64, d: i64, places: i64) -> bool {
+    let address = free_address(json_text(d, json_get(d, 0, "ip_address")))
+    let place = json_get(places, 0, json_text(d, json_get(d, 0, "location")))
+    let country = free_allowed(json_text(places, json_get(places, place, "country_code")))
+    if address < 0 or country == 0 { return false }
+    let ways = json_get(d, json_get(d, 0, "capabilities"), "transport")
+    // UDP on any of them comes before TCP
+    for tcp in 0..2 {
+        let mut i = 0
+        while i < json_count(d, ways) and i < 16 {
+            let t = json_at(d, ways, i)
+            i = i + 1
+            if json_text(d, json_get(d, t, "type")) != "openvpn" { continue }
+            let ports = json_get(d, t, "ports")
+            if tcp == 0 and free_speaks(d, t, "udp") { free_ports(row, d, ports, 0, [1194, 53, 80]) }
+            if tcp == 1 and free_speaks(d, t, "tcp") { free_ports(row, d, ports, 1, [1194, 80, 53]) }
+        }
+    }
+    if read_i64(row + 152) == 0 { return false }
+    write_i64(row + 16, 1)
+    write_i64(row + 24, address * 131072)
+    write_i64(row + 32, address)
+    write_i64(row + 40, country)
+    write_i64(row + 72, -1)
+    write_i64(row + 80, -1)
+    write_i64(row + 88, -1)
+    text_put(row + 240, 56, free_clean(json_text(places, json_get(places, place, "name")), 40))
+    return true
+}
+
+@capabilities(all)
+fn free_read_gateways(p: i64, n: i64) -> FreeList {
+    let rows = free_rows_new()
+    let mut texts: [str] = []
+    let mut count = 0
+    let (a1, z1) = free_member(p, n, "locations")
+    let (a2, z2) = free_member(p, n, "openvpn_configuration")
+    let (at0, end) = free_member(p, n, "gateways")
+    let places = json_read_at(p + a1, z1 - a1)
+    let options = json_read_at(p + a2, z2 - a2)
+    let cipher = free_option("cipher", json_text(options, json_get(options, 0, "cipher")))
+    let ciphers = free_option("data-ciphers", json_text(options, json_get(options, 0, "data-ciphers")))
+    let auth = free_option("auth", json_text(options, json_get(options, 0, "auth")))
+    let lines = (if cipher == "" { "cipher AES-256-GCM\n" } else { cipher }) + (if ciphers == "" { "data-ciphers AES-256-GCM\n" } else { ciphers }) + (if auth == "" { "auth SHA512\n" } else { auth })
+    push(texts, lines)
+    let mut at = at0
+    let mut more = places != 0 and end > at0 and ptr_byte_at(p, at0) == 91
+    while more and count < FREE_MOST {
+        at = free_space(p, at + 1, end)
+        let stop = free_value(p, at, end)
+        if stop <= at { break }
+        let d = json_read_at(p + at, stop - at)
+        if d != 0 {
+            let row = rows + count * FREE_ROW
+            if free_gateway(row, d, places) { count = count + 1 } else { mem_zero(row, FREE_ROW) }
+        }
+        json_done(d)
+        at = free_space(p, stop, end)
+        more = at < end and ptr_byte_at(p, at) == 44
+    }
+    json_done(places)
+    json_done(options)
+    return FreeList { rows: rows, count: count, texts: texts }
+}
+
+// --- the volunteers' list (CSV with an .ovpn file in each row) ---------------
+
+// Where the line that starts at `at` ends (its line feed, or n).
+@capabilities(all)
+fn free_line(p: i64, at: i64, n: i64) -> i64 {
+    let mut i = at
+    while i < n and ptr_byte_at(p, i) != 10 { i = i + 1 }
+    return i
+}
+
+// The k-th word of the text from a to z: (0, 0) when there are not so many.
+@capabilities(all)
+fn free_word(p: i64, a: i64, z: i64, k: i64) -> (i64, i64) {
+    let mut at = a
+    let mut left = k
+    loop {
+        at = free_space(p, at, z)
+        if at >= z { return (0, 0) }
+        let from = at
+        while at < z and ptr_byte_at(p, at) > 32 { at = at + 1 }
+        if left == 0 { return (from, at) }
+        // a control character is no part of a word and no space either
+        if free_space(p, at, z) == at { return (0, 0) }
+        left = left - 1
+    }
+    return (0, 0)
+}
+
+// Printable ASCII, at most 200 bytes, else "".
+@capabilities(all)
+fn free_ascii(p: i64, n: i64) -> str {
+    if n < 1 or n > 200 { return "" }
+    let mut i = 0
+    while i < n {
+        let c = ptr_byte_at(p, i)
+        if c < 32 or c > 126 { return "" }
+        i = i + 1
+    }
+    return buf_to_str(p, n)
+}
+
+struct FreeConf {
+    good: bool,
+    address: i64,     // -1: the file names the server, 0 or more: its address
+    port: i64,
+    tcp: i64,
+    lines: str,
+    ca: str,
+    cert: str,
+    key: str
+}
+
+// The few lines of an .ovpn file that we know. The others (up, plugin, config,
+// script-security and whatever else) are passed over and never reach anybody. A file
+// that needs something we do not hand on is not good.
+@capabilities(all)
+fn free_conf(p: i64, n: i64) -> FreeConf {
+    let mut c = FreeConf { good: true, address: -1, port: 0, tcp: 0, lines: "", ca: "", cert: "", key: "" }
+    let mut ciphers = ""
+    let mut auth = ""
+    let mut at = 0
+    while at < n and c.good {
+        let end = free_line(p, at, n)
+        let line = at
+        at = end + 1
+        let (a, z) = free_word(p, line, end, 0)
+        if z == 0 { continue }
+        let first = ptr_byte_at(p, a)
+        if first == 35 or first == 59 { continue }
+        if first == 60 {
+            let ca = free_is(p + a, z - a, "<ca>")
+            let cert = free_is(p + a, z - a, "<cert>")
+            let key = free_is(p + a, z - a, "<key>")
+            let stop = if ca { free_find(p, at, n, "</ca>") } elif cert { free_find(p, at, n, "</cert>") } elif key { free_find(p, at, n, "</key>") } else { -1 }
+            if stop < 0 {
+                c.good = false
+                break
+            }
+            if ca { c.ca = free_pem(p + at, stop - at, false, 8) }
+            if cert { c.cert = free_pem(p + at, stop - at, false, 4) }
+            if key { c.key = free_pem(p + at, stop - at, true, 1) }
+            at = free_line(p, stop, n) + 1
+            continue
+        }
+        let word = free_ascii(p + a, z - a)
+        let (b, y) = free_word(p, line, end, 1)
+        let value = free_ascii(p + b, y - b)
+        if word == "dev" {
+            if not starts_with(value, "tun") { c.good = false }
+        } elif word == "proto" {
+            if starts_with(value, "tcp") { c.tcp = 1 } elif not starts_with(value, "udp") { c.good = false }
+        } elif word == "remote" {
+            // only the first one
+            if c.port == 0 {
+                let (d, x) = free_word(p, line, end, 2)
+                c.port = free_number(p + d, x - d)
+                c.address = free_address(value)
+                let mark = mem_new(16)
+                if c.port < 1 or c.port > 65535 or value == "" or (c.address < 0 and addr_read(value, mark)) { c.good = false }
+                free_bytes(mark, 16)
+            }
+        } elif word == "cipher" {
+            c.lines = free_option(word, value)
+            if c.lines == "" { c.good = false }
+        } elif word == "data-ciphers" {
+            ciphers = free_option(word, value)
+        } elif word == "auth" {
+            auth = free_option(word, value)
+            if auth == "" { c.good = false }
+        } elif word != "" and contains(" tls-auth tls-crypt tls-crypt-v2 secret comp-lzo compress fragment http-proxy socks-proxy ", " " + word + " ") {
+            c.good = false
+        }
+    }
+    c.lines = c.lines + ciphers + auth
+    if c.port == 0 or c.lines == "" or c.ca == "" or (c.cert == "") != (c.key == "") { c.good = false }
+    return c
+}
+
+// The k-th cell of a line of the list: (from, to), to -1 when there are not so many.
+@capabilities(all)
+fn free_cell(p: i64, a: i64, z: i64, k: i64) -> (i64, i64) {
+    let mut at = a
+    let mut left = k
+    while left > 0 {
+        while at < z and ptr_byte_at(p, at) != 44 { at = at + 1 }
+        if at >= z { return (0, -1) }
+        at = at + 1
+        left = left - 1
+    }
+    let from = at
+    while at < z and ptr_byte_at(p, at) != 44 { at = at + 1 }
+    return (from, at)
+}
+
+// Which column has this name in the line of the names, -1 none.
+@capabilities(all)
+fn free_column(p: i64, a: i64, z: i64, name: str) -> i64 {
+    let mut k = 0
+    while k < 64 {
+        let (from, to) = free_cell(p, a, z, k)
+        if to < 0 { return -1 }
+        if free_is(p + from, to - from, name) { return k }
+        k = k + 1
+    }
+    return -1
+}
+
+// The text of a cell, "" when it is not plain.
+@capabilities(all)
+fn free_cell_text(p: i64, a: i64, z: i64, k: i64) -> str {
+    let (from, to) = free_cell(p, a, z, k)
+    return if to < from { "" } else { free_ascii(p + from, to - from) }
+}
+
+// The university's own relays call themselves "Academic Use Only" and are in the
+// network of the project (219.100.37.0/24). The words alone could be anybody's.
+@capabilities(all)
+fn free_kind(address: i64, says: bool) -> i64 {
+    return if says and ((address >> 8) == 219 * 65536 + 100 * 256 + 37 or (address >> 24) == 127) { 3 } else { 2 }
+}
+
+@capabilities(all)
+fn free_read_relays(p: i64, n: i64) -> FreeList {
+    let rows = free_rows_new()
+    let mut texts: [str] = []
+    let mut count = 0
+    let file = alloc(65536)
+    let (mut c_ip, mut c_speed, mut c_country) = (-1, -1, -1)
+    let (mut c_sessions, mut c_operator, mut c_file) = (-1, -1, -1)
+    let mut at = 0
+    while at < n and count < FREE_MOST {
+        let a = at
+        let feed = free_line(p, at, n)
+        at = feed + 1
+        let z = if feed > a and ptr_byte_at(p, feed - 1) == 13 { feed - 1 } else { feed }
+        if z == a or ptr_byte_at(p, a) == 42 { continue }
+        if ptr_byte_at(p, a) == 35 {
+            c_ip = free_column(p, a + 1, z, "IP")
+            c_speed = free_column(p, a + 1, z, "Speed")
+            c_country = free_column(p, a + 1, z, "CountryShort")
+            c_sessions = free_column(p, a + 1, z, "NumVpnSessions")
+            c_operator = free_column(p, a + 1, z, "Operator")
+            c_file = free_column(p, a + 1, z, "OpenVPN_ConfigData_Base64")
+            continue
+        }
+        if c_ip < 0 or c_country < 0 or c_file < 0 { continue }
+        let address = free_address(free_cell_text(p, a, z, c_ip))
+        let country = free_allowed(free_cell_text(p, a, z, c_country))
+        let (f0, f1) = free_cell(p, a, z, c_file)
+        // the file is the last cell; a longer one is not a file
+        if address < 0 or country == 0 or f1 != z or f1 - f0 < 100 or f1 - f0 > 87380 { continue }
+        let m = kryos_base64_decode(p + f0, f1 - f0, file, 65536, 0)
+        if m < 1 { continue }
+        let c = free_conf(file, m)
+        // a file that sends us somewhere else than the list says is not this relay's
+        if not c.good or (c.address >= 0 and c.address != address) { continue }
+        let row = rows + count * FREE_ROW
+        let lines = free_place_of(texts, c.lines)
+        let ca = free_place_of(texts, c.ca)
+        let cert = free_place_of(texts, c.cert)
+        let key = free_place_of(texts, c.key)
+        if lines < 0 or ca < 0 or cert < 0 or key < 0 { continue }
+        let operator = if c_operator < 0 { "" } else { free_cell_text(p, a, z, c_operator) }
+        let speed = if c_speed < 0 { 0 } else { free_cell_number(p, a, z, c_speed) / 1000000 }
+        write_i64(row + 16, free_kind(address, contains(operator, "Academic Use Only")))
+        write_i64(row + 24, address * 131072 + c.port * 2 + c.tcp)
+        write_i64(row + 32, address)
+        write_i64(row + 40, country)
+        write_i64(row + 48, speed)
+        write_i64(row + 56, if c_sessions < 0 { 0 } else { free_cell_number(p, a, z, c_sessions) })
+        write_i64(row + 64, lines)
+        write_i64(row + 72, ca)
+        write_i64(row + 80, cert)
+        write_i64(row + 88, key)
+        free_way(row, c.port, c.tcp)
+        count = count + 1
+    }
+    free_bytes(file, 65536)
+    return FreeList { rows: rows, count: count, texts: texts }
+}
+
+@capabilities(all)
+fn free_cell_number(p: i64, a: i64, z: i64, k: i64) -> i64 {
+    let (from, to) = free_cell(p, a, z, k)
+    let v = free_number(p + from, to - from)
+    return if v < 0 { 0 } else { v }
+}
+
+// --- the tables --------------------------------------------------------------
+//
+// From here on "locked" in a comment means: the caller holds the lock.
+
+@capabilities(all)
+fn free_at_row(i: i64) -> i64 { return FREE + FREE_AT + i * FREE_ROW }
+
+// The row of a ticket, 0 when it is not known any more. Locked.
+@capabilities(all)
+fn free_row(i: i64) -> i64 {
+    if i < 1 { return 0 }
+    let row = free_at_row(i % FREE_ROWS)
+    return if read_i64(row) != 0 and read_i64(row + 8) == i { row } else { 0 }
+}
+
+// A text by its place, "" for -1. Locked.
+@capabilities(all)
+fn free_said(place: i64) -> str {
+    if place < 0 { return "" }
+    let at = FREE + 2432 + place * 16
+    let n = read_i64(at + 8)
+    return if n > 0 { buf_to_str(read_i64(at), n) } else { "" }
+}
+
+
+// Keeps a text and returns its place; the same text only once. -1: no room, or no text. Locked.
+@capabilities(all)
+fn free_keep(text: str, volunteers: bool) -> i64 {
+    let n = len(text)
+    if n < 1 { return -1 }
+    let p = str_to_ptr(text)
+    let base = FREE + 2432
+    let mut empty = -1
+    let mut total = 0
+    let mut i = if volunteers { 0 } else { FREE_THEIRS }
+    let end = if volunteers { FREE_THEIRS } else { FREE_TEXTS }
+    while i < end {
+        let have = read_i64(base + i * 16 + 8)
+        total = total + have
+        if have == n and mem_same(read_i64(base + i * 16), p, n) { return i }
+        if have == 0 and empty < 0 { empty = i }
+        i = i + 1
+    }
+    // 256 KB in all: the file must stay under 1 MB
+    if empty < 0 or total + n > 131072 { return -1 }
+    let b = alloc(n)
+    kryos_mem_copy(b, p, n)
+    write_i64(base + empty * 16, b)
+    write_i64(base + empty * 16 + 8, n)
+    return empty
+}
+
+// Gives back the texts that no row and no pass uses. Locked.
+@capabilities(all)
+fn free_sweep() {
+    let used = mem_new(FREE_TEXTS)
+    let mut i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        if read_i64(row) != 0 {
+            let mut k = 64
+            while k <= 88 {
+                let place = read_i64(row + k)
+                if place >= 0 { ptr_set_byte(used, place, 1) }
+                k = k + 8
+            }
+        }
+        i = i + 1
+    }
+    i = 32
+    while i <= 48 {
+        let place = read_i64(FREE + i)
+        if place >= 0 { ptr_set_byte(used, place, 1) }
+        i = i + 8
+    }
+    i = 0
+    while i < FREE_TEXTS {
+        let at = FREE + 2432 + i * 16
+        let n = read_i64(at + 8)
+        if n > 0 and ptr_byte_at(used, i) == 0 {
+            kryos_mem_zero(read_i64(at), n)
+            free_bytes(read_i64(at), n)
+            write_i64(at, 0)
+            write_i64(at + 8, 0)
+        }
+        i = i + 1
+    }
+    free_bytes(used, FREE_TEXTS)
+}
+
+// Puts a list in the place of the one before, Riseup's or the volunteers'. A server
+// that is in both keeps its ticket and what we know about it. One that is gone can
+// still be asked about by its ticket until its row is needed.
+@capabilities(all)
+fn free_put(volunteers: bool, list: FreeList, made: i64) {
+    let l = read_i64(FREE)
+    let count = len(list.texts)
+    lock_take(l)
+    let mut i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        if read_i64(row) == 1 and (read_i64(row + 16) != 1) == volunteers { write_i64(row, 2) }
+        i = i + 1
+    }
+    let places = alloc(count * 8 + 8)
+    for turn in 0..2 {
+        let mut full = false
+        i = 0
+        while i < count {
+            write_i64(places + i * 8, free_keep(list.texts[i], volunteers))
+            if read_i64(places + i * 8) < 0 and list.texts[i] != "" { full = true }
+            i = i + 1
+        }
+        if turn == 1 or not full { break }
+        // no room: servers that are only remembered have to go
+        i = 0
+        while i < FREE_ROWS {
+            if read_i64(free_at_row(i)) == 2 { write_i64(free_at_row(i), 0) }
+            i = i + 1
+        }
+        free_sweep()
+    }
+    let mut k = 0
+    while k < list.count {
+        let from = list.rows + k * FREE_ROW
+        k = k + 1
+        let mut whole = true
+        i = 64
+        while i <= 88 {
+            let t = read_i64(from + i)
+            // no text at all is fine (a relay without a client certificate), one that found no room is not
+            if t >= 0 {
+                write_i64(from + i, read_i64(places + t * 8))
+                if read_i64(places + t * 8) < 0 and list.texts[t] != "" { whole = false }
+            }
+            i = i + 8
+        }
+        if not whole { continue }
+        let row = free_seat(read_i64(from + 24), read_i64(from + 16) != 1)
+        // kind to key, then the ways in and the city
+        kryos_mem_copy(row + 16, from + 16, 80)
+        kryos_mem_copy(row + 152, from + 152, 72)
+        kryos_mem_copy(row + 232, from + 232, FREE_ROW - 232)
+        write_i64(row, 1)
+        // from the file: the clock of this start is another one
+        let left = read_i64(from + 224) - time_now()
+        if left > 0 {
+            write_i64(row + 224, read_i64(from + 224))
+            write_i64(row + 128, mem_ms() + left * 1000)
+        }
+    }
+    free_bytes(places, count * 8 + 8)
+    free_sweep()
+    write_i64(FREE + 128 + (if volunteers { 96 } else { 0 }), made)
+    lock_give(l)
+}
+
+// The row of this server, or a fresh one with a new ticket: an empty one, else the
+// one that was given up and has not been picked for the longest time. Locked.
+@capabilities(all)
+fn free_seat(server: i64, volunteers: bool) -> i64 {
+    let mut best = 0
+    let mut old = 0
+    let mut i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        let state = read_i64(row)
+        if state != 0 and read_i64(row + 24) == server and (read_i64(row + 16) != 1) == volunteers { return row }
+        if state != 1 {
+            let used = if state == 0 { -1 } else { read_i64(row + 136) }
+            if best == 0 or used < old {
+                best = row
+                old = used
+            }
+        }
+        i = i + 1
+    }
+    // never none: a list has 256 at most, and there are 1,024 rows
+    let n = read_i64(FREE + 16) + 1
+    write_i64(FREE + 16, n)
+    mem_zero(best, FREE_ROW)
+    write_i64(best + 8, n * FREE_ROWS + (best - free_at_row(0)) / FREE_ROW)
+    write_i64(best + 96, -1)
+    return best
+}
+
+// Riseup's certificate and key. False when they are of no use.
+@capabilities(all)
+fn free_put_pass(cert: str, key: str, made: i64) -> bool {
+    if cert == "" or key == "" { return false }
+    let ends = free_ends(cert)
+    if ends <= time_now() { return false }
+    let l = read_i64(FREE)
+    lock_take(l)
+    let a = free_keep(cert, false)
+    let b = free_keep(key, false)
+    let good = a >= 0 and b >= 0
+    if good {
+        write_i64(FREE + 32, a)
+        write_i64(FREE + 40, b)
+        write_i64(FREE + 56, ends)
+        write_i64(FREE + 160, made)
+    }
+    free_sweep()
+    lock_give(l)
+    return good
+}
+
+@capabilities(all)
+fn free_put_ca(ca: str, made: i64) -> bool {
+    if ca == "" { return false }
+    let l = read_i64(FREE)
+    lock_take(l)
+    let a = free_keep(ca, false)
+    if a >= 0 {
+        write_i64(FREE + 48, a)
+        write_i64(FREE + 192, made)
+    }
+    free_sweep()
+    lock_give(l)
+    return a >= 0
+}
+
+// --- the file ----------------------------------------------------------------
+//
+// One object to a line, because json_read takes 64 KB and 1,024 values at once. Keys
+// are kept as Windows protects them.
+
+@capabilities(all)
+fn free_save() {
+    let dir = free_folder(256)
+    if dir == "" { return }
+    let l = read_i64(FREE)
+    let s = read_i64(FREE + 8)
+    lock_take(s)
+    let w = json_new()
+    json_obj(w)
+    json_knum(w, "knet_free", 1)
+    json_key(w, "lines")
+    json_arr(w)
+    lock_take(l)
+    json_obj(w)
+    json_kstr(w, "is", "times")
+    json_knum(w, "gateways", read_i64(FREE + 128))
+    json_knum(w, "pass", read_i64(FREE + 160))
+    json_knum(w, "ca", read_i64(FREE + 192))
+    json_knum(w, "relays", read_i64(FREE + 224))
+    json_knum(w, "pass_cert", read_i64(FREE + 32))
+    json_knum(w, "pass_key", read_i64(FREE + 40))
+    json_knum(w, "pass_ca", read_i64(FREE + 48))
+    json_obj_end(w)
+    let mut i = 0
+    while i < FREE_TEXTS {
+        let t = free_said(i)
+        if t != "" {
+            json_byte(w, 10)
+            json_obj(w)
+            json_kstr(w, "is", "text")
+            json_knum(w, "n", i)
+            if contains(t, "PRIVATE KEY") { json_kstr(w, "hidden", win_protect(t)) } else { json_kstr(w, "text", t) }
+            json_obj_end(w)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        i = i + 1
+        if read_i64(row) != 1 { continue }
+        json_byte(w, 10)
+        json_obj(w)
+        json_kstr(w, "is", "server")
+        json_knum(w, "kind", read_i64(row + 16))
+        json_kstr(w, "address", free_address_text(read_i64(row + 32)))
+        json_kstr(w, "country", free_letters(read_i64(row + 40)))
+        json_kstr(w, "city", text_get(row + 240))
+        json_knum(w, "speed", read_i64(row + 48))
+        json_knum(w, "sessions", read_i64(row + 56))
+        json_key(w, "ways")
+        json_arr(w)
+        for k in 0..read_i64(row + 152) { json_num(w, read_i64(row + 160 + k * 8)) }
+        json_arr_end(w)
+        json_key(w, "texts")
+        json_arr(w)
+        for k in 0..4 { json_num(w, read_i64(row + 64 + k * 8)) }
+        json_arr_end(w)
+        if read_i64(row + 224) > time_now() { json_knum(w, "mute", read_i64(row + 224)) }
+        json_obj_end(w)
+    }
+    lock_give(l)
+    json_byte(w, 10)
+    json_obj(w)
+    json_kstr(w, "is", "end")
+    json_obj_end(w)
+    json_arr_end(w)
+    json_obj_end(w)
+    // a list that cannot be saved is asked for again next time
+    cfg_write_file(dir + "\\free.json", json_take(w))
+    lock_give(s)
+}
+
+@capabilities(all)
+fn free_address_text(v: i64) -> str {
+    let a = mem_new(16)
+    free_address_put(v, a)
+    let s = addr_text(a)
+    free_bytes(a, 16)
+    return s
+}
+
+@capabilities(all)
+fn free_folder(at: i64) -> str {
+    let l = read_i64(FREE)
+    lock_take(l)
+    let s = text_get(FREE + at)
+    lock_give(l)
+    return s
+}
+
+// A server from the file into an empty row. It is judged like one from outside.
+@capabilities(all)
+fn free_read_server(row: i64, d: i64, texts: [str]) -> bool {
+    let kind = json_int(d, json_get(d, 0, "kind"), 0)
+    let address = free_address(json_text(d, json_get(d, 0, "address")))
+    let country = free_allowed(json_text(d, json_get(d, 0, "country")))
+    if kind < 1 or kind > 3 or address < 0 or country == 0 { return false }
+    let ways = json_get(d, 0, "ways")
+    let places = json_get(d, 0, "texts")
+    for i in 0..json_count(d, ways) {
+        let v = json_int(d, json_at(d, ways, i), 0)
+        if v > 1 { free_way(row, v / 2, v % 2) }
+    }
+    if read_i64(row + 152) == 0 or json_count(d, places) != 4 { return false }
+    for i in 0..4 {
+        let t = json_int(d, json_at(d, places, i), -2)
+        // the lines are always there, the authority of a relay too
+        let must = i == 0 or (i == 1 and kind != 1)
+        if t < -1 or t >= FREE_TEXTS or (t < 0 and must) { return false }
+        if t >= 0 {
+            if texts[t] == "" { return false }
+        }
+        write_i64(row + 64 + i * 8, t)
+    }
+    write_i64(row + 16, if kind == 1 { 1 } else { free_kind(address, kind == 3) })
+    write_i64(row + 24, address * 131072 + (if kind == 1 { 0 } else { read_i64(row + 160) }))
+    write_i64(row + 32, address)
+    write_i64(row + 40, country)
+    let speed = json_int(d, json_get(d, 0, "speed"), 0)
+    let sessions = json_int(d, json_get(d, 0, "sessions"), 0)
+    write_i64(row + 48, if speed < 0 { 0 } else { speed })
+    write_i64(row + 56, if sessions < 0 { 0 } else { sessions })
+    let mute = json_int(d, json_get(d, 0, "mute"), 0)
+    // never longer than we would have written
+    if mute <= time_now() + FREE_MUTE { write_i64(row + 224, mute) }
+    text_put(row + 240, 56, free_clean(json_text(d, json_get(d, 0, "city")), 40))
+    return true
+}
+
+// A text from the file: one that we could have written, else "".
+@capabilities(all)
+fn free_read_text(d: i64) -> str {
+    let hidden = json_text(d, json_get(d, 0, "hidden"))
+    let t = if hidden == "" { json_text(d, json_get(d, 0, "text")) } else { win_unprotect(hidden) }
+    if len(t) > 16384 { return "" }
+    if hidden != "" { return free_pem(win_ptr(t), len(t), true, 1) }
+    if starts_with(t, "-----BEGIN ") { return free_pem(win_ptr(t), len(t), false, 8) }
+    let mut lines = ""
+    for line in split(t, "\n") {
+        let words = split(line, " ")
+        if len(words) == 2 {
+            if words[0] == "cipher" or words[0] == "data-ciphers" or words[0] == "auth" { lines = lines + free_option(words[0], words[1]) }
+        }
+    }
+    return lines
+}
+
+// Takes what the file says. False, and nothing taken, when it is not whole.
+@capabilities(all)
+fn free_read_file(content: str) -> bool {
+    let n = len(content)
+    let p = str_to_ptr(content)
+    let head = "{{\"knet_free\":1,\"lines\":["
+    if not starts_with(content, head) { return false }
+    let mut texts: [str] = []
+    for i in 0..FREE_TEXTS { push(texts, "") }
+    let first = free_rows_new()
+    let second = free_rows_new()
+    let mut gateways = 0
+    let mut relays = 0
+    let times = mem_new(64)
+    let mut good = true
+    let mut ended = false
+    // the first line has the head in front of its object
+    let mut at = len(head)
+    while good and at < n {
+        let end = free_line(p, at, n)
+        let from = if ptr_byte_at(p, at) == 44 { at + 1 } else { at }
+        at = end + 1
+        if ended {
+            good = false
+            break
+        }
+        // the last line closes the whole
+        let whole = if end == n and end - from > 2 { end - 2 } else { end }
+        let d = json_read_at(p + from, whole - from)
+        let is = json_text(d, json_get(d, 0, "is"))
+        if is == "times" {
+            let now = time_now()
+            for i in 0..7 {
+                let v = json_int(d, json_get(d, 0, ["gateways", "pass", "ca", "relays", "pass_cert", "pass_key", "pass_ca"][i]), if i < 4 { 0 } else { -1 })
+                // a time that cannot be (the clock was wrong): a list that is due
+                write_i64(times + i * 8, if i < 4 and (v < 0 or v > now + 3600) { now - 43201 } else { v })
+            }
+        } elif is == "text" {
+            let k = json_int(d, json_get(d, 0, "n"), -1)
+            if k >= 0 and k < FREE_TEXTS { texts[k] = free_read_text(d) }
+        } elif is == "server" {
+            let own = json_int(d, json_get(d, 0, "kind"), 0) == 1
+            let k = if own { gateways } else { relays }
+            if k < FREE_MOST {
+                let row = (if own { first } else { second }) + k * FREE_ROW
+                if not free_read_server(row, d, texts) {
+                    mem_zero(row, FREE_ROW)
+                } elif own {
+                    gateways = gateways + 1
+                } else {
+                    relays = relays + 1
+                }
+            }
+        } elif is == "end" {
+            ended = true
+        } else {
+            good = false
+        }
+        json_done(d)
+    }
+    good = good and ended
+    if good {
+        if gateways > 0 { free_put(false, FreeList { rows: first, count: gateways, texts: texts }, read_i64(times)) }
+        if relays > 0 { free_put(true, FreeList { rows: second, count: relays, texts: texts }, read_i64(times + 24)) }
+        free_put_pass(free_nth(texts, read_i64(times + 32)), free_nth(texts, read_i64(times + 40)), read_i64(times + 8))
+        free_put_ca(free_nth(texts, read_i64(times + 48)), read_i64(times + 16))
+    }
+    free_bytes(times, 64)
+    free_rows_free(first)
+    free_rows_free(second)
+    return good
+}
+
+@capabilities(all)
+fn free_nth(texts: [str], i: i64) -> str { return if i < 0 or i >= len(texts) { "" } else { texts[i] } }
+
+// --- asking for the lists ----------------------------------------------------
+
+// The connection for one https request, past the knet adapter: Windows would ask the
+// tunnel for the name while knet carries the PC. As web_tls.
+@capabilities(all)
+fn free_dial(host: str, until: i64) -> i64 {
+    let list = mem_new(16 * 8)
+    let src = mem_new(16)
+    let count = if around_luid() != 0 { around_resolve(host, list, 8) } else { web_resolve(host, list, 8) }
+    let mut fd = -1
+    // IPv4 first: it works nearly everywhere
+    for v6 in 0..2 {
+        let mut i = 0
+        while i < count and fd <= 0 and web_left(until) > 0 {
+            let a = list + i * 16
+            i = i + 1
+            if addr_is4(a) == (v6 == 1) or not addr_public(a) or not around_source(a, src) { continue }
+            let left = web_left(until)
+            fd = kryos_tcp_connect_addr(a, 443, src, if left > 5000 { 5000 } else { left })
+        }
+    }
+    free_bytes(list, 16 * 8)
+    free_bytes(src, 16)
+    if fd > 0 { return web_wrap(fd, host, until) }
+    return if fd == -2 or web_left(until) == 0 { -2 } else { -1 }
+}
+
+// The body of one https answer: (HTTP status, bytes), or as web_get.
+@capabilities(all)
+fn free_get(host: str, path: str, limit_ms: i64, out: i64, room: i64) -> (i64, i64) {
+    let until = mem_ms() + limit_ms
+    let fd = free_dial(host, until)
+    if fd <= 0 { return (fd, 0) }
+    if not web_ask(2, fd, "GET", host, path, -1, about_agent()) {
+        web_close(2, fd)
+        return (-1, 0)
+    }
+    let (status, n) = web_answer(2, fd, until, out, room)
+    web_close(2, fd)
+    return (status, n)
+}
+
+// The same through Windows (WinHTTP), for a server that speaks only kinds of TLS 1.2
+// our own TLS does not know. Windows checks the certificate and the name in it. No
+// proxy, no cookies, no other address than the one that was asked for. While knet
+// carries the PC this goes through the tunnel.
+@capabilities(all)
+fn free_get_windows(host: str, port: i64, path: str, limit_ms: i64, out: i64, room: i64) -> (i64, i64) {
+    let dll = "winhttp.dll"
+    if net_fn(dll, "WinHttpOpen") == 0 or not free_online() { return (-1, 0) }
+    let until = mem_ms() + limit_ms
+    let each = if limit_ms > 15000 { 15000 } else { limit_ms }
+    let nums = mem_new(16)
+    let agent = win_wide(about_agent())
+    let name = win_wide(host)
+    let verb = win_wide("GET")
+    let file = win_wide(path)
+    let session = net_call(dll, "WinHttpOpen", [agent, 1, 0, 0, 0])
+    net_call(dll, "WinHttpSetTimeouts", [session, each, each, each, each])
+    let line = net_call(dll, "WinHttpConnect", [session, name, port, 0])
+    // 0x800000: https
+    let ask = net_call(dll, "WinHttpOpenRequest", [line, verb, file, 0, 0, 0, 8388608])
+    // off: cookies, redirects, logging in, keeping the connection for two more minutes
+    write_i64(nums, 15)
+    let mut ok = win_u32(net_call(dll, "WinHttpSetOption", [ask, 63, nums, 4])) != 0
+    ok = ok and win_u32(net_call(dll, "WinHttpSendRequest", [ask, 0, 0, 0, 0, 0, 0])) != 0
+    ok = ok and win_u32(net_call(dll, "WinHttpReceiveResponse", [ask, 0])) != 0
+    let mut status = -1
+    let mut n = 0
+    if ok {
+        // the status as a number
+        write_i64(nums, 0)
+        write_i64(nums + 8, 4)
+        net_call(dll, "WinHttpQueryHeaders", [ask, 536870931, 0, nums, nums + 8, 0])
+        status = read_i64(nums) & 4294967295
+    }
+    while ok and status == 200 {
+        write_i64(nums, 0)
+        ok = win_u32(net_call(dll, "WinHttpQueryDataAvailable", [ask, nums])) != 0
+        let some = read_i64(nums) & 4294967295
+        if not ok or some == 0 { break }
+        if n + some > room { status = -4 }
+        // it was reached and did not finish in time: no usable answer
+        if mem_ms() >= until { status = -4 }
+        if status != 200 { break }
+        write_i64(nums, 0)
+        ok = win_u32(net_call(dll, "WinHttpReadData", [ask, out + n, some, nums])) != 0
+        n = n + (read_i64(nums) & 4294967295)
+    }
+    if not ok {
+        let why = win_error()
+        // once it has begun to answer it was reached: what breaks after that is no usable answer
+        status = if status == 200 { -4 } elif why == 12175 { -3 } elif why == 12002 { -2 } else { -1 }
+    }
+    for h in [ask, line, session] { net_call(dll, "WinHttpCloseHandle", [h]) }
+    for w in [agent, name, verb, file] { win_wfree(w) }
+    free_bytes(nums, 16)
+    return (status, if status == 200 { n } else { 0 })
+}
+
+// The bytes of a file, -1 when it cannot be read or does not fit.
+@capabilities(all)
+fn free_read(path: str, out: i64, room: i64) -> i64 {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 { return -1 }
+    let mut n = 0
+    while n < room {
+        let got = kryos_file_read(fd, out + n, room - n)
+        if got <= 0 { break }
+        n = n + got
+    }
+    kryos_file_close(fd)
+    return if n >= room { -1 } else { n }
+}
+
+// 0 Riseup's gateways, 1 a certificate with key, 2 Riseup's authority, 3 the volunteers' relays.
+@capabilities(all)
+fn free_ask(what: i64, out: i64, room: i64) -> (i64, i64) {
+    if read_i64(FREE + 24) == 1 {
+        let path = free_folder(1344) + "\\" + ["eip-service.json", "cert", "ca.crt", "vpngate.csv"][what]
+        // <name>.ms: how long this answer takes
+        let k = free_read(path + ".ms", out, room)
+        let ms = if k < 1 { 0 } else { free_number(out, k) }
+        if ms > 0 { sleep(if ms > 60000 { 60000 } else { ms }) }
+        let n = free_read(path, out, room)
+        return if n < 0 { (-1, 0) } else { (200, n) }
+    }
+    if what == 0 { return free_get("api.black.riseup.net", "/3/config/eip-service.json", 20000, out, room) }
+    if what == 1 { return free_get("api.black.riseup.net", "/3/cert", 20000, out, room) }
+    if what == 2 { return free_get("black.riseup.net", "/ca.crt", 20000, out, room) }
+    return free_get_windows("www.vpngate.net", 443, "/api/iphone/", 60000, out, room)
+}
+
+// Takes one answer into the tables. False: there is nothing in it for us.
+@capabilities(all)
+fn free_take(what: i64, p: i64, n: i64) -> bool {
+    let now = time_now()
+    if what == 1 { return free_put_pass(free_pem(p, n, false, 4), free_pem(p, n, true, 1), now) }
+    if what == 2 { return free_put_ca(free_pem(p, n, false, 8), now) }
+    let list = if what == 0 { free_read_gateways(p, n) } else { free_read_relays(p, n) }
+    let good = list.count > 0
+    if good { free_put(what == 3, list, now) }
+    free_rows_free(list.rows)
+    return good
+}
+
+@capabilities(all)
+fn free_run(what: i64) {
+    let room = [262144, 32768, 32768, 6291456][what]
+    let buf = alloc(room)
+    let (status, n) = free_ask(what, buf, room)
+    let good = status == 200 and free_take(what, buf, n)
+    // one of them is a key
+    if what == 1 { kryos_mem_zero(buf, room) }
+    free_bytes(buf, room)
+    if good { free_save() }
+    let l = read_i64(FREE)
+    let at = FREE + 128 + what * 32
+    let rest = FREE + FREE_REST + what * 16
+    let came = if good { 0 } elif status == 200 { -4 } else { status }
+    lock_take(l)
+    let fails = if good { 0 } else { read_i64(rest) + 1 }
+    write_i64(rest, fails)
+    write_i64(rest + 8, if good { 0 } else { mem_ms() + free_rest(fails, came != -1 and came != -2) })
+    write_i64(at + 16, came)
+    write_i64(at + 24, mem_ms())
+    write_i64(at + 8, 0)
+    lock_give(l)
+}
+
+// How long one that could not be had is left alone: longer each time, and a part of it by
+// chance, so that a service in trouble is not asked by every knet at once. When nobody was
+// reached it may be this PC that was not ready yet: then the first time is short.
+@capabilities(all)
+fn free_rest(fails: i64, reached: bool) -> i64 {
+    let step = if reached { fails } else { fails - 1 }
+    let ms = [10000, 30000, 120000, 600000, 1800000, 3600000][if step > 5 { 5 } else { step }]
+    let p = mem_new(8)
+    net_random(p, 4)
+    let part = read_i64(p) % (ms / 4)
+    free_bytes(p, 8)
+    return ms + part
+}
+
+// Riseup's servers can be used now. Locked.
+@capabilities(all)
+fn free_usable() -> bool { return read_i64(FREE + 80) == 1 and read_i64(FREE + 128) > 0 and read_i64(FREE + 32) >= 0 and read_i64(FREE + 56) > time_now() }
+
+// All of Riseup's that may be asked for is there. Locked.
+@capabilities(all)
+fn free_enough() -> bool { return free_usable() or (read_i64(FREE + 80) == 0 and read_i64(FREE + 128) > 0) }
+
+// This one has to be asked for. Locked.
+@capabilities(all)
+fn free_wants(what: i64, again: bool) -> bool {
+    let at = FREE + 128 + what * 32
+    let now = time_now()
+    let made = read_i64(at)
+    let came = read_i64(at + 16)
+    if read_i64(at + 8) == 1 { return false }
+    // the pass and the authority are for those who said yes to Riseup
+    if (what == 1 or what == 2) and read_i64(FREE + 80) == 0 { return false }
+    if came != 0 and mem_ms() < read_i64(FREE + FREE_REST + what * 16 + 8) { return false }
+    if again { return came != 0 or read_i64(at + 24) == 0 or mem_ms() - read_i64(at + 24) > 60000 }
+    // none, or it is over: now. Less than 7 days left: a new one, but a service that hands
+    // out short ones is not asked for the next more than twice a day
+    if what == 1 {
+        let ends = read_i64(FREE + 56)
+        if read_i64(FREE + 32) < 0 or ends <= now { return true }
+        return ends - now < 604800 and (made == 0 or now - made > 43200 or made > now + 3600)
+    }
+    // older than 12 hours, or from the future: the clock was changed
+    return made == 0 or now - made > 43200 or made > now + 3600
+}
+
+@capabilities(all)
+fn free_fetch(again: bool, limit_ms: i64) -> str {
+    let until = mem_ms() + limit_ms
+    let l = read_i64(FREE)
+    lock_take(l)
+    let mut start: [i64] = []
+    for what in 0..4 {
+        if free_wants(what, again) {
+            write_i64(FREE + 128 + what * 32 + 8, 1)
+            push(start, what)
+        }
+    }
+    lock_give(l)
+    for what in start { spawn free_run(what) }
+    // Riseup's authority may have changed: once the rest is there it gets a second more
+    let mut there = 0
+    loop {
+        lock_take(l)
+        let busy = free_busy()
+        let usable = free_enough()
+        let ca = read_i64(FREE + 200) == 1 and read_i64(FREE + 48) < 0
+        lock_give(l)
+        let now = mem_ms()
+        if not busy or now >= until { break }
+        if usable and not again {
+            if there == 0 { there = now }
+            if not ca or now - there > 1000 { break }
+        }
+        sleep(5)
+    }
+    lock_take(l)
+    let any = free_enough() or read_i64(FREE + 224) > 0
+    let slow = free_busy()
+    lock_give(l)
+    if any { return "" }
+    return if slow { "The list of free servers is slow to arrive. Try again in a moment." } else { free_says() }
+}
+
+// Locked.
+@capabilities(all)
+fn free_busy() -> bool {
+    for what in 0..4 {
+        if read_i64(FREE + 136 + what * 32) == 1 { return true }
+    }
+    return false
+}
+
+// --- what others call --------------------------------------------------------
+
+@capabilities(all)
+fn free_open(dir: str) {
+    let l = read_i64(FREE)
+    let test = env_get("KNET_TEST")
+    let answers = test + "\\free"
+    lock_take(l)
+    text_put(FREE + 256, 1088, dir)
+    if test != "" and file_exists(answers) == 1 {
+        text_put(FREE + 1344, 1088, answers)
+        write_i64(FREE + 24, 1)
+    }
+    lock_give(l)
+    free_read_file(cfg_read_file(dir + "\\free.json"))
+}
+
+@capabilities(all)
+fn free_load(limit_ms: i64) -> str { return free_fetch(false, limit_ms) }
+
+// The user asks for new lists.
+@capabilities(all)
+fn free_again(limit_ms: i64) -> str {
+    free_nudge()
+    return free_fetch(true, limit_ms)
+}
+
+// The network changed, or the user turned knet on: what could not be had may be tried again
+// now. A service that did answer still gets half a minute.
+@capabilities(all)
+fn free_nudge() {
+    let l = read_i64(FREE)
+    lock_take(l)
+    for what in 0..4 {
+        let at = FREE + 128 + what * 32
+        let rest = FREE + FREE_REST + what * 16
+        let came = read_i64(at + 16)
+        write_i64(rest, 0)
+        write_i64(rest + 8, if came == 0 or came == -1 or came == -2 { 0 } else { read_i64(at + 24) + 30000 })
+    }
+    lock_give(l)
+}
+
+// Whether the user said yes to using Riseup's servers.
+@capabilities(all)
+fn free_allow(yes: bool) {
+    let l = read_i64(FREE)
+    lock_take(l)
+    write_i64(FREE + 80, if yes { 1 } else { 0 })
+    lock_give(l)
+}
+
+@capabilities(all)
+fn free_loading() -> bool {
+    let l = read_i64(FREE)
+    lock_take(l)
+    let busy = free_busy()
+    lock_give(l)
+    return busy
+}
+
+// The older of the two lists, so that the page never says it is newer than it is.
+@capabilities(all)
+fn free_at() -> i64 {
+    let l = read_i64(FREE)
+    lock_take(l)
+    let a = read_i64(FREE + 128)
+    let b = read_i64(FREE + 224)
+    lock_give(l)
+    if a == 0 or b == 0 { return a + b }
+    return if a < b { a } else { b }
+}
+
+@capabilities(all)
+fn free_says() -> str {
+    let l = read_i64(FREE)
+    lock_take(l)
+    let usable = free_enough()
+    let relays = read_i64(FREE + 224) > 0
+    let busy = free_busy()
+    let mut code = read_i64(FREE + 144)
+    if code == 0 { code = read_i64(FREE + 176) }
+    let other = read_i64(FREE + 240)
+    lock_give(l)
+    if usable and other == 0 { return "" }
+    if usable { return "The list of the volunteers' servers could not be fetched" + (if relays { ", so an older one is used." } else { ". Riseup's servers work without it." }) }
+    // nobody has asked yet, or the answer is on its way
+    if busy or code == 0 { return "" }
+    let mut why = ": the service gave no usable answer. Try again later."
+    if code == -1 or code == -2 { why = ". Check that this PC is online and try again." }
+    if code == -3 { why = ": the secure connection was refused. Check the date and time of this PC, and whether this network wants you to sign in first." }
+    return (if relays { "Only the volunteers' servers can be used now: the list of Riseup's" } else { "The list of free servers" }) + " could not be fetched" + why
+}
+
+// One entry for each country. A country that both have counts as Riseup's.
+@capabilities(all)
+fn free_countries(w: i64) {
+    // for each country: Riseup's servers and best time, the volunteers' and best time
+    let t = mem_new(677 * 32)
+    let l = read_i64(FREE)
+    lock_take(l)
+    let mut i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        i = i + 1
+        if read_i64(row) != 1 { continue }
+        let at = t + read_i64(row + 40) * 32 + (if read_i64(row + 16) == 1 { 0 } else { 16 })
+        let ms = read_i64(row + 96)
+        write_i64(at, read_i64(at) + 1)
+        // one more than it is, so that 0 is "not measured"
+        if ms >= 0 and (read_i64(at + 8) == 0 or ms + 1 < read_i64(at + 8)) { write_i64(at + 8, ms + 1) }
+    }
+    lock_give(l)
+    json_arr(w)
+    let order = FREE_NAMES + 10840
+    let count = read_i64(FREE_NAMES + 10832)
+    for pass in 0..2 {
+        i = 0
+        while i < count {
+            let c = read_i64(order + i * 8)
+            i = i + 1
+            let own = read_i64(t + c * 32) > 0
+            let at = t + c * 32 + pass * 16
+            if own == (pass == 1) or read_i64(at) == 0 { continue }
+            json_obj(w)
+            json_kstr(w, "code", free_letters(c))
+            json_kstr(w, "name", free_name(c))
+            json_kstr(w, "by", if pass == 0 { "riseup" } else { "volunteer" })
+            json_knum(w, "servers", read_i64(at))
+            if read_i64(at + 8) > 0 { json_knum(w, "ms", read_i64(at + 8) - 1) } else { json_knull(w, "ms") }
+            json_obj_end(w)
+        }
+    }
+    json_arr_end(w)
+    free_bytes(t, 677 * 32)
+}
+
+// The user's own country, "" not known: "the fastest" is somewhere else when it can be.
+@capabilities(all)
+fn free_home(code: str) {
+    let c = free_code(code)
+    let l = read_i64(FREE)
+    lock_take(l)
+    write_i64(FREE + 64, c)
+    lock_give(l)
+}
+
+@capabilities(all)
+fn free_home_code() -> str { return free_letters(read_i64(FREE + 64)) }
+
+@capabilities(all)
+fn free_known(code: str) -> bool {
+    let c = free_code(code)
+    let l = read_i64(FREE)
+    lock_take(l)
+    let known = c != 0 and free_owner(c) != 0
+    lock_give(l)
+    return known
+}
+
+@capabilities(all)
+fn free_remote(host: str, way: i64) -> str {
+    return "remote " + host + " " + to_string(way / 2) + (if way % 2 == 1 { " tcp\n" } else { " udp\n" })
+}
+
+@capabilities(all)
+fn free_text(i: i64) -> str {
+    let l = read_i64(FREE)
+    lock_take(l)
+    let row = free_row(i)
+    if row == 0 {
+        lock_give(l)
+        return ""
+    }
+    let own = read_i64(row + 16) == 1
+    let host = free_address_text(read_i64(row + 32))
+    let ca = if own { free_said(read_i64(FREE + 48)) } else { free_said(read_i64(row + 72)) }
+    let cert = free_said(read_i64(if own { FREE + 32 } else { row + 80 }))
+    let key = free_said(read_i64(if own { FREE + 40 } else { row + 88 }))
+    let lines = free_said(read_i64(row + 64))
+    // UDP comes first. Where only TCP answered: the way that did, then the others over TCP.
+    let first = read_i64(row + 120)
+    let mut remotes = if first == 0 { "" } else { free_remote(host, first) }
+    for tcp in 0..2 {
+        for k in 0..read_i64(row + 152) {
+            let v = read_i64(row + 160 + k * 8)
+            if v != first and v % 2 == (if first == 0 { tcp } else { 1 - tcp }) { remotes = remotes + free_remote(host, v) }
+        }
+    }
+    lock_give(l)
+    if own and cert == "" { return "" }
+    let mut s = "client\ndev tun\nnobind\n" + remotes + lines + "remote-cert-tls server\n"
+    // Riseup gives everybody the same IPv6 address and answers nothing on it
+    if own { s = s + "pull-filter ignore \"ifconfig-ipv6\"\n" }
+    // every relay shows this name, in a certificate that anybody could get for another one
+    else { s = s + "verify-x509-name opengw.net name\nauth-user-pass\n" }
+    s = s + "<ca>\n" + (if ca == "" { FREE_CA } else { ca }) + "</ca>\n"
+    if cert != "" { s = s + "<cert>\n" + cert + "</cert>\n<key>\n" + key + "</key>\n" }
+    return s
+}
+
+@capabilities(all)
+fn free_login(i: i64) -> (str, str) {
+    let (code, city, by) = free_place(i)
+    if by == "" or by == "riseup" { return ("", "") }
+    return ("vpn", "vpn")
+}
+
+@capabilities(all)
+fn free_place(i: i64) -> (str, str, str) {
+    let l = read_i64(FREE)
+    lock_take(l)
+    let row = free_row(i)
+    let mut code = ""
+    let mut city = ""
+    let mut by = ""
+    if row != 0 {
+        code = free_letters(read_i64(row + 40))
+        city = text_get(row + 240)
+        by = ["", "riseup", "volunteer", "university"][read_i64(row + 16)]
+        // somebody still talks about it: its row is not given away
+        write_i64(row + 136, mem_ms())
+    }
+    lock_give(l)
+    return (code, city, by)
+}
+
+// A Riseup gateway is left alone for 5 minutes, a relay for an hour, and one that is
+// known to pass nothing on for as long as that holds.
+@capabilities(all)
+fn free_mark(i: i64, good: bool) {
+    let l = read_i64(FREE)
+    lock_take(l)
+    let row = free_row(i)
+    if row != 0 {
+        let now = mem_ms()
+        let usual = if read_i64(row + 16) == 1 { 300000 } else { 3600000 }
+        let mute = (read_i64(row + 224) - time_now()) * 1000
+        write_i64(row + 128, if good { 0 } elif mute > usual { now + mute } else { now + usual })
+        write_i64(row + 144, if good { now } else { 0 })
+        if good { write_i64(row + 224, 0) }
+        // The PC may be in another network by now, one that lets no UDP through. What
+        // was measured just before this server was tried still counts.
+        if not good { write_i64(FREE + 72, now - 15000) }
+    }
+    lock_give(l)
+}
+
+// A server that is out of order like this answers as quickly as ever, so it would be
+// the first choice at every start: it is left alone for 6 hours, and the file says so.
+@capabilities(all)
+fn free_mute(i: i64) {
+    let l = read_i64(FREE)
+    lock_take(l)
+    let row = free_row(i)
+    if row != 0 {
+        write_i64(row + 128, mem_ms() + FREE_MUTE * 1000)
+        write_i64(row + 144, 0)
+        write_i64(row + 224, time_now() + FREE_MUTE)
+    }
+    lock_give(l)
+    if row != 0 { free_save() }
+}
+
+// --- picking -----------------------------------------------------------------
+
+// Whose servers count in this country: 1 Riseup's, 2 the volunteers', 0 there are none. Locked.
+@capabilities(all)
+fn free_owner(country: i64) -> i64 {
+    let mut owner = 0
+    let mut i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        if read_i64(row) == 1 and read_i64(row + 40) == country {
+            if read_i64(row + 16) == 1 { return 1 }
+            owner = 2
+        }
+        i = i + 1
+    }
+    return owner
+}
+
+// In the list, of this owner, in this country (0 any, below 0 any but that one), and
+// not `other`. Locked.
+@capabilities(all)
+fn free_fits(row: i64, owner: i64, country: i64, other: i64) -> bool {
+    if read_i64(row) != 1 or (read_i64(row + 16) == 1) != (owner == 1) or read_i64(row + 8) == other { return false }
+    let at = read_i64(row + 40)
+    return country == 0 or at == country or (country < 0 and at != 0 - country)
+}
+
+// What a server costs, less is better. Riseup's: the time. A relay's: four times
+// back and forth and a megabyte at the speed its list gives, shared with a tenth of its
+// sessions; half when it worked within a day. The university's own say "Academic Use
+// Only", and who uses knet is not known: they come after all others.
+@capabilities(all)
+fn free_cost(row: i64, ms: i64) -> i64 {
+    if read_i64(row + 16) == 1 { return ms }
+    let mut speed = read_i64(row + 48)
+    let mut sessions = read_i64(row + 56)
+    if speed < 1 { speed = 1 }
+    // a number that nobody checked is no reason to prefer one
+    if speed > 200 { speed = 200 }
+    if sessions > 10000 { sessions = 10000 }
+    let mut cost = ms * 4 + 800 * (10 + sessions) / speed
+    let worked = read_i64(row + 144)
+    if worked != 0 and mem_ms() - worked < 86400000 { cost = cost / 2 }
+    return cost + (if read_i64(row + 16) == 3 { 100000000 } else { 0 })
+}
+
+// The best one that is known to answer, 0 none. With `other` (somebody wants to
+// move on) the one among the good that was used the longest time ago. Locked.
+@capabilities(all)
+fn free_best(owner: i64, country: i64, other: i64) -> i64 {
+    let now = mem_ms()
+    let mut best = 0
+    let mut least = 0
+    let mut i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        i = i + 1
+        if not free_fits(row, owner, country, other) or not free_fresh(row, now) { continue }
+        let cost = free_cost(row, read_i64(row + 96))
+        if best == 0 or cost < least {
+            best = row
+            least = cost
+        }
+    }
+    if best == 0 or other < 0 { return best }
+    let limit = least + (least % 100000000) / 2 + 50
+    i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        i = i + 1
+        if not free_fits(row, owner, country, other) or not free_fresh(row, now) { continue }
+        if free_cost(row, read_i64(row + 96)) <= limit and read_i64(row + 136) < read_i64(best + 136) { best = row }
+    }
+    return best
+}
+
+// Do we still know how it is: from the last 10 minutes, and no server failed since? Locked.
+@capabilities(all)
+fn free_recent(row: i64, now: i64) -> bool {
+    let at = read_i64(row + 104)
+    return read_i64(row + 96) != -1 and now - at < 600000 and at >= read_i64(FREE + 72)
+}
+
+// It answered, and nothing bad is known. Locked.
+@capabilities(all)
+fn free_fresh(row: i64, now: i64) -> bool {
+    return read_i64(row + 96) >= 0 and free_recent(row, now) and read_i64(row + 128) <= now
+}
+
+// A question to it is on its way. Whoever asked says how it ended; the 10 seconds are
+// for the case that he never does. Locked.
+@capabilities(all)
+fn free_asked(row: i64, now: i64) -> bool { return read_i64(row + 112) != 0 and now - read_i64(row + 112) < 10000 }
+
+// Is there one that fits, is not bad, and that we do not know now? Then the best one
+// we know may not be the best one there is. Locked.
+@capabilities(all)
+fn free_unknown(owner: i64, country: i64, other: i64) -> bool {
+    let now = mem_ms()
+    let mut i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        i = i + 1
+        if not free_fits(row, owner, country, other) or read_i64(row + 128) > now { continue }
+        if not free_recent(row, now) { return true }
+    }
+    return false
+}
+
+// The next one to ask for a sign of life, 0 none: not a bad one, not one whose time we
+// know, the silent ones last. Without measuring it is the one to try. Locked.
+@capabilities(all)
+fn free_next(owner: i64, country: i64, other: i64, asked: bool) -> i64 {
+    let now = mem_ms()
+    let mut best = 0
+    let mut least = 0
+    let mut i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        i = i + 1
+        if not free_fits(row, owner, country, other) or read_i64(row + 128) > now { continue }
+        if asked and (free_fresh(row, now) or free_asked(row, now)) { continue }
+        let ms = read_i64(row + 96)
+        let silent = ms == -2 and now - read_i64(row + 104) < 600000
+        let mut cost = free_cost(row, if ms < 0 { 500 } else { ms }) + (if silent { 1000000000 } else { 0 })
+        // nothing is known: take turns
+        if not asked { cost = read_i64(row + 136) }
+        if best == 0 or cost < least {
+            best = row
+            least = cost
+        }
+    }
+    return best
+}
+
+// A time (-2: silent) for the server with this ticket, and the way in over TCP that
+// gave it (0: UDP).
+@capabilities(all)
+fn free_measured(ticket: i64, ms: i64, way: i64, since: i64) {
+    let l = read_i64(FREE)
+    lock_take(l)
+    let row = free_row(ticket)
+    if row != 0 {
+        let have = read_i64(row + 96)
+        // of several answers to one question the quickest counts, and silence never undoes one
+        if read_i64(row + 104) < since or (ms >= 0 and (have < 0 or ms < have)) {
+            write_i64(row + 96, ms)
+            write_i64(row + 104, mem_ms())
+            write_i64(row + 112, 0)
+            if ms >= 0 { write_i64(row + 120, way) }
+        }
+    }
+    lock_give(l)
+}
+
+// Asks n servers by UDP with the first packet of OpenVPN, all from one socket. For
+// each: ticket, address, port. The block is freed here.
+@capabilities(all)
+fn free_ask_udp(block: i64, n: i64, since: i64, until: i64) {
+    let a = mem_new(16)
+    let src = mem_new(16)
+    let from = mem_new(24)
+    let hello = mem_new(n * 64)
+    let sizes = mem_new(n * 8)
+    let done = mem_new(n)
+    let reply = alloc(2048)
+    free_address_put(read_i64(block + 8), a)
+    let fd = if around_source(a, src) { kryos_udp_open(if addr_none(src) { 0 } else { src }, 0) } else { -1 }
+    let sent = mem_ms()
+    let mut left = n
+    let mut again = sent + 500
+    let mut late = 0
+    let mut i = 0
+    while i < n and fd > 0 {
+        write_i64(sizes + i * 8, free_hello(hello + i * 64))
+        free_address_put(read_i64(block + i * 24 + 8), a)
+        kryos_udp_send(fd, a, read_i64(block + i * 24 + 16), hello + i * 64, read_i64(sizes + i * 8))
+        i = i + 1
+    }
+    while fd > 0 and left > 0 {
+        let now = mem_ms()
+        let stop = if again != 0 and again < until { again } else { until }
+        // When we are late ourselves (the PC slept) what came meanwhile still counts.
+        let m = kryos_udp_recv(fd, reply, 2048, from, if stop > now { stop - now } else { 1 })
+        if now >= until { late = late + 1 }
+        if late > 0 and (m < 0 or late > 100) { break }
+        if m > 0 and addr_is4(from) {
+            i = 0
+            while i < n {
+                if ptr_byte_at(done, i) == 0 and read_i64(block + i * 24 + 8) == get32(from + 12) and read_i64(block + i * 24 + 16) == read_i64(from + 16) and free_hello_reply(hello + i * 64, reply, m) {
+                    ptr_set_byte(done, i, 1)
+                    left = left - 1
+                    free_measured(read_i64(block + i * 24), mem_ms() - sent, 0, since)
+                }
+                i = i + 1
+            }
+        } elif m == -1 {
+            sleep(5)
+        }
+        // one more packet for those that say nothing: the first may be lost
+        if again != 0 and mem_ms() >= again {
+            again = 0
+            i = 0
+            while i < n {
+                if ptr_byte_at(done, i) == 0 {
+                    free_address_put(read_i64(block + i * 24 + 8), a)
+                    kryos_udp_send(fd, a, read_i64(block + i * 24 + 16), hello + i * 64, read_i64(sizes + i * 8))
+                }
+                i = i + 1
+            }
+        }
+    }
+    if fd > 0 { kryos_udp_close(fd) }
+    i = 0
+    while i < n {
+        if ptr_byte_at(done, i) == 0 { free_measured(read_i64(block + i * 24), -2, 0, since) }
+        i = i + 1
+    }
+    free_bytes(block, n * 24)
+    free_bytes(a, 16)
+    free_bytes(src, 16)
+    free_bytes(from, 24)
+    free_bytes(hello, n * 64)
+    free_bytes(sizes, n * 8)
+    free_bytes(done, n)
+    free_bytes(reply, 2048)
+}
+
+// The first packet of a client: a new session (opcode 7), its 8 byte number, nothing confirmed, packet 0.
+@capabilities(all)
+fn free_hello(out: i64) -> i64 {
+    mem_zero(out, 14)
+    net_random(out + 1, 8)
+    ptr_set_byte(out, 0, 56)
+    return 14
+}
+
+// The server's answer to it: opcode 8, its own number, and ours among what it confirms.
+@capabilities(all)
+fn free_hello_reply(hello: i64, p: i64, n: i64) -> bool {
+    if n < 26 or (ptr_byte_at(p, 0) >> 3) != 8 { return false }
+    let acks = ptr_byte_at(p, 9)
+    return acks >= 1 and acks <= 8 and n >= 22 + acks * 4 and mem_same(p + 10 + acks * 4, hello + 1, 8)
+}
+
+// Asks one server by TCP: how long a connection takes. alone: nobody else asks it, so
+// silence has to be said.
+@capabilities(all)
+fn free_ask_tcp(ticket: i64, address: i64, way: i64, since: i64, until: i64, alone: i64) {
+    let a = mem_new(16)
+    let src = mem_new(16)
+    free_address_put(address, a)
+    let start = mem_ms()
+    let mut fd = -1
+    if around_source(a, src) and until > start { fd = kryos_tcp_connect_addr(a, way / 2, if addr_none(src) { 0 } else { src }, until - start) }
+    if fd > 0 or alone == 1 { free_measured(ticket, if fd > 0 { mem_ms() - start } else { -2 }, way, since) }
+    if fd > 0 { tcp_close(fd) }
+    free_bytes(a, 16)
+    free_bytes(src, 16)
+}
+
+// The n-th way in of a row over UDP (0) or TCP (1), 0 none.
+@capabilities(all)
+fn free_nth_way(row: i64, tcp: i64, n: i64) -> i64 {
+    let mut left = n
+    for k in 0..read_i64(row + 152) {
+        let v = read_i64(row + 160 + k * 8)
+        if v % 2 == tcp {
+            if left == 0 { return v }
+            left = left - 1
+        }
+    }
+    return 0
+}
+
+// Sends out questions to as many as 16 relays, or 64 of Riseup's gateways, side by
+// side. How many. Comes back at once.
+@capabilities(all)
+fn free_measure(owner: i64, country: i64, other: i64, since: i64, until: i64) -> i64 {
+    let l = read_i64(FREE)
+    let most = if owner == 1 { 64 } else { 16 }
+    let udp = mem_new(most * 24)
+    let mut count = 0
+    let mut by_tcp: [i64] = []
+    let mut n = 0
+    lock_take(l)
+    while n < most {
+        let row = free_next(owner, country, other, true)
+        if row == 0 { break }
+        n = n + 1
+        write_i64(row + 112, since)
+        let way = free_nth_way(row, 0, 0)
+        if way != 0 {
+            write_i64(udp + count * 24, read_i64(row + 8))
+            write_i64(udp + count * 24 + 8, read_i64(row + 32))
+            write_i64(udp + count * 24 + 16, way / 2)
+            count = count + 1
+        } else {
+            push(by_tcp, read_i64(row + 8))
+            push(by_tcp, read_i64(row + 32))
+            push(by_tcp, free_nth_way(row, 1, 0))
+        }
+    }
+    lock_give(l)
+    if count > 0 {
+        let block = alloc(count * 24)
+        kryos_mem_copy(block, udp, count * 24)
+        spawn free_ask_udp(block, count, since, until)
+    }
+    free_bytes(udp, most * 24)
+    let mut i = 0
+    while i < len(by_tcp) {
+        spawn free_ask_tcp(by_tcp[i], by_tcp[i + 1], by_tcp[i + 2], since, until, 1)
+        i = i + 3
+    }
+    return n
+}
+
+// Where UDP does not get through (some hotels and offices), TCP may, on its first two
+// ports: 1194, and 80 where only the ports of websites are open.
+@capabilities(all)
+fn free_measure_tcp(country: i64, other: i64, since: i64, until: i64) {
+    let l = read_i64(FREE)
+    let mut list: [i64] = []
+    lock_take(l)
+    let mut i = 0
+    while i < FREE_ROWS and len(list) < 96 {
+        let row = free_at_row(i)
+        i = i + 1
+        if not free_fits(row, 1, country, other) or read_i64(row + 112) != since { continue }
+        for n in 0..2 {
+            let way = free_nth_way(row, 1, n)
+            if way != 0 {
+                push(list, read_i64(row + 8))
+                push(list, read_i64(row + 32))
+                push(list, way)
+            }
+        }
+    }
+    lock_give(l)
+    i = 0
+    while i < len(list) {
+        spawn free_ask_tcp(list[i], list[i + 1], list[i + 2], since, until, 0)
+        i = i + 3
+    }
+}
+
+// Is there a way to the internet at all?
+@capabilities(all)
+fn free_online() -> bool {
+    if read_i64(FREE + 24) == 1 { return true }
+    let a = mem_new(16)
+    let src = mem_new(16)
+    free_address_put(16843009, a)
+    let ok = around_source(a, src)
+    free_bytes(a, 16)
+    free_bytes(src, 16)
+    return ok
+}
+
+@capabilities(all)
+fn free_pick(country: str, other: i64) -> i64 {
+    let c = free_code(country)
+    if country != "" and c == 0 { return -1 }
+    let since = mem_ms()
+    let until = since + 1450
+    let l = read_i64(FREE)
+    lock_take(l)
+    let owner = if c == 0 { 1 } else { free_owner(c) }
+    if owner == 0 or (owner == 1 and not free_usable()) {
+        lock_give(l)
+        return -1
+    }
+    if free_next(owner, c, other, false) == 0 { free_forgive(owner, c, other) }
+
+    // The one to leave, when it is Riseup's and works: staying is better than a guess,
+    // and better than going home.
+    let here = free_row(other)
+    let works = here != 0 and free_fits(here, 1, 0, -1) and read_i64(here + 128) <= since
+    // "The fastest" is not at home while one abroad can be used. Those at home are
+    // looked at when nobody abroad answers.
+    let mut scope = c
+    let mut home = if c == 0 { read_i64(FREE + 64) } else { 0 }
+    if home != 0 {
+        let abroad = works and read_i64(here + 40) != home
+        if free_next(1, 0 - home, other, false) != 0 {
+            scope = 0 - home
+            if abroad { home = 0 }
+        } elif abroad {
+            lock_give(l)
+            return -1
+        } else {
+            scope = home
+            home = 0
+        }
+    }
+
+    // the best one we know is the answer only when the others are known as well
+    let mut row = if free_unknown(owner, scope, other) { 0 } else { free_best(owner, scope, other) }
+    if row != 0 {
+        let ticket = free_chosen(row)
+        lock_give(l)
+        return ticket
+    }
+    lock_give(l)
+
+    let online = free_online()
+    if online { free_measure(owner, scope, other, since, until) }
+    let mut more = false
+    let mut late = 0
+    while online {
+        let now = mem_ms()
+        let (over, some) = free_heard(owner, scope, other, since)
+        // the questions end by themselves; counted, not timed, for a PC that slept
+        if now >= until { late = late + 1 }
+        if late > 30 or (over and (some or home == 0)) { break }
+        if over and more {
+            let (done, any) = free_heard(1, home, other, since)
+            if done { break }
+        }
+        if owner == 1 and not some and not more and (over or now - since > 700) {
+            more = true
+            free_measure_tcp(scope, other, since, until)
+            if home != 0 {
+                free_measure(1, home, other, since, until)
+                free_measure_tcp(home, other, since, until)
+            }
+        }
+        sleep(4)
+    }
+    lock_take(l)
+    row = free_best(owner, scope, other)
+    if row == 0 and home != 0 and online { row = free_best(1, home, other) }
+    // A relay that is silent is not there. Riseup's have more ways in than those that
+    // were tried.
+    if row == 0 and (not online or (owner == 1 and not works)) { row = free_next(owner, scope, other, false) }
+    let ticket = if row == 0 { -1 } else { free_chosen(row) }
+    lock_give(l)
+    return ticket
+}
+
+// The questions of a pick: is there nothing more to wait for, and does somebody answer?
+@capabilities(all)
+fn free_heard(owner: i64, country: i64, other: i64, since: i64) -> (bool, bool) {
+    let l = read_i64(FREE)
+    lock_take(l)
+    let (waiting, first, came) = free_waiting(owner, country, other, since)
+    lock_give(l)
+    if waiting == 0 or first == 0 { return (waiting == 0, first > 0) }
+    // Of Riseup's the first one to answer is the quickest of those that were asked, and
+    // one that is silent for longer than the best time we know is not quicker. Of the
+    // others, those that take three times as long as the first are no better choice.
+    let gone = mem_ms() - since
+    let quickest = owner == 1 and other < 0 and (came or gone > first + 30)
+    return (quickest or gone > first * 3 + 50, true)
+}
+
+// Locked.
+@capabilities(all)
+fn free_chosen(row: i64) -> i64 {
+    write_i64(row + 136, mem_ms())
+    return read_i64(row + 8)
+}
+
+// All of them are marked bad: they are all allowed again. Locked.
+@capabilities(all)
+fn free_forgive(owner: i64, country: i64, other: i64) {
+    let mut i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        if free_fits(row, owner, country, other) { write_i64(row + 128, 0) }
+        i = i + 1
+    }
+}
+
+// How many have not answered yet, the best time that is known (ms, 0 none), and
+// whether an answer came since `since`. Locked.
+@capabilities(all)
+fn free_waiting(owner: i64, country: i64, other: i64, since: i64) -> (i64, i64, bool) {
+    let now = mem_ms()
+    let mut waiting = 0
+    let mut first = 0
+    let mut came = false
+    let mut i = 0
+    while i < FREE_ROWS {
+        let row = free_at_row(i)
+        i = i + 1
+        if not free_fits(row, owner, country, other) { continue }
+        if free_asked(row, now) { waiting = waiting + 1 }
+        if not free_fresh(row, now) { continue }
+        let ms = read_i64(row + 96)
+        if first == 0 or ms < first { first = if ms == 0 { 1 } else { ms } }
+        if read_i64(row + 104) >= since { came = true }
+    }
+    return (waiting, first, came)
+}

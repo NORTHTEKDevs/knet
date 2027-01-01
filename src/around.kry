@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Ways around the knet adapter: the address of the real one to bind to, its
+// name servers, and questions asked there. For knet's own direct connections in
+// mode everything, for names that go direct, and for finding the server while
+// the tunnel is down. Nothing here ever uses an unbound socket, except to reach
+// a name server on this PC itself.
+use mem
+use addr
+use netcfg
+use dns
+use nslook
+use std::ffi::{read_i32, read_i64, write_i32, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_udp_open(addr: i64, port: i64) -> i64
+    fn kryos_udp_send(fd: i64, addr: i64, port: i64, data: i64, len: i64) -> i64
+    fn kryos_udp_recv(fd: i64, buf: i64, room: i64, from: i64, ms: i64) -> i64
+    fn kryos_udp_close(fd: i64) -> i64
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+}
+
+// 0 lock. 8: four remembered sources of 48 bytes (until, ok, destination,
+// source): IPv4 and IPv6, each one for the internet and one for the last other
+// destination. 200 name servers: until, count, then 8 addresses at 216.
+// 344 tests: port, count, 8 addresses at 360.
+let AROUND: i64 = around_new()
+
+@capabilities(ffi)
+fn around_new() -> i64 {
+    let a = mem_new(512)
+    write_i64(a, lock_new())
+    return a
+}
+
+// Tests: these name servers on this port instead of the adapter's. count 0: back.
+@capabilities(ffi)
+fn around_test(addrs: i64, count: i64, port: i64) {
+    let lock = read_i64(AROUND)
+    let n = if count > 8 { 8 } else { count }
+    lock_take(lock)
+    if n > 0 { kryos_mem_copy(AROUND + 360, addrs, n * 16) }
+    write_i64(AROUND + 344, port)
+    write_i64(AROUND + 352, n)
+    lock_give(lock)
+}
+
+@capabilities(ffi)
+fn around_luid() -> i64 {
+    let knet = "knet"
+    return net_luid_of(knet)
+}
+
+// The address of the real adapter to bind to for this destination. False: no
+// way. Remembers 1 second. A destination on this PC needs no binding: true,
+// and out is zero.
+@capabilities(ffi, net)
+fn around_source(dest: i64, out: i64) -> bool {
+    mem_zero(out, 16)
+    if addr_loopback(dest) { return true }
+    let wide = addr_public(dest)
+    let at = AROUND + 8 + (if addr_is4(dest) { 0 } else { 96 }) + (if wide { 0 } else { 48 })
+    let lock = read_i64(AROUND)
+    let now = mem_ms()
+    lock_take(lock)
+    if read_i64(at) > now and (wide or addr_same(at + 16, dest)) {
+        let had = read_i64(at + 8) == 1
+        if had { addr_copy(out, at + 32) }
+        lock_give(lock)
+        return had
+    }
+    lock_give(lock)
+    let src = mem_new(16)
+    let ok = net_direct_source(dest, around_luid(), src)
+    lock_take(lock)
+    write_i64(at, now + 1000)
+    write_i64(at + 8, if ok { 1 } else { 0 })
+    addr_copy(at + 16, dest)
+    addr_copy(at + 32, src)
+    lock_give(lock)
+    if ok { addr_copy(out, src) }
+    free_bytes(src, 16)
+    return ok
+}
+
+// A device at home may have a public IPv6 address: it shares the first 64 bits
+// with the address this PC would use to reach it.
+@capabilities(ffi)
+fn around_home(a: i64) -> bool {
+    if addr_is4(a) or not addr_public(a) { return false }
+    let src = mem_new(16)
+    let home = net_direct_source(a, around_luid(), src) and addr_public(src) and read_i64(src) == read_i64(a)
+    free_bytes(src, 16)
+    return home
+}
+
+// 169.254.x.x, fe80:: and the dead fec0:: defaults Windows lists.
+@capabilities(ffi)
+fn around_link_local(a: i64) -> bool {
+    if addr_is4(a) { return get8(a + 12) == 169 and get8(a + 13) == 254 }
+    return get8(a) == 254 and (get8(a + 1) & 128) == 128
+}
+
+// The name servers of the adapter with this LUID. out: room for max.
+@capabilities(ffi)
+fn around_adapter_dns(luid: i64, out: i64, max: i64) -> i64 {
+    let size = mem_new(8)
+    let a = mem_new(16)
+    let mut room = 65536
+    let mut count = 0
+    let mut tries = 0
+    while tries < 3 {
+        tries = tries + 1
+        let buf = alloc(room)
+        write_i32(size, room)
+        // both families; skip unicast, anycast and multicast
+        let code = net_code("iphlpapi.dll", "GetAdaptersAddresses", [0, 7, 0, buf, size])
+        if code == 0 {
+            let mut at = buf
+            while at != 0 {
+                if read_i64(at + 224) == luid {
+                    let mut s = read_i64(at + 48)
+                    while s != 0 and count < max {
+                        net_sa_read(read_i64(s + 16), a)
+                        let mut known = false
+                        let mut i = 0
+                        while i < count {
+                            if addr_same(out + i * 16, a) { known = true }
+                            i = i + 1
+                        }
+                        if not known and not addr_none(a) and not around_link_local(a) {
+                            addr_copy(out + count * 16, a)
+                            count = count + 1
+                        }
+                        s = read_i64(s + 8)
+                    }
+                }
+                at = read_i64(at + 8)
+            }
+        }
+        free_bytes(buf, room)
+        // 111: the buffer was too small
+        if code != 111 { break }
+        room = (read_i32(size) & 4294967295) + 4096
+        if room > 4194304 { break }
+    }
+    free_bytes(size, 8)
+    free_bytes(a, 16)
+    return count
+}
+
+// The name servers of the adapter that has the real route to the internet, 16
+// bytes each. How many. Remembers 5 seconds.
+@capabilities(ffi, net)
+fn around_dns(out: i64, max: i64) -> i64 {
+    let lock = read_i64(AROUND)
+    let now = mem_ms()
+    lock_take(lock)
+    let fake = read_i64(AROUND + 352)
+    if fake > 0 or read_i64(AROUND + 200) > now {
+        let have = if fake > 0 { fake } else { read_i64(AROUND + 208) }
+        let n = if have > max { max } else { have }
+        if n > 0 { kryos_mem_copy(out, AROUND + (if fake > 0 { 360 } else { 216 }), n * 16) }
+        lock_give(lock)
+        return n
+    }
+    lock_give(lock)
+
+    let knet = around_luid()
+    let probe = mem_new(16)
+    let way = mem_new(NET_WAY_SIZE)
+    net_parse("1.1.1.1", probe)
+    let mut ok = net_real_route(probe, knet, way) == 0
+    if not ok {
+        net_parse("2606:4700:4700::1111", probe)
+        ok = net_real_route(probe, knet, way) == 0
+    }
+    let found = mem_new(128)
+    let count = if ok { around_adapter_dns(read_i64(way + NET_WAY_LUID), found, 8) } else { 0 }
+    lock_take(lock)
+    write_i64(AROUND + 200, now + 5000)
+    write_i64(AROUND + 208, count)
+    kryos_mem_copy(AROUND + 216, found, 128)
+    lock_give(lock)
+    let n = if count > max { max } else { count }
+    if n > 0 { kryos_mem_copy(out, found, n * 16) }
+    free_bytes(probe, 16)
+    free_bytes(way, NET_WAY_SIZE)
+    free_bytes(found, 128)
+    return n
+}
+
+// One try by UDP. The length of the reply in r (65535 bytes), or -1.
+@capabilities(ffi, net)
+fn around_udp(server: i64, port: i64, src: i64, q: i64, n: i64, qend: i64, r: i64, ms: i64) -> i64 {
+    let fd = kryos_udp_open(src, 0)
+    if fd <= 0 { return -1 }
+    let from = mem_new(24)
+    let mut got = -1
+    if kryos_udp_send(fd, server, port, q, n) == n {
+        let until = mem_ms() + ms
+        while got < 0 {
+            let left = until - mem_ms()
+            if left <= 0 { break }
+            let m = kryos_udp_recv(fd, r, 65535, from, left)
+            if m < 0 { break }
+            if addr_same(from, server) and read_i64(from + 16) == port and nslook_reply(q, qend, r, m) { got = m }
+        }
+    }
+    kryos_udp_close(fd)
+    free_bytes(from, 24)
+    return got
+}
+
+@capabilities(ffi, net)
+fn around_read(fd: i64, buf: i64, n: i64, until: i64) -> bool {
+    let mut have = 0
+    while have < n {
+        let left = until - mem_ms()
+        if left <= 0 { return false }
+        let k = kryos_tcp_recv_within(fd, buf + have, n - have, left)
+        if k <= 0 { return false }
+        have = have + k
+    }
+    return true
+}
+
+// The same by TCP, for a reply that was cut short.
+@capabilities(ffi, net)
+fn around_tcp(server: i64, port: i64, src: i64, q: i64, n: i64, qend: i64, r: i64, ms: i64) -> i64 {
+    if ms <= 0 { return -1 }
+    let until = mem_ms() + ms
+    let fd = kryos_tcp_connect_addr(server, port, src, ms)
+    if fd <= 0 { return -1 }
+    let m = alloc(n + 2)
+    put16(m, n)
+    kryos_mem_copy(m + 2, q, n)
+    let mut got = -1
+    if kryos_tcp_send(fd, m, n + 2) == n + 2 and around_read(fd, m, 2, until) {
+        let size = get16(m)
+        if size >= 12 and around_read(fd, r, size, until) and nslook_reply(q, qend, r, size) { got = size }
+    }
+    free_bytes(m, n + 2)
+    tcp_close(fd)
+    return got
+}
+
+// One DNS question to the real adapter's name servers. The answer in out with
+// the asker's id: its length, or -1. It works while the tunnel is down and,
+// because knet.exe is allowed out, while the kill switch blocks.
+@capabilities(ffi, net)
+fn around_ask(msg: i64, n: i64, out: i64, room: i64, limit_ms: i64) -> i64 {
+    let name = alloc(272)
+    let qend = dns_query_end(msg, n, name)
+    free_bytes(name, 272)
+    if qend < 0 { return -1 }
+    let servers = mem_new(128)
+    let count = around_dns(servers, 8)
+    let port = if read_i64(AROUND + 352) > 0 { read_i64(AROUND + 344) } else { 53 }
+    let q = alloc(n)
+    kryos_mem_copy(q, msg, n)
+    // an id of our own
+    net_random(q, 2)
+    let r = alloc(65535)
+    let src = mem_new(16)
+    let until = mem_ms() + limit_ms
+    let mut got = -1
+    // a server's refusal, given when no other server says better
+    let mut kept = -1
+    let mut i = 0
+    while got < 0 and i < count * 2 and mem_ms() < until {
+        let server = servers + (i % count) * 16
+        i = i + 1
+        let here = addr_loopback(server)
+        if not here and not around_source(server, src) { continue }
+        let from = if here { 0 } else { src }
+        let left = until - mem_ms()
+        let mut m = around_udp(server, port, from, q, n, qend, r, if left < 1500 { left } else { 1500 })
+        if m < 0 { continue }
+        if (get16(r + 2) & 512) != 0 {
+            let t = alloc(65535)
+            let whole = around_tcp(server, port, from, q, n, qend, t, until - mem_ms())
+            if whole > 0 {
+                kryos_mem_copy(r, t, whole)
+                m = whole
+            }
+            free_bytes(t, 65535)
+        }
+        if m > room { continue }
+        kryos_mem_copy(out, r, m)
+        put16(out, get16(msg))
+        let code = get8(out + 3) & 15
+        if code == 0 or code == 3 { got = m } else { kept = m }
+    }
+    free_bytes(servers, 128)
+    free_bytes(q, n)
+    free_bytes(r, 65535)
+    free_bytes(src, 16)
+    return if got > 0 { got } else { kept }
+}
+
+// The addresses of a name, asked at home: IPv4 first. out: room for max
+// addresses of 16 bytes. How many. An address written as text is itself.
+@capabilities(ffi, net)
+fn around_resolve(name: str, out: i64, max: i64) -> i64 {
+    if max < 1 { return 0 }
+    if net_parse(name, out) { return 1 }
+    let q = mem_new(512)
+    let a = alloc(65535)
+    let mut count = 0
+    let n4 = dns_query(q, name, 1)
+    if n4 > 0 {
+        let r = around_ask(q, n4, a, 65535, 3000)
+        count = nslook_records(a, r, 1, out, max, 0)
+        // no reply at all: a second question would only wait as long again
+        if r > 0 {
+            let n6 = dns_query(q, name, 28)
+            let r6 = around_ask(q, n6, a, 65535, 3000)
+            count = nslook_records(a, r6, 28, out, max, count)
+        }
+    }
+    free_bytes(q, 512)
+    free_bytes(a, 65535)
+    return count
+}

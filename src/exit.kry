@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Which source address a connection gets, when it changes, and the list of
+// those in use. Everything lives in memory only: the seed and the site names are
+// never written anywhere. Safe from many threads.
+use mem
+use addr
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_random_bytes(p: i64, n: i64) -> i32
+    fn kryos_hmac_sha256_raw(key: i64, key_len: i64, data: i64, data_len: i64, out: i64) -> i64
+}
+
+// Every "New address", every other choice or range and every new time window of
+// the timer starts a generation. Rows of an older one stay only as long as they
+// have connections, and none of them is the current address.
+//
+// The state block:
+//   0 lock      8 choice    16 minutes   24 prefix bits   32 prefix (16)
+//   48 seed (32)            80 rows in the list           88 generation
+//   96 the timer's window   104 newest address (16)       120 its generation
+//   128 order: all 200 row indexes, those in the list first, newest first
+//   1728 rows, 200 of 312 bytes each
+// A row: 0 address (16), 16 since, 24 connections, 32 site (text slot, 272),
+// 304 generation
+let EXIT_STATE: i64 = exit_new_state()
+
+@capabilities(ffi, crypto)
+fn exit_new_state() -> i64 {
+    let s = mem_new(64128)
+    write_i64(s, lock_new())
+    // choice 2 = site, the default
+    write_i64(s + 8, 2)
+    write_i64(s + 16, 10)
+    write_i64(s + 88, 1)
+    let mut i = 0
+    while i < 200 {
+        write_i64(s + 128 + i * 8, i)
+        i = i + 1
+    }
+    exit_random(s + 48, 32)
+    return s
+}
+
+// Without random numbers there is nothing safe to do.
+@capabilities(ffi, crypto)
+fn exit_random(p: i64, n: i64) {
+    if kryos_random_bytes(p, n) != 0 {
+        throw "Windows gave no random numbers. Restart knet."
+    }
+}
+
+// choice: server, fixed, site, timer or connection; anything else is site.
+// prefix is the server's, bits 32 to 120; with anything else no address is made.
+@capabilities(ffi, crypto)
+fn exit_set(choice: str, minutes: i64, prefix: i64, bits: i64) {
+    let mut c = 2
+    if choice == "server" { c = 0 }
+    if choice == "fixed" { c = 1 }
+    if choice == "timer" { c = 3 }
+    if choice == "connection" { c = 4 }
+    let mut m = minutes
+    if m < 1 { m = 1 }
+    if m > 525600 { m = 525600 }
+    let s = EXIT_STATE
+    let l = read_i64(s)
+    lock_take(l)
+    let good = prefix != 0 and bits >= 32 and bits <= 120
+    let b = if good { bits } else { 0 }
+    let changed = c != read_i64(s + 8) or b != read_i64(s + 24) or (good and not addr_same(prefix, s + 32)) or (c == 3 and m != read_i64(s + 16))
+    write_i64(s + 8, c)
+    write_i64(s + 16, m)
+    write_i64(s + 24, b)
+    if good { addr_copy(s + 32, prefix) }
+    // the same settings again, as after every reconnect, change nothing
+    if changed { exit_next_gen(s) }
+    lock_give(l)
+}
+
+// "New address": a new seed.
+@capabilities(ffi, crypto)
+fn exit_new() {
+    let s = EXIT_STATE
+    let l = read_i64(s)
+    lock_take(l)
+    exit_random(s + 48, 32)
+    exit_next_gen(s)
+    lock_give(l)
+}
+
+// Takes the row at place p of the order out of the list. Lock held.
+@capabilities(ffi)
+fn exit_remove(s: i64, p: i64) {
+    let count = read_i64(s + 80)
+    let index = read_i64(s + 128 + p * 8)
+    let mut i = p
+    while i < count - 1 {
+        write_i64(s + 128 + i * 8, read_i64(s + 128 + (i + 1) * 8))
+        i = i + 1
+    }
+    write_i64(s + 128 + (count - 1) * 8, index)
+    write_i64(s + 80, count - 1)
+}
+
+// Lock held.
+@capabilities(ffi)
+fn exit_next_gen(s: i64) {
+    write_i64(s + 88, read_i64(s + 88) + 1)
+    let mut i = read_i64(s + 80) - 1
+    while i >= 0 {
+        if read_i64(exit_row(s, read_i64(s + 128 + i * 8)) + 24) == 0 { exit_remove(s, i) }
+        i = i - 1
+    }
+}
+
+// With the timer a new window is a change by itself. Lock held.
+@capabilities(ffi)
+fn exit_turn(s: i64, now: i64) {
+    if read_i64(s + 8) != 3 { return }
+    let window = now / (read_i64(s + 16) * 60)
+    if window != read_i64(s + 96) {
+        write_i64(s + 96, window)
+        exit_next_gen(s)
+    }
+}
+
+// The generation now. Read it before exit_for, and hand it to exit_note_from.
+@capabilities(ffi, crypto)
+fn exit_generation(now: i64) -> i64 {
+    let s = EXIT_STATE
+    let l = read_i64(s)
+    lock_take(l)
+    exit_turn(s, now)
+    let gen = read_i64(s + 88)
+    lock_give(l)
+    return gen
+}
+
+// Is this a usable address? Its own part (after the prefix) must be at least
+// 65536, or at least 2 when the prefix leaves only 16 bits or fewer.
+@capabilities(ffi)
+fn exit_good(A: i64, bits: i64) -> bool {
+    let mut high = 0
+    let mut low = 0
+    let mut i = 0
+    while i < 16 {
+        let mut own = 0
+        let left = bits - i * 8
+        if left <= 0 {
+            own = get8(A + i)
+        } elif left < 8 {
+            own = get8(A + i) & (255 >> left)
+        }
+        if i < 14 { high = high | own } else { low = low * 256 + own }
+        i = i + 1
+    }
+    if bits >= 112 { return low >= 2 }
+    return high != 0
+}
+
+// The site a host counts as. A UDP flow has no host, and "" ends the list, so
+// whatever is no host shares one name. It also keeps broken UTF-8 out.
+@capabilities(ffi)
+fn exit_key(host: str) -> str {
+    if not host_valid(host) { return "(no name)" }
+    return host_site(host)
+}
+
+// str_to_ptr of a local string never frees it (a Kryos leak); of a parameter it
+// does. So strings are copied out here.
+@capabilities(ffi)
+fn exit_copy(to: i64, s: str) -> i64 {
+    let n = len(s)
+    if n > 0 { mem_copy(to, str_to_ptr(s), n) }
+    return n
+}
+
+// Writes the 16-byte source address for this connection; all zero means the
+// server's own.
+@capabilities(ffi, crypto)
+fn exit_for(host: str, now: i64, out: i64) {
+    mem_zero(out, 16)
+    // 0 seed (32), 32 prefix (16), 48 digest or random bytes (32), 80 message (300)
+    let w = mem_new(384)
+    let s = EXIT_STATE
+    let l = read_i64(s)
+    lock_take(l)
+    let choice = read_i64(s + 8)
+    let minutes = read_i64(s + 16)
+    let bits = read_i64(s + 24)
+    addr_copy(w + 32, s + 32)
+    mem_copy(w, s + 48, 32)
+    lock_give(l)
+
+    if choice != 0 and bits != 0 {
+        let msg = w + 80
+        put8(msg, choice)
+        let mut n = 13
+        if choice == 2 { n = 13 + exit_copy(msg + 13, exit_key(host)) }
+        if choice == 3 { write_i64(msg + 5, now / (minutes * 60)) }
+        let mut tries = 0
+        while tries < 1000 {
+            if choice == 4 {
+                exit_random(w + 48, 16)
+            } else {
+                put32(msg + 1, tries)
+                kryos_hmac_sha256_raw(w, 32, msg, n, w + 48)
+            }
+            addr_make(out, w + 32, bits, w + 48)
+            if exit_good(out, bits) { break }
+            mem_zero(out, 16)
+            tries = tries + 1
+        }
+    }
+    mem_zero(w, 384)
+    free_bytes(w, 384)
+}
+
+// Seconds from now until the address changes by itself (timer), else 0.
+@capabilities(ffi, crypto)
+fn exit_next_change(now: i64) -> i64 {
+    let s = EXIT_STATE
+    let l = read_i64(s)
+    lock_take(l)
+    let choice = read_i64(s + 8)
+    let period = read_i64(s + 16) * 60
+    let bits = read_i64(s + 24)
+    lock_give(l)
+    if choice != 3 or bits == 0 { return 0 }
+    return period - now % period
+}
+
+// --- the list ----------------------------------------------------------------
+
+fn exit_row(s: i64, index: i64) -> i64 { return s + 1728 + index * 312 }
+
+// The place in the order (0 = newest) of the row for this site and address, or
+// -1. Call with the lock held.
+@capabilities(ffi)
+fn exit_find(s: i64, site: str, A: i64) -> i64 {
+    let count = read_i64(s + 80)
+    let n = len(site)
+    let t = str_to_ptr(site)
+    let mut i = 0
+    while i < count {
+        let r = exit_row(s, read_i64(s + 128 + i * 8))
+        if addr_same(r, A) and read_i64(r + 32) == n and mem_same(r + 40, t, n) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// Puts the row at place p of the order in front. Lock held.
+@capabilities(ffi)
+fn exit_front(s: i64, p: i64) {
+    let index = read_i64(s + 128 + p * 8)
+    let mut i = p
+    while i > 0 {
+        write_i64(s + 128 + i * 8, read_i64(s + 128 + (i - 1) * 8))
+        i = i - 1
+    }
+    write_i64(s + 128, index)
+}
+
+// A connection to host uses A from now on. The server's own address (all zero)
+// is not listed.
+@capabilities(ffi, crypto)
+fn exit_note(host: str, A: i64, now: i64) {
+    exit_note_from(host, A, now, exit_generation(now))
+}
+
+// gen: the generation A was made in. A connection that was still being opened
+// when "New address" was pressed is listed, but its address is not the current one.
+@capabilities(ffi, crypto)
+fn exit_note_from(host: str, A: i64, now: i64, gen: i64) {
+    if addr_none(A) { return }
+    let site = exit_key(host)
+    let s = EXIT_STATE
+    let l = read_i64(s)
+    lock_take(l)
+    exit_turn(s, now)
+    let current = gen == read_i64(s + 88)
+    let mut newest = false
+    let found = exit_find(s, site, A)
+    if found >= 0 {
+        let r = exit_row(s, read_i64(s + 128 + found * 8))
+        write_i64(r + 24, read_i64(r + 24) + 1)
+        if current and read_i64(r + 304) != gen {
+            write_i64(r + 304, gen)
+            exit_front(s, found)
+            newest = true
+        }
+    } else {
+        newest = current
+        let mut count = read_i64(s + 80)
+        if count >= 200 {
+            // full: the oldest without a connection goes. A row with one stays,
+            // so with 200 of those the new one is not listed.
+            let mut p = 199
+            while p >= 0 and read_i64(exit_row(s, read_i64(s + 128 + p * 8)) + 24) > 0 { p = p - 1 }
+            if p >= 0 {
+                exit_remove(s, p)
+                count = 199
+            }
+        }
+        if count < 200 {
+            let r = exit_row(s, read_i64(s + 128 + count * 8))
+            addr_copy(r, A)
+            write_i64(r + 16, now)
+            write_i64(r + 24, 1)
+            text_put(r + 32, 272, site)
+            write_i64(r + 304, gen)
+            write_i64(s + 80, count + 1)
+            exit_front(s, count)
+        }
+    }
+    if newest {
+        addr_copy(s + 104, A)
+        write_i64(s + 120, gen)
+    }
+    lock_give(l)
+}
+
+@capabilities(ffi, crypto)
+fn exit_done(host: str, A: i64) {
+    if addr_none(A) { return }
+    let site = exit_key(host)
+    let s = EXIT_STATE
+    let l = read_i64(s)
+    let now = time_now()
+    lock_take(l)
+    let found = exit_find(s, site, A)
+    if found >= 0 {
+        let r = exit_row(s, read_i64(s + 128 + found * 8))
+        let c = read_i64(r + 24)
+        if c > 0 { write_i64(r + 24, c - 1) }
+        // An old address goes with its last connection. So does one made for a
+        // single connection: it is never used again.
+        if c <= 1 and (read_i64(r + 304) != read_i64(s + 88) or read_i64(s + 8) == 4) { exit_remove(s, found) }
+    }
+    exit_turn(s, now)
+    lock_give(l)
+}
+
+// (site, address, since, connections) of the i-th newest; site "" past the end.
+@capabilities(ffi, crypto)
+fn exit_list(i: i64) -> (str, str, i64, i64) {
+    let s = EXIT_STATE
+    let l = read_i64(s)
+    let now = time_now()
+    lock_take(l)
+    exit_turn(s, now)
+    let mut site = ""
+    let mut address = ""
+    let mut since = 0
+    let mut connections = 0
+    if i >= 0 and i < read_i64(s + 80) {
+        let r = exit_row(s, read_i64(s + 128 + i * 8))
+        site = text_get(r + 32)
+        address = addr_text(r)
+        since = read_i64(r + 16)
+        connections = read_i64(r + 24)
+    }
+    lock_give(l)
+    return (site, address, since, connections)
+}
+
+// The newest address used since the last change, "" when there was none yet.
+@capabilities(ffi, crypto)
+fn exit_current() -> str {
+    let s = EXIT_STATE
+    let l = read_i64(s)
+    let now = time_now()
+    lock_take(l)
+    exit_turn(s, now)
+    let mut address = ""
+    if read_i64(s + 120) == read_i64(s + 88) { address = addr_text(s + 104) }
+    lock_give(l)
+    return address
+}
+
+// The rows in the list now.
+@capabilities(ffi, crypto)
+fn exit_used() -> i64 {
+    let s = EXIT_STATE
+    let l = read_i64(s)
+    let now = time_now()
+    lock_take(l)
+    exit_turn(s, now)
+    let n = read_i64(s + 80)
+    lock_give(l)
+    return n
+}

@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Test: leaks, speed, addresses and dns through a real local tunnel.
+use mem
+use addr
+use wire
+use exit
+use pool
+use proxy
+use server
+use tools
+use web
+use json
+
+@capabilities(all)
+fn run(name: str, host: str) {
+    let d = json_read("{{\"host\":\"" + host + "\"}}")
+    let t = web_ms()
+    let id = tools_start(name, d)
+    json_done(d)
+    if id < 0 {
+        println("start said {id}")
+        return
+    }
+    loop {
+        let w = json_new()
+        tools_job(id, w)
+        let out = json_take(w)
+        if not contains(out, "\"state\":\"running\"") {
+            println(name + " " + out)
+            println("took { web_ms() - t } ms")
+            return
+        }
+        sleep(100)
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    if a[1] == "setup" {
+        println(server_setup(a[2], "127.0.0.1", parse_int(a[3]), ""))
+    } elif a[1] == "server" {
+        server_main(a[2], true, parse_int(a[3]), 0)
+    } else {
+        let pin = mem_new(32)
+        let token = mem_new(32)
+        let (host, port) = pair_read(a[2], pin, token)
+        let lo = mem_new(16)
+        addr_read("127.0.0.1", lo)
+        pool_set(lo, 1, port, pin, token)
+        println("pool_open " + to_string(pool_open(8000)))
+        println("proxy on " + to_string(proxy_start(23611) > 0))
+        let prefix = mem_new(16)
+        let public4 = mem_new(16)
+        let (flags, bits) = pool_hello(prefix, public4)
+        exit_set(a[3], 10, prefix, bits)
+        run("leaks", "")
+        run("addresses", "")
+        run("dns", "example.com")
+        run("speed", "")
+        proxy_stop()
+        pool_stop()
+    }
+}

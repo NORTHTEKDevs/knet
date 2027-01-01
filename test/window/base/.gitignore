@@ -1,0 +1,7 @@
+base.exe
+base.exp
+base.lib
+src/mem.kry
+src/json.kry
+src/doc.kry
+src/store.kry

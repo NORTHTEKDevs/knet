@@ -1,0 +1,3 @@
+out/
+src/*.kry
+!src/main.kry

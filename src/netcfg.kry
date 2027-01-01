@@ -1,0 +1,562 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Addresses, routes and DNS through IP Helper, and the generated addresses on
+// this PC's own network. Everything written here lives only in Windows'
+// active store, so a restart of the PC removes it.
+//
+// Addresses are 16 raw bytes (IPv4 as ::ffff:a.b.c.d). Functions that change
+// something return the Windows error code, 0 when done. In a dry run they only
+// print the call.
+use mem
+use win
+use std::ffi::{open, sym, call1, call2, call3, read_i16, read_i32, read_i64, write_i16, write_i32, write_i64, write_i8}
+
+extern {
+    fn kryos_net_parse_ip(text: i64, len: i64, out: i64) -> i64
+    fn kryos_net_ip_text(addr: i64, out: i64, room: i64) -> i64
+}
+
+// --- dry run -----------------------------------------------------------------
+
+// Shared slots: 150 dry run, 151 the call that must fail, 152 calls so far.
+@capabilities(ffi)
+fn net_dry() -> bool { return g_get(150) == 1 }
+
+// Turns the dry run on. fail_at: the number of the changing call that reports
+// "access denied", 0 for none.
+@capabilities(ffi)
+fn net_dry_start(fail_at: i64) {
+    g_set(150, 1)
+    g_set(151, fail_at)
+    g_set(152, 0)
+}
+
+@capabilities(ffi)
+fn net_dry_calls() -> i64 { return g_get(152) }
+
+// Writes one planned call and says what it "returned".
+@capabilities(ffi)
+fn net_plan(line: str) -> i64 {
+    let n = g_add(152, 1)
+    if n == g_get(151) {
+        println("PLAN " + line + " -> FAILED")
+        return 5
+    }
+    println("PLAN " + line)
+    return 0
+}
+
+// --- Windows DLLs ------------------------------------------------------------
+
+// A DLL of Windows itself, taken from System32 only, never from our folder.
+@capabilities(ffi)
+fn net_dll(name: str) -> i64 {
+    let k = open("kernel32.dll")
+    let w = win_wide(name)
+    let h = call3(sym(k, "LoadLibraryExW"), w, 0, 2048)
+    win_wfree(w)
+    return h
+}
+
+@capabilities(ffi)
+fn net_fn(dll: str, name: str) -> i64 {
+    let h = net_dll(dll)
+    if h == 0 { return 0 }
+    return sym(h, name)
+}
+
+// Any number of arguments. 127 (procedure not found) when the function is
+// missing.
+@capabilities(ffi)
+fn net_call(dll: str, name: str, a: [i64]) -> i64 {
+    let f = net_fn(dll, name)
+    if f == 0 { return 127 }
+    return win_calln(f, a)
+}
+
+// For functions that return a Windows error code.
+@capabilities(ffi)
+fn net_code(dll: str, name: str, a: [i64]) -> i64 { return net_call(dll, name, a) & 4294967295 }
+
+@capabilities(ffi)
+fn net_last_error() -> i64 { return win_error() & 4294967295 }
+
+// n random bytes from Windows (RtlGenRandom).
+@capabilities(ffi)
+fn net_random(p: i64, n: i64) -> bool {
+    return (call2(net_fn("advapi32.dll", "SystemFunction036"), p, n) & 255) != 0
+}
+
+// --- addresses ---------------------------------------------------------------
+
+@capabilities(ffi)
+fn net_parse(text: str, out: i64) -> bool {
+    mem_zero(out, 16)
+    return kryos_net_parse_ip(str_to_ptr(text), len(text), out) == 1
+}
+
+@capabilities(ffi)
+fn net_text(addr: i64) -> str {
+    let out = mem_new(64)
+    let n = kryos_net_ip_text(addr, out, 64)
+    let mut s = ""
+    if n > 0 { s = buf_to_str(out, n) }
+    free_bytes(out, 64)
+    return s
+}
+
+@capabilities(ffi)
+fn net_is_v4(a: i64) -> bool {
+    return read_i64(a) == 0 and (read_i32(a + 8) & 4294967295) == 4294901760
+}
+
+@capabilities(ffi)
+fn net_is_zero(a: i64) -> bool { return read_i64(a) == 0 and read_i64(a + 8) == 0 }
+
+// True when the first `bits` bits of the two 16 byte addresses agree.
+@capabilities(ffi)
+fn net_prefix_same(a: i64, b: i64, bits: i64) -> bool {
+    let mut i = 0
+    let mut left = bits
+    while left >= 8 {
+        if get8(a + i) != get8(b + i) { return false }
+        i = i + 1
+        left = left - 8
+    }
+    if left == 0 { return true }
+    let mask = (255 << (8 - left)) & 255
+    return (get8(a + i) & mask) == (get8(b + i) & mask)
+}
+
+// SOCKADDR_INET, 28 bytes: family, port, then the IPv4 address at 4 or the
+// IPv6 address at 8. 2 is AF_INET, 23 is AF_INET6.
+@capabilities(ffi)
+fn net_sa_write(p: i64, addr: i64) {
+    mem_zero(p, 28)
+    if net_is_v4(addr) {
+        write_i16(p, 2)
+        mem_copy(p + 4, addr + 12, 4)
+    } else {
+        write_i16(p, 23)
+        mem_copy(p + 8, addr, 16)
+    }
+}
+
+// The other way round. An all-zero address of either family becomes 16 zeros.
+@capabilities(ffi)
+fn net_sa_read(p: i64, out: i64) {
+    mem_zero(out, 16)
+    let family = read_i16(p) & 65535
+    if family == 2 {
+        if (read_i32(p + 4) & 4294967295) != 0 {
+            write_i8(out + 10, 255)
+            write_i8(out + 11, 255)
+            mem_copy(out + 12, p + 4, 4)
+        }
+    } elif family == 23 {
+        mem_copy(out, p + 8, 16)
+    }
+}
+
+@capabilities(ffi)
+fn net_family(addr: i64) -> i64 { return if net_is_v4(addr) { 2 } else { 23 } }
+
+// --- structures --------------------------------------------------------------
+
+// MIB_IPFORWARD_ROW2
+let NET_ROUTE_SIZE: i64 = 104
+let NET_ROUTE_LUID: i64 = 0
+let NET_ROUTE_INDEX: i64 = 8
+let NET_ROUTE_DEST: i64 = 12
+let NET_ROUTE_DEST_LEN: i64 = 40
+let NET_ROUTE_HOP: i64 = 44
+let NET_ROUTE_METRIC: i64 = 84
+let NET_ROUTE_PROTOCOL: i64 = 88
+
+// MIB_UNICASTIPADDRESS_ROW
+let NET_ADDR_SIZE: i64 = 80
+let NET_ADDR_ADDRESS: i64 = 0
+let NET_ADDR_LUID: i64 = 32
+let NET_ADDR_PREFIX_ORIGIN: i64 = 44
+let NET_ADDR_VALID: i64 = 52
+let NET_ADDR_PREFERRED: i64 = 56
+let NET_ADDR_PREFIX_LEN: i64 = 60
+let NET_ADDR_SKIP: i64 = 61
+let NET_ADDR_DAD: i64 = 64
+
+// MIB_IPFORWARD_TABLE2 and MIB_UNICASTIPADDRESS_TABLE: the count, then rows
+let NET_TABLE_FIRST: i64 = 8
+
+// MIB_IPINTERFACE_ROW
+let NET_IF_SIZE: i64 = 168
+let NET_IF_FAMILY: i64 = 0
+let NET_IF_LUID: i64 = 8
+let NET_IF_AUTO_METRIC: i64 = 44
+let NET_IF_DAD_TRANSMITS: i64 = 56
+let NET_IF_SITE_PREFIX: i64 = 144
+let NET_IF_METRIC: i64 = 148
+let NET_IF_MTU: i64 = 152
+let NET_IF_CONNECTED: i64 = 156
+
+// DNS_INTERFACE_SETTINGS
+let NET_DNS_SIZE: i64 = 64
+let NET_DNS_VERSION: i64 = 0
+let NET_DNS_FLAGS: i64 = 8
+let NET_DNS_SERVERS: i64 = 24
+
+// row: NET_ROUTE_SIZE bytes. A route added by a program (protocol 3), with no
+// next hop for one that is directly on the link.
+@capabilities(ffi)
+fn net_route_row(row: i64, luid: i64, dest: i64, bits: i64, hop: i64, metric: i64) {
+    mem_zero(row, NET_ROUTE_SIZE)
+    call1(net_fn("iphlpapi.dll", "InitializeIpForwardEntry"), row)
+    write_i64(row + NET_ROUTE_LUID, luid)
+    net_sa_write(row + NET_ROUTE_DEST, dest)
+    write_i8(row + NET_ROUTE_DEST_LEN, bits)
+    net_sa_write(row + NET_ROUTE_HOP, hop)
+    // a next hop of 0.0.0.0 and :: must carry the family of the destination
+    write_i16(row + NET_ROUTE_HOP, net_family(dest))
+    if net_is_zero(hop) { mem_zero(row + NET_ROUTE_HOP + 2, 26) }
+    write_i32(row + NET_ROUTE_METRIC, metric)
+    write_i32(row + NET_ROUTE_PROTOCOL, 3)
+}
+
+// row: NET_ADDR_SIZE bytes. Usable at once (preferred); skip: Windows never
+// picks it as a source by itself.
+@capabilities(ffi)
+fn net_address_row(row: i64, luid: i64, addr: i64, bits: i64, skip: bool) {
+    mem_zero(row, NET_ADDR_SIZE)
+    call1(net_fn("iphlpapi.dll", "InitializeUnicastIpAddressEntry"), row)
+    net_sa_write(row + NET_ADDR_ADDRESS, addr)
+    write_i64(row + NET_ADDR_LUID, luid)
+    write_i8(row + NET_ADDR_PREFIX_LEN, bits)
+    write_i8(row + NET_ADDR_SKIP, if skip { 1 } else { 0 })
+    write_i32(row + NET_ADDR_DAD, 4)
+}
+
+// s: NET_DNS_SIZE bytes; servers: a UTF-16 list such as "10.99.0.1", or an
+// empty one to take ours away. Flags: 2 name servers, 1 they are IPv6.
+@capabilities(ffi)
+fn net_dns_struct(s: i64, v6: bool, servers: i64) {
+    mem_zero(s, NET_DNS_SIZE)
+    write_i32(s + NET_DNS_VERSION, 1)
+    write_i64(s + NET_DNS_FLAGS, if v6 { 3 } else { 2 })
+    write_i64(s + NET_DNS_SERVERS, servers)
+}
+
+// --- changes -----------------------------------------------------------------
+
+@capabilities(ffi)
+fn net_route_words(luid: i64, dest: i64, bits: i64, hop: i64) -> str {
+    return "luid=" + to_string(luid) + " to=" + net_text(dest) + "/" + to_string(bits) + " via=" + (if net_is_zero(hop) { "link" } else { net_text(hop) })
+}
+
+// 5010 (already there) counts as done.
+@capabilities(ffi)
+fn net_add_route(luid: i64, dest: i64, bits: i64, hop: i64, metric: i64) -> i64 {
+    if net_dry() { return net_plan("CreateIpForwardEntry2 " + net_route_words(luid, dest, bits, hop) + " metric=" + to_string(metric)) }
+    let row = mem_new(NET_ROUTE_SIZE)
+    net_route_row(row, luid, dest, bits, hop, metric)
+    let code = net_code("iphlpapi.dll", "CreateIpForwardEntry2", [row])
+    free_bytes(row, NET_ROUTE_SIZE)
+    return if code == 5010 { 0 } else { code }
+}
+
+// 1168 (not there) counts as done.
+@capabilities(ffi)
+fn net_del_route(luid: i64, dest: i64, bits: i64, hop: i64) -> i64 {
+    if net_dry() { return net_plan("DeleteIpForwardEntry2 " + net_route_words(luid, dest, bits, hop)) }
+    let row = mem_new(NET_ROUTE_SIZE)
+    net_route_row(row, luid, dest, bits, hop, 0)
+    let code = net_code("iphlpapi.dll", "DeleteIpForwardEntry2", [row])
+    free_bytes(row, NET_ROUTE_SIZE)
+    return if code == 1168 or code == 2 { 0 } else { code }
+}
+
+@capabilities(ffi)
+fn net_add_address(luid: i64, addr: i64, bits: i64, skip: bool) -> i64 {
+    if net_dry() { return net_plan("CreateUnicastIpAddressEntry luid=" + to_string(luid) + " addr=" + net_text(addr) + "/" + to_string(bits) + " skip_as_source=" + to_string(skip)) }
+    let row = mem_new(NET_ADDR_SIZE)
+    net_address_row(row, luid, addr, bits, skip)
+    let code = net_code("iphlpapi.dll", "CreateUnicastIpAddressEntry", [row])
+    free_bytes(row, NET_ADDR_SIZE)
+    return if code == 5010 { 0 } else { code }
+}
+
+@capabilities(ffi)
+fn net_del_address(luid: i64, addr: i64) -> i64 {
+    if net_dry() { return net_plan("DeleteUnicastIpAddressEntry luid=" + to_string(luid) + " addr=" + net_text(addr)) }
+    let row = mem_new(NET_ADDR_SIZE)
+    net_address_row(row, luid, addr, 128, false)
+    let code = net_code("iphlpapi.dll", "DeleteUnicastIpAddressEntry", [row])
+    free_bytes(row, NET_ADDR_SIZE)
+    return if code == 1168 or code == 2 { 0 } else { code }
+}
+
+// Reads the interface's row. v6 picks the IPv6 one.
+@capabilities(ffi)
+fn net_interface(luid: i64, v6: bool, row: i64) -> i64 {
+    mem_zero(row, NET_IF_SIZE)
+    call1(net_fn("iphlpapi.dll", "InitializeIpInterfaceEntry"), row)
+    write_i16(row + NET_IF_FAMILY, if v6 { 23 } else { 2 })
+    write_i64(row + NET_IF_LUID, luid)
+    return net_code("iphlpapi.dll", "GetIpInterfaceEntry", [row])
+}
+
+// MTU and metric of the knet adapter.
+@capabilities(ffi)
+fn net_set_interface(luid: i64, v6: bool, mtu: i64, metric: i64) -> i64 {
+    if net_dry() { return net_plan("SetIpInterfaceEntry luid=" + to_string(luid) + " ipv6=" + to_string(v6) + " mtu=" + to_string(mtu) + " metric=" + to_string(metric)) }
+    let row = mem_new(NET_IF_SIZE)
+    let mut code = net_interface(luid, v6, row)
+    // a new adapter's interface can take a moment to appear (1168 not found)
+    let mut waited = 0
+    while (code == 1168 or code == 2) and waited < 5000 {
+        sleep(100)
+        waited = waited + 100
+        code = net_interface(luid, v6, row)
+    }
+    if code == 0 {
+        // Windows refuses a set with what get returned here for IPv4
+        write_i32(row + NET_IF_SITE_PREFIX, 0)
+        write_i8(row + NET_IF_AUTO_METRIC, 0)
+        write_i32(row + NET_IF_METRIC, metric)
+        write_i32(row + NET_IF_MTU, mtu)
+        write_i32(row + NET_IF_DAD_TRANSMITS, 0)
+        code = net_code("iphlpapi.dll", "SetIpInterfaceEntry", [row])
+    }
+    free_bytes(row, NET_IF_SIZE)
+    return code
+}
+
+// The adapter's GUID, 16 bytes into out.
+@capabilities(ffi)
+fn net_luid_guid(luid: i64, out: i64) -> i64 {
+    let l = mem_new(8)
+    write_i64(l, luid)
+    let code = net_code("iphlpapi.dll", "ConvertInterfaceLuidToGuid", [l, out])
+    free_bytes(l, 8)
+    return code
+}
+
+// servers "" clears them. SetInterfaceDnsSettings takes the GUID by value,
+// which on x64 means a pointer to a copy.
+@capabilities(ffi)
+fn net_set_dns(luid: i64, v6: bool, servers: str) -> i64 {
+    if net_dry() { return net_plan("SetInterfaceDnsSettings luid=" + to_string(luid) + " ipv6=" + to_string(v6) + " servers=" + (if len(servers) == 0 { "none" } else { servers })) }
+    let guid = mem_new(16)
+    let mut code = net_luid_guid(luid, guid)
+    if code == 0 {
+        let w = win_wide(servers)
+        let s = mem_new(NET_DNS_SIZE)
+        net_dns_struct(s, v6, w)
+        code = net_code("iphlpapi.dll", "SetInterfaceDnsSettings", [guid, s])
+        free_bytes(s, NET_DNS_SIZE)
+        win_wfree(w)
+    }
+    free_bytes(guid, 16)
+    return code
+}
+
+// --- reading the network -----------------------------------------------------
+
+// out (48 bytes): luid, interface index, next hop (16, zeros when on the
+// link), our source address (16).
+let NET_WAY_SIZE: i64 = 48
+let NET_WAY_LUID: i64 = 0
+let NET_WAY_INDEX: i64 = 8
+let NET_WAY_HOP: i64 = 16
+let NET_WAY_SOURCE: i64 = 32
+
+// What Windows would do to reach dest (GetBestRoute2). luid 0: any interface;
+// otherwise only that one. Our own adapter wins once its routes exist, so use
+// net_real_route then.
+@capabilities(ffi)
+fn net_best_route(dest: i64, luid: i64, out: i64) -> i64 {
+    mem_zero(out, NET_WAY_SIZE)
+    let sa = mem_new(28)
+    let row = mem_new(NET_ROUTE_SIZE)
+    let src = mem_new(28)
+    let l = mem_new(8)
+    net_sa_write(sa, dest)
+    write_i64(l, luid)
+    let code = net_code("iphlpapi.dll", "GetBestRoute2", [if luid == 0 { 0 } else { l }, 0, 0, sa, 0, row, src])
+    if code == 0 {
+        write_i64(out + NET_WAY_LUID, read_i64(row + NET_ROUTE_LUID))
+        write_i64(out + NET_WAY_INDEX, read_i32(row + NET_ROUTE_INDEX) & 4294967295)
+        net_sa_read(row + NET_ROUTE_HOP, out + NET_WAY_HOP)
+        net_sa_read(src, out + NET_WAY_SOURCE)
+    }
+    free_bytes(sa, 28)
+    free_bytes(row, NET_ROUTE_SIZE)
+    free_bytes(src, 28)
+    free_bytes(l, 8)
+    return code
+}
+
+// The metric of a connected interface, -1 when it is not connected.
+@capabilities(ffi)
+fn net_interface_metric(luid: i64, v6: bool) -> i64 {
+    let row = mem_new(NET_IF_SIZE)
+    let mut m = -1
+    if net_interface(luid, v6, row) == 0 and get8(row + NET_IF_CONNECTED) != 0 {
+        m = read_i32(row + NET_IF_METRIC) & 4294967295
+    }
+    free_bytes(row, NET_IF_SIZE)
+    return m
+}
+
+// The way to dest that does not use the interface `skip`, also while our
+// default routes are in place: longest prefix, then lowest metric, over the
+// route table. Host routes through a gateway are left out, because ours are
+// exactly that and go stale when the network changes. 1232: no way at all.
+@capabilities(ffi)
+fn net_real_route(dest: i64, skip: i64, out: i64) -> i64 {
+    mem_zero(out, NET_WAY_SIZE)
+    let v4 = net_is_v4(dest)
+    let pt = mem_new(8)
+    let code = net_code("iphlpapi.dll", "GetIpForwardTable2", [if v4 { 2 } else { 23 }, pt])
+    if code != 0 {
+        free_bytes(pt, 8)
+        return code
+    }
+    let table = read_i64(pt)
+    let n = read_i32(table) & 4294967295
+    let pre = mem_new(16)
+    let hop = mem_new(16)
+    let full = if v4 { 32 } else { 128 }
+    let shift = if v4 { 96 } else { 0 }
+    let mut best_len = -1
+    let mut best_metric = 0
+    let mut best_luid = 0
+    let mut i = 0
+    while i < n {
+        let row = table + NET_TABLE_FIRST + i * NET_ROUTE_SIZE
+        i = i + 1
+        let luid = read_i64(row + NET_ROUTE_LUID)
+        let bits = get8(row + NET_ROUTE_DEST_LEN)
+        net_sa_read(row + NET_ROUTE_DEST, pre)
+        if v4 and net_is_zero(pre) {
+            write_i8(pre + 10, 255)
+            write_i8(pre + 11, 255)
+        }
+        net_sa_read(row + NET_ROUTE_HOP, hop)
+        if luid != skip and bits <= full and bits >= best_len and net_prefix_same(pre, dest, bits + shift) and (bits < full or net_is_zero(hop)) {
+            let im = net_interface_metric(luid, not v4)
+            if im >= 0 {
+                let metric = im + (read_i32(row + NET_ROUTE_METRIC) & 4294967295)
+                if bits > best_len or metric < best_metric {
+                    best_len = bits
+                    best_metric = metric
+                    best_luid = luid
+                    write_i64(out + NET_WAY_INDEX, read_i32(row + NET_ROUTE_INDEX) & 4294967295)
+                    mem_copy(out + NET_WAY_HOP, hop, 16)
+                }
+            }
+        }
+    }
+    call1(net_fn("iphlpapi.dll", "FreeMibTable"), table)
+    free_bytes(pt, 8)
+    free_bytes(pre, 16)
+    free_bytes(hop, 16)
+    if best_len < 0 { return 1232 }
+    write_i64(out + NET_WAY_LUID, best_luid)
+    // the source Windows would use on that interface
+    let way = mem_new(NET_WAY_SIZE)
+    if net_best_route(dest, best_luid, way) == 0 { mem_copy(out + NET_WAY_SOURCE, way + NET_WAY_SOURCE, 16) }
+    free_bytes(way, NET_WAY_SIZE)
+    return 0
+}
+
+// For a connection that must not go through the knet adapter (a direct one in
+// mode "everything"): the address to bind to. False when there is no way.
+@capabilities(ffi)
+fn net_direct_source(dest: i64, knet_luid: i64, out: i64) -> bool {
+    let way = mem_new(NET_WAY_SIZE)
+    let ok = net_real_route(dest, knet_luid, way) == 0 and not net_is_zero(way + NET_WAY_SOURCE)
+    mem_copy(out, way + NET_WAY_SOURCE, 16)
+    free_bytes(way, NET_WAY_SIZE)
+    return ok
+}
+
+// The LUID of the adapter with this name ("knet", "Wi-Fi"), 0 when none.
+@capabilities(ffi)
+fn net_luid_of(name: str) -> i64 {
+    let w = win_wide(name)
+    let l = mem_new(8)
+    let mut luid = 0
+    if net_code("iphlpapi.dll", "ConvertInterfaceAliasToLuid", [w, l]) == 0 { luid = read_i64(l) }
+    free_bytes(l, 8)
+    win_wfree(w)
+    return luid
+}
+
+// MIB_IF_ROW2
+let NET_ROW2_SIZE: i64 = 1352
+let NET_ROW2_STATE: i64 = 1156
+
+// Is an adapter with this name present? After a power cut Windows still knows
+// the name of one that is gone.
+@capabilities(ffi)
+fn net_here(name: str) -> bool {
+    let luid = net_luid_of(name)
+    if luid == 0 { return false }
+    let row = mem_new(NET_ROW2_SIZE)
+    write_i64(row, luid)
+    // 6 is "not present"
+    let here = net_code("iphlpapi.dll", "GetIfEntry2", [row]) == 0 and read_i32(row + NET_ROW2_STATE) != 6
+    free_bytes(row, NET_ROW2_SIZE)
+    return here
+}
+
+// The IPv6 /64 this PC's network announces, on the interface that carries
+// IPv6 to the internet (never `skip`). out (24 bytes): luid, then the prefix
+// with a zero host part. Only an address Windows made from a router
+// advertisement counts.
+@capabilities(ffi)
+fn net_announced_prefix(skip: i64, out: i64) -> bool {
+    mem_zero(out, 24)
+    let probe = mem_new(16)
+    net_parse("2606:4700:4700::1111", probe)
+    let way = mem_new(NET_WAY_SIZE)
+    let code = net_real_route(probe, skip, way)
+    let luid = read_i64(way + NET_WAY_LUID)
+    free_bytes(probe, 16)
+    free_bytes(way, NET_WAY_SIZE)
+    if code != 0 { return false }
+    let pt = mem_new(8)
+    if net_code("iphlpapi.dll", "GetUnicastIpAddressTable", [23, pt]) != 0 {
+        free_bytes(pt, 8)
+        return false
+    }
+    let table = read_i64(pt)
+    let n = read_i32(table) & 4294967295
+    let a = mem_new(16)
+    let mut found = false
+    let mut i = 0
+    while i < n and not found {
+        let row = table + NET_TABLE_FIRST + i * NET_ADDR_SIZE
+        i = i + 1
+        net_sa_read(row + NET_ADDR_ADDRESS, a)
+        // global unicast 2000::/3, from the router, preferred (4)
+        if read_i64(row + NET_ADDR_LUID) == luid and (get8(a) & 224) == 32 and (read_i32(row + NET_ADDR_PREFIX_ORIGIN) == 4) and read_i32(row + NET_ADDR_DAD) == 4 {
+            write_i64(out, luid)
+            mem_copy(out + 8, a, 8)
+            found = true
+        }
+    }
+    call1(net_fn("iphlpapi.dll", "FreeMibTable"), table)
+    free_bytes(pt, 8)
+    free_bytes(a, 16)
+    return found
+}
+
+// True when the interface holds this address now.
+@capabilities(ffi)
+fn net_has_address(luid: i64, addr: i64) -> bool {
+    let row = mem_new(NET_ADDR_SIZE)
+    net_address_row(row, luid, addr, 128, false)
+    let code = net_code("iphlpapi.dll", "GetUnicastIpAddressEntry", [row])
+    free_bytes(row, NET_ADDR_SIZE)
+    return code == 0
+}

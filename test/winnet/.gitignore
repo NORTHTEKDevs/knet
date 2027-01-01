@@ -1,0 +1,9 @@
+/out/
+/mut/
+/layout/target/
+/src/*.kry
+!/src/main.kry
+/*.exe
+/*.exp
+/*.lib
+/*.dll

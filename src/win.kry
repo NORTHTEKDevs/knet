@@ -1,0 +1,1254 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Windows helpers: folders, registry, protected secrets, processes, port
+// owners, the proxy setting, shortcuts and windows.
+//
+// DLL functions are looked up on first use, so importing this file costs
+// nothing and a Linux build only fails if it really calls one.
+use mem
+use std::ffi::{open, sym, call0, call1, call2, call3, call4, call5, call6, callv3, read_i16, read_i32, read_i64, write_i16, write_i32, write_i64}
+
+extern {
+    fn kryos_ffi_calln(f: i64, argv: i64, argc: i64) -> i64
+    fn kryos_ffi_last_error() -> i64
+}
+
+// --- function table ----------------------------------------------------------
+
+// Two threads may look up the same function at once; both store the same value.
+let WIN_FN: i64 = mem_new(2048)
+let WIN_LOCK: i64 = lock_new()
+
+@capabilities(ffi)
+fn win_fn(slot: i64, dll: str, name: str) -> i64 {
+    let at = WIN_FN + slot * 8
+    let have = read_i64(at)
+    if have != 0 { return have }
+    let f = sym(open(dll), name)
+    if f == 0 { throw "Windows is missing " + name + " in " + dll + "." }
+    write_i64(at, f)
+    return f
+}
+
+@capabilities(ffi)
+fn win_k(slot: i64, name: str) -> i64 { return win_fn(slot, "kernel32.dll", name) }
+@capabilities(ffi)
+fn win_a(slot: i64, name: str) -> i64 { return win_fn(slot, "advapi32.dll", name) }
+
+// Windows returns 32-bit results; the upper half of the register is noise.
+fn win_u32(v: i64) -> i64 { return v & 4294967295 }
+
+@capabilities(ffi)
+fn win_error() -> i64 { return kryos_ffi_last_error() }
+
+// For Windows functions with more than six arguments.
+@capabilities(ffi)
+fn win_calln(f: i64, args: [i64]) -> i64 {
+    let n = len(args)
+    let v = mem_new(128)
+    let mut i = 0
+    while i < n and i < 16 {
+        write_i64(v + i * 8, args[i])
+        i = i + 1
+    }
+    let r = kryos_ffi_calln(f, v, i)
+    free_bytes(v, 128)
+    return r
+}
+
+@capabilities(ffi)
+fn win_close(h: i64) {
+    if h != 0 { call1(win_k(1, "CloseHandle"), h) }
+}
+
+// str_to_ptr on a string held in a local keeps that string alive for ever.
+// Through a parameter it does not, so locals go through here.
+@capabilities(ffi)
+fn win_ptr(s: str) -> i64 { return str_to_ptr(s) }
+
+// --- UTF-16 ------------------------------------------------------------------
+
+// A zero-ended UTF-16 copy of s. Free it with win_wfree.
+@capabilities(ffi)
+fn win_wide(s: str) -> i64 {
+    let n = len(s)
+    let size = 8 + (n + 1) * 2
+    let base = alloc(size)
+    write_i64(base, size)
+    let out = base + 8
+    let t = str_to_ptr(s)
+    let mut i = 0
+    let mut o = 0
+    while i < n {
+        let b = get8(t + i)
+        let mut c = b
+        let mut more = 0
+        if b >= 240 { c = b & 7  more = 3 }
+        elif b >= 224 { c = b & 15  more = 2 }
+        elif b >= 192 { c = b & 31  more = 1 }
+        i = i + 1
+        while more > 0 and i < n {
+            c = (c << 6) | (get8(t + i) & 63)
+            i = i + 1
+            more = more - 1
+        }
+        if c >= 65536 {
+            let v = c - 65536
+            write_i16(out + o, 55296 | ((v >> 10) & 1023))
+            write_i16(out + o + 2, 56320 | (v & 1023))
+            o = o + 4
+        } else {
+            write_i16(out + o, c)
+            o = o + 2
+        }
+    }
+    write_i16(out + o, 0)
+    return out
+}
+
+@capabilities(ffi)
+fn win_wfree(p: i64) {
+    if p != 0 { free_bytes(p - 8, read_i64(p - 8)) }
+}
+
+// Reads UTF-16 up to a zero or max units.
+@capabilities(ffi)
+fn win_narrow(p: i64, max: i64) -> str {
+    if p == 0 or max <= 0 { return "" }
+    let out = alloc(max * 3 + 1)
+    let mut i = 0
+    let mut o = 0
+    while i < max {
+        let mut c = read_i16(p + i * 2) & 65535
+        if c == 0 { break }
+        i = i + 1
+        if c >= 55296 and c <= 57343 {
+            let mut low = 0
+            if c < 56320 and i < max { low = read_i16(p + i * 2) & 65535 }
+            if low >= 56320 and low <= 57343 {
+                c = 65536 + ((c - 55296) << 10) + (low - 56320)
+                i = i + 1
+            } else {
+                c = 65533
+            }
+        }
+        if c < 128 {
+            put8(out + o, c)
+            o = o + 1
+        } elif c < 2048 {
+            put8(out + o, 192 | (c >> 6))
+            put8(out + o + 1, 128 | (c & 63))
+            o = o + 2
+        } elif c < 65536 {
+            put8(out + o, 224 | (c >> 12))
+            put8(out + o + 1, 128 | ((c >> 6) & 63))
+            put8(out + o + 2, 128 | (c & 63))
+            o = o + 3
+        } else {
+            put8(out + o, 240 | (c >> 18))
+            put8(out + o + 1, 128 | ((c >> 12) & 63))
+            put8(out + o + 2, 128 | ((c >> 6) & 63))
+            put8(out + o + 3, 128 | (c & 63))
+            o = o + 4
+        }
+    }
+    let s = buf_to_str(out, o)
+    free_bytes(out, max * 3 + 1)
+    return s
+}
+
+// --- where the user is ------------------------------------------------------
+
+// The two letters of the country or region Windows is set to, like "US"; "" when it
+// says none (an older Windows, or a number for a part of the world). A test says it
+// with KNET_REGION, and has none without.
+@capabilities(ffi, process)
+fn win_region() -> str {
+    let mut s = ""
+    if env_get("KNET_TEST") != "" {
+        s = env_get("KNET_REGION")
+    } else {
+        let f = sym(open("kernel32.dll"), "GetUserDefaultGeoName")
+        if f == 0 { return "" }
+        let buf = mem_new(32)
+        call2(f, buf, 16)
+        s = win_narrow(buf, 15)
+        free_bytes(buf, 32)
+    }
+    if len(s) != 2 { return "" }
+    let p = win_ptr(s)
+    for i in 0..2 {
+        if ptr_byte_at(p, i) < 65 or ptr_byte_at(p, i) > 90 { return "" }
+    }
+    return s
+}
+
+// --- folders -----------------------------------------------------------------
+
+@capabilities(process)
+fn win_local_appdata() -> str { return env_get("LOCALAPPDATA") }
+
+// %LOCALAPPDATA%\knet, made if it is not there.
+@capabilities(process, fs)
+fn win_data_dir() -> str {
+    let d = win_local_appdata() + "\\knet"
+    create_dir(d)
+    return d
+}
+
+// The Program Files folder as Windows knows it (a variable can be changed by
+// anyone who starts us), the user's Downloads (they can be anywhere), and System32.
+// "" when Windows does not say.
+@capabilities(ffi)
+fn win_program_files() -> str { return win_known("905e63b6-c1bf-494e-b29c-65b732d3d21a") }
+
+@capabilities(ffi)
+fn win_downloads() -> str { return win_known("374de290-123f-4565-9164-39c4925e467b") }
+
+@capabilities(ffi)
+fn win_known(folder: str) -> str {
+    let id = win_guid(folder)
+    let out = mem_new(8)
+    let r = win_u32(call4(win_fn(56, "shell32.dll", "SHGetKnownFolderPath"), id, 0, 0, out))
+    let p = read_i64(out)
+    let s = if r == 0 { win_narrow(p, 1000) } else { "" }
+    if p != 0 { call1(win_fn(57, "ole32.dll", "CoTaskMemFree"), p) }
+    free_bytes(id, 16)
+    free_bytes(out, 8)
+    return s
+}
+
+@capabilities(ffi)
+fn win_system_dir() -> str {
+    let buf = mem_new(2048)
+    let n = win_u32(call2(win_k(58, "GetSystemDirectoryW"), buf, 1000))
+    let s = if n > 0 and n < 1000 { win_narrow(buf, n) } else { "" }
+    free_bytes(buf, 2048)
+    return s
+}
+
+// The folder of Windows itself, as Windows says it. The environment is no place to ask:
+// whoever started this program wrote it.
+@capabilities(ffi)
+fn win_windows_dir() -> str {
+    let buf = mem_new(2048)
+    let n = win_u32(call2(win_k(67, "GetSystemWindowsDirectoryW"), buf, 1000))
+    let s = if n > 0 and n < 1000 { win_narrow(buf, n) } else { "" }
+    free_bytes(buf, 2048)
+    return s
+}
+
+// From now on a DLL asked for by name comes from System32 only, never from the
+// folder of the program. For the processes that run with rights: call it first.
+@capabilities(ffi)
+fn win_dlls_only_system() -> bool {
+    // LOAD_LIBRARY_SEARCH_SYSTEM32
+    return win_u32(call1(win_k(59, "SetDefaultDllDirectories"), 2048)) != 0
+}
+
+// --- registry (always under HKEY_CURRENT_USER) -------------------------------
+
+fn win_hkcu() -> i64 { return 2147483649 }
+
+// 0 when the key is not there.
+@capabilities(ffi)
+fn win_reg_open(key: str) -> i64 {
+    let wk = win_wide(key)
+    let out = mem_new(8)
+    let r = win_u32(call5(win_a(2, "RegOpenKeyExW"), win_hkcu(), wk, 0, 131097, out))
+    let h = if r == 0 { read_i64(out) } else { 0 }
+    free_bytes(out, 8)
+    win_wfree(wk)
+    return h
+}
+
+// Reads a value into buf. Returns the registry type, or -1. size gets the bytes.
+@capabilities(ffi)
+fn win_reg_raw(key: str, name: str, buf: i64, room: i64, size: i64) -> i64 {
+    let h = win_reg_open(key)
+    if h == 0 { return -1 }
+    let wn = win_wide(name)
+    let kind = mem_new(8)
+    write_i32(size, room)
+    let r = win_u32(call6(win_a(3, "RegQueryValueExW"), h, wn, 0, kind, buf, size))
+    let k = if r == 0 { win_u32(read_i32(kind)) } else { -1 }
+    free_bytes(kind, 8)
+    win_wfree(wn)
+    call1(win_a(4, "RegCloseKey"), h)
+    return k
+}
+
+@capabilities(ffi)
+fn win_reg_has(key: str, name: str) -> bool {
+    let size = mem_new(8)
+    let buf = mem_new(65536)
+    let k = win_reg_raw(key, name, buf, 65536, size)
+    free_bytes(buf, 65536)
+    free_bytes(size, 8)
+    return k >= 0
+}
+
+// "" when the value is missing or is not text.
+@capabilities(ffi)
+fn win_reg_get_text(key: str, name: str) -> str {
+    let size = mem_new(8)
+    let buf = mem_new(65536)
+    let k = win_reg_raw(key, name, buf, 65536, size)
+    let mut s = ""
+    if k == 1 or k == 2 { s = win_narrow(buf, win_u32(read_i32(size)) / 2) }
+    free_bytes(buf, 65536)
+    free_bytes(size, 8)
+    return s
+}
+
+@capabilities(ffi)
+fn win_reg_get_num(key: str, name: str, fallback: i64) -> i64 {
+    let size = mem_new(8)
+    let buf = mem_new(8)
+    let k = win_reg_raw(key, name, buf, 8, size)
+    let v = if k == 4 { win_u32(read_i32(buf)) } else { fallback }
+    free_bytes(buf, 8)
+    free_bytes(size, 8)
+    return v
+}
+
+@capabilities(ffi)
+fn win_reg_set(key: str, name: str, kind: i64, data: i64, size: i64) -> bool {
+    let wk = win_wide(key)
+    let wn = win_wide(name)
+    let r = win_u32(call6(win_a(5, "RegSetKeyValueW"), win_hkcu(), wk, wn, kind, data, size))
+    win_wfree(wk)
+    win_wfree(wn)
+    return r == 0
+}
+
+@capabilities(ffi)
+fn win_reg_set_text(key: str, name: str, value: str) -> bool {
+    let wv = win_wide(value)
+    let mut units = 0
+    while read_i16(wv + units * 2) != 0 { units = units + 1 }
+    let ok = win_reg_set(key, name, 1, wv, (units + 1) * 2)
+    win_wfree(wv)
+    return ok
+}
+
+@capabilities(ffi)
+fn win_reg_set_num(key: str, name: str, v: i64) -> bool {
+    let b = mem_new(8)
+    write_i32(b, v)
+    let ok = win_reg_set(key, name, 4, b, 4)
+    free_bytes(b, 8)
+    return ok
+}
+
+// True when the value is gone afterwards, also when it never existed.
+@capabilities(ffi)
+fn win_reg_delete(key: str, name: str) -> bool {
+    let wk = win_wide(key)
+    let wn = win_wide(name)
+    let r = win_u32(call3(win_a(6, "RegDeleteKeyValueW"), win_hkcu(), wk, wn))
+    win_wfree(wk)
+    win_wfree(wn)
+    return r == 0 or r == 2
+}
+
+// Removes a whole key. Only keys of our own, so a slip cannot wipe more.
+@capabilities(ffi)
+fn win_reg_delete_tree(key: str) -> bool {
+    if not key.starts_with("Software\\knet") { return false }
+    let wk = win_wide(key)
+    let r = win_u32(call2(win_a(7, "RegDeleteTreeW"), win_hkcu(), wk))
+    if r == 0 { call2(win_a(8, "RegDeleteKeyW"), win_hkcu(), wk) }
+    win_wfree(wk)
+    return r == 0 or r == 2
+}
+
+// --- secrets (Windows data protection, this user only) -----------------------
+
+// A DATA_BLOB is 16 bytes: length, then pointer at offset 8.
+@capabilities(ffi)
+fn win_dpapi(slot: i64, name: str, data: i64, n: i64, out: i64) -> bool {
+    let inb = mem_new(16)
+    write_i32(inb, n)
+    write_i64(inb + 8, data)
+    write_i64(out, 0)
+    write_i64(out + 8, 0)
+    // Flag 1: never show a window.
+    let ok = win_u32(win_calln(win_fn(slot, "crypt32.dll", name), [inb, 0, 0, 0, 0, 1, out]))
+    free_bytes(inb, 16)
+    return ok != 0
+}
+
+@capabilities(ffi)
+fn win_local_free(p: i64) { call1(win_k(9, "LocalFree"), p) }
+
+// Secret text to hex text that only this Windows user can open. "" on failure.
+@capabilities(ffi)
+fn win_protect(secret: str) -> str {
+    if len(secret) == 0 { return "" }
+    let out = mem_new(16)
+    let mut hex = ""
+    if win_dpapi(10, "CryptProtectData", str_to_ptr(secret), len(secret), out) {
+        let p = read_i64(out + 8)
+        hex = hex_of(p, win_u32(read_i32(out)))
+        win_local_free(p)
+    }
+    free_bytes(out, 16)
+    return hex
+}
+
+// "" when the text was not made by win_protect for this user.
+@capabilities(ffi)
+fn win_unprotect(hex: str) -> str {
+    let n = len(hex) / 2
+    if n == 0 or n > 65536 or len(hex) != n * 2 { return "" }
+    let data = mem_new(n)
+    let out = mem_new(16)
+    let mut s = ""
+    if hex_to(hex, data, n) and win_dpapi(11, "CryptUnprotectData", data, n, out) {
+        let p = read_i64(out + 8)
+        let got = win_u32(read_i32(out))
+        s = buf_to_str(p, got)
+        mem_zero(p, got)
+        win_local_free(p)
+    }
+    free_bytes(out, 16)
+    free_bytes(data, n)
+    return s
+}
+
+// --- processes ---------------------------------------------------------------
+
+@capabilities(ffi)
+fn win_own_pid() -> i64 { return win_u32(call0(win_k(12, "GetCurrentProcessId"))) }
+
+// True when the process behind the handle has ended within ms.
+@capabilities(ffi)
+fn win_wait(handle: i64, ms: i64) -> bool {
+    return win_u32(call2(win_k(13, "WaitForSingleObject"), handle, ms)) == 0
+}
+
+// Ends a process of ours at once.
+@capabilities(ffi)
+fn win_end(handle: i64) { call2(win_fn(112, "kernel32.dll", "TerminateProcess"), handle, 1) }
+
+// The exit code, or -1 while it still runs.
+@capabilities(ffi)
+fn win_exit_code(handle: i64) -> i64 {
+    if not win_wait(handle, 0) { return -1 }
+    let out = mem_new(8)
+    call2(win_k(14, "GetExitCodeProcess"), handle, out)
+    let c = win_u32(read_i32(out))
+    free_bytes(out, 8)
+    return c
+}
+
+// Waits for any process by id. True when it has ended (or never existed),
+// false when it still runs after ms. ms -1 waits without limit.
+@capabilities(ffi)
+fn win_wait_pid(pid: i64, ms: i64) -> bool {
+    let h = call3(win_k(15, "OpenProcess"), 1048576, 0, pid)
+    if h == 0 {
+        // 87: no such process. Anything else means it is there but closed to us.
+        return win_error() == 87
+    }
+    let ended = win_wait(h, if ms < 0 { 4294967295 } else { ms })
+    win_close(h)
+    return ended
+}
+
+@capabilities(ffi)
+fn win_running(pid: i64) -> bool { return not win_wait_pid(pid, 0) }
+
+// Creation time of an open process, in 100 ns steps since 1601.
+@capabilities(ffi)
+fn win_started(h: i64) -> i64 {
+    let t = mem_new(32)
+    let ok = win_u32(call5(win_k(16, "GetProcessTimes"), h, t, t + 8, t + 16, t + 24))
+    let v = if ok != 0 { read_i64(t) } else { 0 }
+    free_bytes(t, 32)
+    return v
+}
+
+// 256 slots: pid, start time, then the path as a text slot.
+let WIN_NAMES: i64 = mem_new(256 * 1056)
+
+// The full path of a process, "" when Windows does not let us see it. Cached
+// by id and start time, so a reused id is looked up again.
+@capabilities(ffi)
+fn win_pid_path(pid: i64) -> str {
+    if pid <= 0 { return "" }
+    let h = call3(win_k(15, "OpenProcess"), 4096, 0, pid)
+    if h == 0 { return "" }
+    let started = win_started(h)
+    let lock = WIN_LOCK
+    let slot = WIN_NAMES + ((pid >> 2) & 255) * 1056
+    lock_take(lock)
+    if read_i64(slot) == pid and read_i64(slot + 8) == started {
+        let hit = text_get(slot + 16)
+        lock_give(lock)
+        win_close(h)
+        return hit
+    }
+    lock_give(lock)
+    let buf = mem_new(2048)
+    let size = mem_new(8)
+    write_i32(size, 1023)
+    let ok = win_u32(call4(win_k(17, "QueryFullProcessImageNameW"), h, 0, buf, size))
+    let path = if ok != 0 { win_narrow(buf, win_u32(read_i32(size))) } else { "" }
+    free_bytes(size, 8)
+    free_bytes(buf, 2048)
+    win_close(h)
+    if len(path) > 0 and len(path) <= 1032 {
+        lock_take(lock)
+        write_i64(slot, pid)
+        write_i64(slot + 8, started)
+        text_put(slot + 16, 1040, path)
+        lock_give(lock)
+    }
+    return path
+}
+
+// The short name, "chrome.exe".
+@capabilities(ffi)
+fn win_pid_name(pid: i64) -> str {
+    let p = win_pid_path(pid)
+    if len(p) == 0 { return "" }
+    let t = win_ptr(p)
+    let mut i = len(p)
+    while i > 0 {
+        if get8(t + i - 1) == 92 { break }
+        i = i - 1
+    }
+    return substr(p, i, len(p))
+}
+
+// --- who owns a TCP port -----------------------------------------------------
+
+// Port fields hold the port in network order in their first two bytes.
+@capabilities(ffi)
+fn win_tcp_find(family: i64, port: i64, peer: i64) -> i64 {
+    let size = mem_new(8)
+    // Room for about 10,000 rows. Windows walks every connection on each call
+    // (7 ms with 3,500 of them, mostly closed ones), so never ask twice.
+    let mut room = 262144
+    let mut tries = 0
+    let mut pid = 0
+    while tries < 4 and pid == 0 {
+        tries = tries + 1
+        let table = alloc(room)
+        write_i32(size, room)
+        // 4 is TCP_TABLE_OWNER_PID_CONNECTIONS.
+        let r = win_u32(call6(win_fn(18, "iphlpapi.dll", "GetExtendedTcpTable"), table, size, 0, family, 4, 0))
+        if r == 0 {
+            let count = win_u32(read_i32(table))
+            let row = if family == 2 { 24 } else { 56 }
+            let at_local = if family == 2 { 8 } else { 20 }
+            let at_remote = if family == 2 { 16 } else { 44 }
+            let at_pid = if family == 2 { 20 } else { 52 }
+            let mut i = 0
+            while i < count and 4 + (i + 1) * row <= room {
+                let p = table + 4 + i * row
+                if get16(p + at_local) == port and (peer == 0 or get16(p + at_remote) == peer) {
+                    pid = win_u32(read_i32(p + at_pid))
+                    if pid != 0 { break }
+                }
+                i = i + 1
+            }
+            free_bytes(table, room)
+            break
+        }
+        free_bytes(table, room)
+        // 122: the table grew past our room.
+        if r != 122 { break }
+        room = win_u32(read_i32(size)) + 4096
+        if room > 4194304 { break }
+    }
+    free_bytes(size, 8)
+    return pid
+}
+
+// The id of the process whose connection has this local port, 0 if unknown.
+// Give the other end's port too (the proxy's own) so only that connection
+// matches; 0 takes any.
+@capabilities(ffi)
+fn win_port_pid(port: i64, peer: i64) -> i64 {
+    let v4 = win_tcp_find(2, port, peer)
+    if v4 != 0 { return v4 }
+    return win_tcp_find(23, port, peer)
+}
+
+// --- only one knet -----------------------------------------------------------
+
+// True when this thread now holds the named lock. It stays held until the
+// process ends, so call it from the main thread.
+@capabilities(ffi)
+fn win_only_one(name: str) -> bool {
+    let wn = win_wide("Local\\" + name)
+    let h = call3(win_k(19, "CreateMutexW"), 0, 0, wn)
+    win_wfree(wn)
+    if h == 0 { return false }
+    let r = win_u32(call2(win_k(13, "WaitForSingleObject"), h, 0))
+    // 0 is ours, 128 is ours because the last holder died.
+    if r == 0 or r == 128 { return true }
+    win_close(h)
+    return false
+}
+
+// --- starting programs -------------------------------------------------------
+
+// One argument, quoted the way Windows programs split their command line.
+@capabilities(ffi)
+fn win_quote(a: str) -> str {
+    let n = len(a)
+    let t = str_to_ptr(a)
+    let mut plain = n > 0
+    let mut i = 0
+    while i < n {
+        let c = get8(t + i)
+        if c == 32 or c == 9 or c == 34 or c == 10 { plain = false }
+        i = i + 1
+    }
+    if plain { return a }
+    let out = alloc(n * 2 + 3)
+    let mut o = 1
+    put8(out, 34)
+    let mut slashes = 0
+    i = 0
+    while i < n {
+        let c = get8(t + i)
+        if c == 34 {
+            // Backslashes before a quote are doubled, then the quote escaped.
+            let mut k = 0
+            while k <= slashes { put8(out + o, 92)  o = o + 1  k = k + 1 }
+        }
+        slashes = if c == 92 { slashes + 1 } else { 0 }
+        put8(out + o, c)
+        o = o + 1
+        i = i + 1
+    }
+    let mut k = 0
+    while k < slashes { put8(out + o, 92)  o = o + 1  k = k + 1 }
+    put8(out + o, 34)
+    o = o + 1
+    let s = buf_to_str(out, o)
+    free_bytes(out, n * 2 + 3)
+    return s
+}
+
+@capabilities(ffi)
+fn win_args_line(args: [str]) -> str {
+    let mut line = ""
+    let mut i = 0
+    while i < len(args) {
+        if i > 0 { line = line + " " }
+        line = line + win_quote(args[i])
+        i = i + 1
+    }
+    return line
+}
+
+struct WinProc {
+    pid: i64,
+    handle: i64
+}
+
+// Starts a program with no window of its own. handle 0: it did not start.
+// The caller closes the handle with win_close; closing does not stop it.
+@capabilities(ffi)
+fn win_start(path: str, args: [str]) -> WinProc { return win_start_as(path, args, 0) }
+
+// show: 0 hidden, 1 its window is seen.
+@capabilities(ffi)
+fn win_start_as(path: str, args: [str], show: i64) -> WinProc {
+    let mut line = win_quote(path)
+    if len(args) > 0 { line = line + " " + win_args_line(args) }
+    let wp = win_wide(path)
+    let wl = win_wide(line)
+    let si = mem_new(104)
+    let pi = mem_new(24)
+    write_i32(si, 104)
+    // STARTF_USESHOWWINDOW, SW_HIDE or SW_SHOWNORMAL, and CREATE_NO_WINDOW.
+    write_i32(si + 60, 1)
+    write_i32(si + 64, show)
+    let ok = win_u32(win_calln(win_k(28, "CreateProcessW"), [wp, wl, 0, 0, 0, 134217728, 0, 0, si, pi]))
+    let mut proc = WinProc { pid: 0, handle: 0 }
+    if ok != 0 {
+        win_close(read_i64(pi + 8))
+        proc = WinProc { pid: win_u32(read_i32(pi + 16)), handle: read_i64(pi) }
+    }
+    free_bytes(pi, 24)
+    free_bytes(si, 104)
+    win_wfree(wl)
+    win_wfree(wp)
+    return proc
+}
+
+// Like win_start, with n bytes from `feed` (at most 60000) already waiting in its
+// standard input. pipes gets two handles: our end of its standard input, still
+// open, and of its standard output (and error). The child inherits its own two
+// ends and nothing else. The caller closes all three handles.
+@capabilities(ffi)
+fn win_start_piped(path: str, args: [str], feed: i64, n: i64, pipes: i64) -> WinProc {
+    let mut proc = WinProc { pid: 0, handle: 0 }
+    write_i64(pipes, 0)
+    write_i64(pipes + 8, 0)
+    let k = open("kernel32.dll")
+    // SECURITY_ATTRIBUTES with "inherit", then read and write end of both pipes
+    let sa = mem_new(24)
+    write_i32(sa, 24)
+    write_i32(sa + 16, 1)
+    let ends = mem_new(32)
+    let make = sym(k, "CreatePipe")
+    let mut ok = win_u32(call4(make, ends, ends + 8, sa, 65536)) != 0 and win_u32(call4(make, ends + 16, ends + 24, sa, 65536)) != 0
+    let their_in = read_i64(ends)
+    let our_in = read_i64(ends + 8)
+    let our_out = read_i64(ends + 16)
+    let their_out = read_i64(ends + 24)
+    let size = mem_new(8)
+    let init = sym(k, "InitializeProcThreadAttributeList")
+    call4(init, 0, 1, 0, size)
+    let room = read_i64(size)
+    let list = mem_new(4096)
+    let handles = mem_new(16)
+    write_i64(handles, their_in)
+    write_i64(handles + 8, their_out)
+    if ok {
+        call3(sym(k, "SetHandleInformation"), our_in, 1, 0)
+        call3(sym(k, "SetHandleInformation"), our_out, 1, 0)
+        // 131074 is PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+        ok = room > 0 and room <= 4096 and win_u32(call4(init, list, 1, 0, size)) != 0
+        if ok {
+            ok = win_u32(win_calln(sym(k, "UpdateProcThreadAttribute"), [list, 0, 131074, handles, 16, 0, 0])) != 0
+            if ok {
+                let line = if len(args) > 0 { win_quote(path) + " " + win_args_line(args) } else { win_quote(path) }
+                let wp = win_wide(path)
+                let wl = win_wide(line)
+                // STARTUPINFOEXW: size, STARTF_USESTDHANDLES, three handles, the list
+                let si = mem_new(112)
+                write_i32(si, 112)
+                write_i32(si + 60, 256)
+                write_i64(si + 80, their_in)
+                write_i64(si + 88, their_out)
+                write_i64(si + 96, their_out)
+                write_i64(si + 104, list)
+                let pi = mem_new(24)
+                // CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT
+                if win_u32(win_calln(win_k(28, "CreateProcessW"), [wp, wl, 0, 0, 1, 134742016, 0, 0, si, pi])) != 0 {
+                    win_close(read_i64(pi + 8))
+                    proc = WinProc { pid: win_u32(read_i32(pi + 16)), handle: read_i64(pi) }
+                }
+                free_bytes(pi, 24)
+                free_bytes(si, 112)
+                win_wfree(wl)
+                win_wfree(wp)
+            }
+            call1(sym(k, "DeleteProcThreadAttributeList"), list)
+        }
+    }
+    if their_in != 0 { win_close(their_in) }
+    if their_out != 0 { win_close(their_out) }
+    if proc.handle != 0 {
+        // the pipe holds more than is written, so this cannot wait on the child
+        if n > 0 { call5(sym(k, "WriteFile"), our_in, feed, n, size, 0) }
+        write_i64(pipes, our_in)
+        write_i64(pipes + 8, our_out)
+    } else {
+        if our_in != 0 { win_close(our_in) }
+        if our_out != 0 { win_close(our_out) }
+    }
+    free_bytes(handles, 16)
+    free_bytes(list, 4096)
+    free_bytes(size, 8)
+    free_bytes(ends, 32)
+    free_bytes(sa, 24)
+    return proc
+}
+
+// ShellExecuteExW. SHELLEXECUTEINFOW is 112 bytes. Returns a process handle, 0
+// when the user said no to Windows (error 1223), -1 when it failed otherwise.
+// show: 0 hidden, 1 normal.
+@capabilities(ffi)
+fn win_shell(verb: str, path: str, args: [str], show: i64) -> i64 {
+    let info = mem_new(112)
+    let wv = win_wide(verb)
+    let wp = win_wide(path)
+    let wa = win_wide(win_args_line(args))
+    write_i32(info, 112)
+    // Keep the handle, no error boxes, share our console.
+    write_i32(info + 4, 64 | 1024 | 32768)
+    write_i64(info + 16, wv)
+    write_i64(info + 24, wp)
+    write_i64(info + 32, wa)
+    write_i32(info + 48, show)
+    let ok = win_u32(call1(win_fn(20, "shell32.dll", "ShellExecuteExW"), info))
+    // read at once: the calls below may change it
+    let code = if ok != 0 { 0 } else { win_u32(win_error()) }
+    let h = if ok != 0 { read_i64(info + 104) } elif code == 1223 { 0 } else { -1 }
+    win_wfree(wv)
+    win_wfree(wp)
+    win_wfree(wa)
+    free_bytes(info, 112)
+    return h
+}
+
+// Starts a program with administrator rights; Windows asks the user first.
+// 0 when it was refused, -1 when it could not be started. Wait with win_wait.
+@capabilities(ffi)
+fn win_run_admin(path: str, args: [str]) -> i64 {
+    return win_shell("runas", path, args, 0)
+}
+
+// --- message box -------------------------------------------------------------
+
+// Says something on top of everything and waits until it was read.
+@capabilities(ffi)
+fn win_say(title: str, text: str) {
+    let wt = win_wide(title)
+    let wx = win_wide(text)
+    // MB_OK, warning icon, foreground, topmost.
+    call4(win_fn(21, "user32.dll", "MessageBoxW"), 0, wx, wt, 48 | 65536 | 262144)
+    win_wfree(wt)
+    win_wfree(wx)
+}
+
+// A Yes/No box on top of everything. True for Yes.
+@capabilities(ffi)
+fn win_ask(title: str, text: str) -> bool {
+    let wt = win_wide(title)
+    let wx = win_wide(text)
+    // MB_YESNO, warning icon, foreground, topmost.
+    let r = win_u32(call4(win_fn(21, "user32.dll", "MessageBoxW"), 0, wx, wt, 4 | 48 | 65536 | 262144))
+    win_wfree(wt)
+    win_wfree(wx)
+    return r == 6
+}
+
+// --- the Windows proxy setting -----------------------------------------------
+
+// Every function takes the registry key of the setting. "" means the real one,
+// which is changed through WinINet so that running programs notice; any other
+// key (tests) is only written in the registry.
+fn win_inet_key() -> str {
+    return "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+}
+
+@capabilities(ffi)
+fn win_proxy_notify() {
+    let f = win_fn(22, "wininet.dll", "InternetSetOptionW")
+    call4(f, 0, 39, 0, 0)
+    call4(f, 0, 37, 0, 0)
+}
+
+// The list WinINet takes: flags, server, bypass, automatic script.
+// INTERNET_PER_CONN_OPTION_LISTW is 32 bytes, each option 16.
+@capabilities(ffi)
+fn win_proxy_list(flags: i64, server: i64, bypass: i64, pac: i64) -> i64 {
+    let m = mem_new(96)
+    let o = m + 32
+    write_i32(m, 32)
+    write_i32(m + 16, 4)
+    write_i64(m + 24, o)
+    write_i32(o, 1)
+    write_i64(o + 8, flags)
+    write_i32(o + 16, 2)
+    write_i64(o + 24, server)
+    write_i32(o + 32, 3)
+    write_i64(o + 40, bypass)
+    write_i32(o + 48, 4)
+    write_i64(o + 56, pac)
+    return m
+}
+
+// Reads the live setting. Changes nothing.
+@capabilities(ffi)
+fn win_proxy_live() -> str {
+    let m = win_proxy_list(0, 0, 0, 0)
+    let size = mem_new(8)
+    write_i32(size, 32)
+    let ok = win_u32(call4(win_fn(23, "wininet.dll", "InternetQueryOptionW"), 0, 75, m, size))
+    let mut out = ""
+    if ok != 0 {
+        out = "flags=" + to_string(win_u32(read_i32(m + 40))) + "\n"
+        let names = ["server", "bypass", "pac"]
+        let mut i = 0
+        while i < 3 {
+            let p = read_i64(m + 32 + 24 + i * 16)
+            if p != 0 {
+                out = out + names[i] + "=" + win_narrow(p, 8192) + "\n"
+                call1(win_k(24, "GlobalFree"), p)
+            }
+            i = i + 1
+        }
+    }
+    free_bytes(size, 8)
+    free_bytes(m, 96)
+    return out
+}
+
+// The setting as lines "name=value", to save before changing it. A name that
+// is absent was not set. "" when the live setting could not be read.
+@capabilities(ffi)
+fn win_proxy_read(key: str) -> str {
+    if key == "" { return win_proxy_live() }
+    let mut out = "enable=" + to_string(win_reg_get_num(key, "ProxyEnable", 0)) + "\n"
+    if win_reg_has(key, "ProxyServer") { out = out + "server=" + win_reg_get_text(key, "ProxyServer") + "\n" }
+    if win_reg_has(key, "ProxyOverride") { out = out + "bypass=" + win_reg_get_text(key, "ProxyOverride") + "\n" }
+    if win_reg_has(key, "AutoConfigURL") { out = out + "pac=" + win_reg_get_text(key, "AutoConfigURL") + "\n" }
+    return out
+}
+
+fn win_line(saved: str, name: str) -> str {
+    for l in saved.split("\n") {
+        if l.starts_with(name + "=") { return substr(l, len(name) + 1, len(l)) }
+    }
+    return ""
+}
+
+fn win_has_line(saved: str, name: str) -> bool {
+    for l in saved.split("\n") {
+        if l.starts_with(name + "=") { return true }
+    }
+    return false
+}
+
+@capabilities(ffi)
+fn win_proxy_apply(flags: i64, server: str, bypass: str, pac: str) -> bool {
+    let ws = win_wide(server)
+    let wb = win_wide(bypass)
+    let wp = win_wide(pac)
+    let m = win_proxy_list(flags, ws, wb, wp)
+    let ok = win_u32(call4(win_fn(22, "wininet.dll", "InternetSetOptionW"), 0, 75, m, 32))
+    free_bytes(m, 96)
+    win_wfree(ws)
+    win_wfree(wb)
+    win_wfree(wp)
+    if ok != 0 { win_proxy_notify() }
+    return ok != 0
+}
+
+// Points Windows at server ("127.0.0.1:1080"). Private addresses are left out
+// by the bypass list. An automatic script or auto-detect would win over our
+// setting, so both are off until it is put back.
+@capabilities(ffi)
+fn win_proxy_set(key: str, server: str, bypass: str) -> bool {
+    if key == "" { return win_proxy_apply(3, server, bypass, "") }
+    let mut ok = win_reg_set_text(key, "ProxyServer", server)
+    ok = win_reg_set_text(key, "ProxyOverride", bypass) and ok
+    ok = win_reg_delete(key, "AutoConfigURL") and ok
+    ok = win_reg_set_num(key, "ProxyEnable", 1) and ok
+    win_proxy_notify()
+    return ok
+}
+
+// Puts back what win_proxy_read returned.
+@capabilities(ffi)
+fn win_proxy_put_back(key: str, saved: str) -> bool {
+    if saved == "" { return false }
+    if key == "" {
+        if not win_has_line(saved, "flags") { return false }
+        return win_proxy_apply(parse_int(win_line(saved, "flags")), win_line(saved, "server"), win_line(saved, "bypass"), win_line(saved, "pac"))
+    }
+    if not win_has_line(saved, "enable") { return false }
+    let mut ok = win_reg_set_num(key, "ProxyEnable", parse_int(win_line(saved, "enable")))
+    let names = ["server", "bypass", "pac"]
+    let values = ["ProxyServer", "ProxyOverride", "AutoConfigURL"]
+    let mut i = 0
+    while i < 3 {
+        if win_has_line(saved, names[i]) {
+            ok = win_reg_set_text(key, values[i], win_line(saved, names[i])) and ok
+        } else {
+            ok = win_reg_delete(key, values[i]) and ok
+        }
+        i = i + 1
+    }
+    win_proxy_notify()
+    return ok
+}
+
+// The proxy server in use now, "" when none.
+@capabilities(ffi)
+fn win_proxy_now(key: str) -> str {
+    let s = win_proxy_read(key)
+    let on = if key == "" { (parse_int(win_line(s, "flags")) & 2) != 0 } else { win_line(s, "enable") == "1" }
+    return if on { win_line(s, "server") } else { "" }
+}
+
+// The exceptions in use now, or "script" when an automatic script or
+// auto-detect wins over the proxy.
+@capabilities(ffi)
+fn win_proxy_around(key: str) -> str {
+    let s = win_proxy_read(key)
+    let script = if key == "" { (parse_int(win_line(s, "flags")) & 12) != 0 } else { win_line(s, "pac") != "" }
+    return if script { "script" } else { win_line(s, "bypass") }
+}
+
+// --- start at sign-in --------------------------------------------------------
+
+fn win_run_key() -> str { return "Software\\Microsoft\\Windows\\CurrentVersion\\Run" }
+fn win_runonce_key() -> str { return "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce" }
+
+// Sets the entry called name to command, or removes it when command is "".
+@capabilities(ffi)
+fn win_startup(key: str, name: str, command: str) -> bool {
+    if command == "" { return win_reg_delete(key, name) }
+    return win_reg_set_text(key, name, command)
+}
+
+// --- shortcuts ---------------------------------------------------------------
+
+@capabilities(ffi)
+fn win_method(obj: i64, index: i64) -> i64 {
+    return read_i64(read_i64(obj) + index * 8)
+}
+
+// 16 bytes from "00021401-0000-0000-C000-000000000046".
+@capabilities(ffi)
+fn win_guid(s: str) -> i64 {
+    let p = mem_new(16)
+    let t = str_to_ptr(s)
+    // Which text position fills each byte: the first three parts are little
+    // endian, the rest is in order.
+    let at = [6, 4, 2, 0, 11, 9, 16, 14, 19, 21, 24, 26, 28, 30, 32, 34]
+    let mut i = 0
+    while i < 16 {
+        put8(p + i, hex_digit(get8(t + at[i])) * 16 + hex_digit(get8(t + at[i] + 1)))
+        i = i + 1
+    }
+    return p
+}
+
+@capabilities(ffi)
+fn win_com_text(obj: i64, index: i64, value: str) -> bool {
+    let w = win_wide(value)
+    let hr = win_u32(call2(win_method(obj, index), obj, w))
+    win_wfree(w)
+    return hr == 0
+}
+
+// Makes folder\name.lnk.
+@capabilities(ffi)
+fn win_shortcut(folder: str, name: str, target: str, args: [str], icon: str) -> bool {
+    let ole = "ole32.dll"
+    let init = win_u32(call2(win_fn(25, ole, "CoInitializeEx"), 0, 2))
+    let clsid = win_guid("00021401-0000-0000-C000-000000000046")
+    let iid_link = win_guid("000214F9-0000-0000-C000-000000000046")
+    let iid_file = win_guid("0000010B-0000-0000-C000-000000000046")
+    let out = mem_new(16)
+    let mut ok = false
+    let hr = win_u32(call5(win_fn(26, ole, "CoCreateInstance"), clsid, 0, 1, iid_link, out))
+    if hr == 0 {
+        let link = read_i64(out)
+        ok = win_com_text(link, 20, target)
+        ok = win_com_text(link, 11, win_args_line(args)) and ok
+        if icon != "" {
+            let wi = win_wide(icon)
+            call3(win_method(link, 17), link, wi, 0)
+            win_wfree(wi)
+        }
+        if win_u32(call3(win_method(link, 0), link, iid_file, out + 8)) == 0 {
+            let file = read_i64(out + 8)
+            let wp = win_wide(folder + "\\" + name + ".lnk")
+            ok = win_u32(call3(win_method(file, 6), file, wp, 1)) == 0 and ok
+            win_wfree(wp)
+            call1(win_method(file, 2), file)
+        } else {
+            ok = false
+        }
+        call1(win_method(link, 2), link)
+    }
+    // 0 and 1 mean we took a reference and must give it back.
+    if init == 0 or init == 1 { call0(win_fn(27, ole, "CoUninitialize")) }
+    free_bytes(out, 16)
+    free_bytes(clsid, 16)
+    free_bytes(iid_link, 16)
+    free_bytes(iid_file, 16)
+    return ok
+}
+
+// --- windows ------------------------------------------------------------------
+
+@capabilities(ffi)
+fn win_window_pid(window: i64) -> i64 {
+    if window == 0 { return 0 }
+    let out = mem_new(8)
+    call2(win_user(115, "GetWindowThreadProcessId"), window, out)
+    let pid = win_u32(read_i32(out))
+    free_bytes(out, 8)
+    return pid
+}
+
+// The window of this kind that a process has, 0: none.
+@capabilities(ffi)
+fn win_window_of(pid: i64, kind: str) -> i64 {
+    let find = win_user(117, "FindWindowExW")
+    let wide = win_wide(kind)
+    let mut at = call4(find, 0, 0, wide, 0)
+    let mut n = 0
+    while at != 0 and n < 2000 and win_window_pid(at) != pid {
+        at = call4(find, 0, at, wide, 0)
+        n = n + 1
+    }
+    win_wfree(wide)
+    return if n < 2000 { at } else { 0 }
+}
+
+// As if its X was clicked.
+@capabilities(ffi)
+fn win_window_close(window: i64) { call4(win_user(62, "PostMessageW"), window, 16, 0, 0) }
+
+@capabilities(ffi)
+fn win_window_front(window: i64) {
+    // back from the taskbar; only then, or a window in full size would shrink
+    if win_u32(call1(win_user(121, "IsIconic"), window)) != 0 { call2(win_user(122, "ShowWindowAsync"), window, 9) }
+    call1(win_user(39, "SetForegroundWindow"), window)
+}
+
+// The next program that wants to may bring its window to the front. Only the one
+// the user has just clicked can give that away.
+@capabilities(ffi)
+fn win_window_let() { call1(win_user(123, "AllowSetForegroundWindow"), -1) }
+
+// --- tray icon ---------------------------------------------------------------
+
+// The icon belongs to a window from kryos_msgwin_open. Its clicks arrive
+// there: give each message from kryos_msgwin_next to win_tray_event, and call
+// win_tray_menu from the same thread.
+//
+// NOTIFYICONDATAW is 976 bytes: window at 8, id 16, flags 20, message 24,
+// icon 32, tip at 40 (128 units).
+
+fn win_tray_message() -> i64 { return 32769 }
+
+@capabilities(ffi)
+fn win_user(slot: i64, name: str) -> i64 { return win_fn(slot, "user32.dll", name) }
+
+@capabilities(ffi)
+fn win_notify(what: i64, data: i64) -> bool {
+    return win_u32(call2(win_fn(29, "shell32.dll", "Shell_NotifyIconW"), what, data)) != 0
+}
+
+@capabilities(ffi)
+fn win_tray_text(data: i64, tip: str) {
+    let w = win_wide(tip)
+    let mut i = 0
+    while i < 127 {
+        let c = read_i16(w + i * 2)
+        write_i16(data + 40 + i * 2, c)
+        if c == 0 { break }
+        i = i + 1
+    }
+    write_i16(data + 40 + 127 * 2, 0)
+    win_wfree(w)
+}
+
+// icon: path of an .ico file, or "" for the plain program icon. 0 when
+// Windows would not add it.
+@capabilities(ffi)
+fn win_tray_new(hwnd: i64, tip: str, icon: str) -> i64 {
+    let mut h = 0
+    if icon != "" {
+        let w = win_wide(icon)
+        // IMAGE_ICON, as large as the display shows small icons, from the file.
+        let size = win_u32(call1(win_user(118, "GetSystemMetrics"), 49))
+        h = call6(win_user(33, "LoadImageW"), 0, w, 1, size, size, 16)
+        win_wfree(w)
+    }
+    let own = h
+    if h == 0 { h = call2(win_user(34, "LoadIconW"), 0, 32512) }
+    let d = mem_new(976)
+    write_i32(d, 976)
+    write_i64(d + 8, hwnd)
+    write_i32(d + 16, 1)
+    // Message, icon, tip, and show the tip.
+    write_i32(d + 20, 1 | 2 | 4 | 128)
+    write_i32(d + 24, win_tray_message())
+    write_i64(d + 32, h)
+    win_tray_text(d, tip)
+    if not win_notify(0, d) {
+        free_bytes(d, 976)
+        if own != 0 { call1(win_user(119, "DestroyIcon"), own) }
+        return 0
+    }
+    return d
+}
+
+// Boxes and menus of this process are drawn sharp on every display, not stretched. Before the first of them.
+@capabilities(ffi)
+fn win_sharp() { call1(win_user(149, "SetProcessDpiAwarenessContext"), -4) }
+
+// Is the icon still there? An Explorer that began anew has lost it.
+@capabilities(ffi)
+fn win_tray_there(tray: i64) -> bool {
+    write_i32(tray + 20, 1)
+    let there = win_notify(1, tray)
+    write_i32(tray + 20, 1 | 2 | 4 | 128)
+    return there
+}
+
+// Changes the tip, and puts the icon back if it is gone.
+@capabilities(ffi)
+fn win_tray_tip(tray: i64, tip: str) -> bool {
+    if tray == 0 { return false }
+    win_tray_text(tray, tip)
+    return win_notify(1, tray) or win_notify(0, tray)
+}
+
+@capabilities(ffi)
+fn win_tray_remove(tray: i64) {
+    if tray == 0 { return }
+    win_notify(2, tray)
+    free_bytes(tray, 976)
+}
+
+// What a window message means for the icon: 0 nothing, 1 open knet (click),
+// 2 show the menu (right click).
+fn win_tray_event(message: i64, lparam: i64) -> i64 {
+    if message != win_tray_message() { return 0 }
+    let what = lparam & 65535
+    if what == 514 or what == 515 { return 1 }
+    if what == 517 or what == 123 { return 2 }
+    return 0
+}
+
+// "-" is a line, a leading * a tick, a leading ! greyed out. Item ids are the
+// index plus 1. Destroy with win_menu_free.
+@capabilities(ffi)
+fn win_menu_new(items: [str]) -> i64 {
+    let menu = call0(win_user(35, "CreatePopupMenu"))
+    let mut i = 0
+    while i < len(items) {
+        let mut text = items[i]
+        let mut flags = 0
+        if text == "-" { flags = 2048 }
+        elif text.starts_with("*") { flags = 8  text = substr(text, 1, len(text)) }
+        elif text.starts_with("!") { flags = 1  text = substr(text, 1, len(text)) }
+        let w = win_wide(text)
+        call4(win_user(36, "AppendMenuW"), menu, flags, i + 1, w)
+        win_wfree(w)
+        i = i + 1
+    }
+    return menu
+}
+
+@capabilities(ffi)
+fn win_menu_free(menu: i64) { call1(win_user(37, "DestroyMenu"), menu) }
+
+// Shows the menu at the mouse and waits for the choice. The index of the item,
+// or -1 when it was closed without one.
+@capabilities(ffi)
+fn win_tray_menu(hwnd: i64, items: [str]) -> i64 {
+    let menu = win_menu_new(items)
+    let pt = mem_new(16)
+    call1(win_user(38, "GetCursorPos"), pt)
+    let x = read_i32(pt)
+    let y = read_i32(pt + 4)
+    free_bytes(pt, 16)
+    // Without this the menu does not close on a click elsewhere.
+    call1(win_user(39, "SetForegroundWindow"), hwnd)
+    // Return the id, take the right button too, send no messages.
+    let id = win_u32(call6(win_user(61, "TrackPopupMenuEx"), menu, 256 | 2 | 128, x, y, hwnd, 0))
+    call4(win_user(62, "PostMessageW"), hwnd, 0, 0, 0)
+    win_menu_free(menu)
+    return id - 1
+}

@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The Wintun adapter (wintun.dll 0.14.1 from wintun.net, amd64). Packets are
+// used in place in the driver's ring, never copied here.
+//
+// Rules from wintun.h: ring size a power of two from 128 KiB to 64 MiB;
+// receive, release, allocate and send are safe from any thread; packets go out
+// in the order they were allocated; the read event belongs to the session.
+// Creating an adapter needs administrator rights, and closing the handle that
+// created it removes it.
+use mem
+use win
+use netcfg
+use std::ffi::{open, sym, call1, call2, call3, call4, call5, call6, callv1, callv2, read_i32, read_i64, write_i32, write_i64}
+
+// The DLL knet ships: SHA-256 of bin/amd64/wintun.dll in wintun-0.14.1.zip.
+let WINTUN_SHA256: str = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+
+// Shared slots: 160-169 the functions, 170 loaded, 171 last error, 172 the
+// session is gone.
+@capabilities(ffi)
+fn wintun_fn(i: i64) -> i64 { return g_get(160 + i) }
+
+@capabilities(ffi)
+fn wintun_names() -> [str] {
+    return ["WintunCreateAdapter", "WintunOpenAdapter", "WintunCloseAdapter", "WintunStartSession", "WintunEndSession", "WintunGetReadWaitEvent", "WintunReceivePacket", "WintunReleaseReceivePacket", "WintunAllocateSendPacket", "WintunSendPacket", "WintunGetAdapterLUID"]
+}
+
+// Slots 160-169 hold the first ten; the LUID one lives in 173.
+@capabilities(ffi)
+fn wintun_slot(i: i64) -> i64 { return if i < 10 { 160 + i } else { 173 } }
+
+// --- where we are ------------------------------------------------------------
+
+// The full path of this program.
+@capabilities(ffi)
+fn wintun_own_exe() -> str {
+    let k = open("kernel32.dll")
+    let buf = mem_new(2048)
+    let n = call3(sym(k, "GetModuleFileNameW"), 0, buf, 1000) & 4294967295
+    let mut s = ""
+    if n > 0 and n < 1000 { s = win_narrow(buf, n) }
+    free_bytes(buf, 2048)
+    return s
+}
+
+// The folder part, without the last separator.
+@capabilities(ffi)
+fn wintun_folder(path: str) -> str {
+    let t = str_to_ptr(path)
+    let mut i = len(path) - 1
+    while i > 0 {
+        let c = get8(t + i)
+        if c == 92 or c == 47 { return substr(path, 0, i) }
+        i = i - 1
+    }
+    return ""
+}
+
+@capabilities(ffi)
+fn wintun_own_dll() -> str {
+    let dir = wintun_folder(wintun_own_exe())
+    if len(dir) == 0 { return "" }
+    return dir + "\\wintun.dll"
+}
+
+// --- the check before loading ------------------------------------------------
+
+// SHA-256 of an open file as hex, "" when it cannot be read or is over 4 MiB.
+@capabilities(ffi)
+fn wintun_hash(file: i64) -> str {
+    let k = open("kernel32.dll")
+    let a = open("advapi32.dll")
+    let prov = mem_new(8)
+    let hash = mem_new(8)
+    let buf = mem_new(65536)
+    let got = mem_new(8)
+    let out = mem_new(32)
+    let size = mem_new(8)
+    let mut result = ""
+    // PROV_RSA_AES, CRYPT_VERIFYCONTEXT; CALG_SHA_256
+    if (call5(sym(a, "CryptAcquireContextW"), prov, 0, 0, 24, 4026531840) & 4294967295) != 0 {
+        if (call5(sym(a, "CryptCreateHash"), read_i64(prov), 32780, 0, 0, hash) & 4294967295) != 0 {
+            let h = read_i64(hash)
+            let mut total = 0
+            let mut ok = true
+            while ok {
+                write_i64(got, 0)
+                if (call5(sym(k, "ReadFile"), file, buf, 65536, got, 0) & 4294967295) == 0 { ok = false  break }
+                let n = read_i32(got) & 4294967295
+                if n == 0 { break }
+                total = total + n
+                if total > 4194304 { ok = false  break }
+                if (call4(sym(a, "CryptHashData"), h, buf, n, 0) & 4294967295) == 0 { ok = false }
+            }
+            write_i32(size, 32)
+            // HP_HASHVAL
+            if ok and total > 0 and (call5(sym(a, "CryptGetHashParam"), h, 2, out, size, 0) & 4294967295) != 0 { result = hex_of(out, 32) }
+            call1(sym(a, "CryptDestroyHash"), h)
+        }
+        call2(sym(a, "CryptReleaseContext"), read_i64(prov), 0)
+    }
+    free_bytes(prov, 8)
+    free_bytes(hash, 8)
+    free_bytes(buf, 65536)
+    free_bytes(got, 8)
+    free_bytes(out, 32)
+    free_bytes(size, 8)
+    return result
+}
+
+// Loads wintun.dll from this program's own folder, after checking its SHA-256.
+// dll_path: that file's full path, or just "wintun.dll", which means the same
+// file (never a search). The file stays open without write or delete sharing, so what was checked is
+// what gets loaded and stays.
+@capabilities(ffi)
+fn wintun_load(dll_path: str) -> bool {
+    if net_dry() { return net_plan("LoadLibraryExW wintun.dll (own folder, SHA-256 checked)") == 0 }
+    if g_get(170) == 1 { return true }
+    let own = wintun_folder(wintun_own_exe())
+    let path = if dll_path == "wintun.dll" { wintun_own_dll() } else { dll_path }
+    if len(own) == 0 or wintun_folder(path).to_lower() != own.to_lower() or not path.to_lower().ends_with("\\wintun.dll") {
+        g_set(171, 5)
+        return false
+    }
+    let k = open("kernel32.dll")
+    let w = win_wide(path)
+    // GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING
+    let file = net_call("kernel32.dll", "CreateFileW", [w, 2147483648, 1, 0, 3, 128, 0])
+    let mut ok = false
+    if file != -1 and file != 0 {
+        if wintun_hash(file) == WINTUN_SHA256 {
+            // what it needs comes from System32 only
+            let h = call3(sym(k, "LoadLibraryExW"), w, 0, 2048)
+            if h != 0 {
+                let names = wintun_names()
+                ok = true
+                let mut i = 0
+                while i < len(names) {
+                    let f = sym(h, names[i])
+                    if f == 0 { ok = false }
+                    g_set(wintun_slot(i), f)
+                    i = i + 1
+                }
+            } else {
+                g_set(171, net_last_error())
+            }
+        } else {
+            // ERROR_INVALID_IMAGE_HASH
+            g_set(171, 577)
+        }
+        if ok { g_set(170, 1) } else { call1(sym(k, "CloseHandle"), file) }
+    } else {
+        g_set(171, net_last_error())
+    }
+    win_wfree(w)
+    return ok
+}
+
+// The Windows error of the last call here that failed.
+@capabilities(ffi)
+fn wintun_error() -> i64 { return g_get(171) }
+
+// --- the adapter -------------------------------------------------------------
+
+// Opens the adapter with this name, or creates it. 0 on failure.
+@capabilities(ffi)
+fn wintun_adapter(name: str) -> i64 {
+    if net_dry() {
+        if net_plan("WintunCreateAdapter name=" + name) != 0 { return 0 }
+        return 1
+    }
+    if g_get(170) != 1 { return 0 }
+    let w = win_wide(name)
+    let kind = win_wide("knet")
+    let mut a = call1(wintun_fn(1), w)
+    if a == 0 {
+        // a fixed GUID, so Windows does not collect a new network profile each time
+        let guid = mem_new(16)
+        hex_to("6b6e65747a6b4e1d8f3a5c2b9d0e7f41", guid, 16)
+        a = call3(wintun_fn(0), w, kind, guid)
+        if a == 0 { g_set(171, net_last_error()) }
+        free_bytes(guid, 16)
+    }
+    win_wfree(w)
+    win_wfree(kind)
+    return a
+}
+
+// The adapter's LUID, 0 when unknown.
+@capabilities(ffi)
+fn wintun_luid(adapter: i64) -> i64 {
+    if net_dry() { return 4660 }
+    if adapter == 0 or g_get(170) != 1 { return 0 }
+    let l = mem_new(8)
+    callv2(g_get(173), adapter, l)
+    let v = read_i64(l)
+    free_bytes(l, 8)
+    return v
+}
+
+// Removes the adapter when this process created it, else just lets go of it.
+@capabilities(ffi)
+fn wintun_remove(adapter: i64) {
+    if net_dry() {
+        net_plan("WintunCloseAdapter (removes knet)")
+        return
+    }
+    if adapter != 0 and g_get(170) == 1 { callv1(wintun_fn(2), adapter) }
+}
+
+// --- the session and its packets ---------------------------------------------
+
+@capabilities(ffi)
+fn wintun_start(adapter: i64, ring_bytes: i64) -> i64 {
+    if adapter == 0 or g_get(170) != 1 { return 0 }
+    // ERROR_INVALID_PARAMETER: the driver wants a power of two in range
+    if ring_bytes < 131072 or ring_bytes > 67108864 or (ring_bytes & (ring_bytes - 1)) != 0 {
+        g_set(171, 87)
+        return 0
+    }
+    let s = call2(wintun_fn(3), adapter, ring_bytes)
+    if s == 0 { g_set(171, net_last_error()) }
+    g_set(172, 0)
+    return s
+}
+
+// No thread may still be using the session.
+@capabilities(ffi)
+fn wintun_stop(session: i64) {
+    if session != 0 { callv1(wintun_fn(4), session) }
+}
+
+// Waits for packets. Call wintun_read until it returns 0, then wait.
+@capabilities(ffi)
+fn wintun_wait(session: i64, ms: i64) -> bool {
+    if session == 0 { return false }
+    let event = call1(wintun_fn(5), session)
+    let k = open("kernel32.dll")
+    return (call2(sym(k, "WaitForSingleObject"), event, ms) & 4294967295) == 0
+}
+
+// The next packet, or 0 when there is none; len_out (8 bytes) gets its length.
+// Hand every packet back with wintun_release.
+@capabilities(ffi)
+fn wintun_read(session: i64, len_out: i64) -> i64 {
+    write_i64(len_out, 0)
+    let p = call2(wintun_fn(6), session, len_out)
+    if p == 0 {
+        let e = net_last_error()
+        // 259 nothing waiting; 38 adapter going away, 13 ring damaged
+        if e != 259 {
+            g_set(171, e)
+            g_set(172, 1)
+        }
+    }
+    return p
+}
+
+@capabilities(ffi)
+fn wintun_release(session: i64, packet: i64) { callv2(wintun_fn(7), session, packet) }
+
+// Room for an n byte packet, 0 when the ring is full (try later) or n is bad.
+// Every packet returned must be sent with wintun_send.
+@capabilities(ffi)
+fn wintun_room(session: i64, n: i64) -> i64 {
+    if n <= 0 or n > 65535 { return 0 }
+    let p = call2(wintun_fn(8), session, n)
+    if p == 0 {
+        let e = net_last_error()
+        // 111 the ring is full
+        if e != 111 {
+            g_set(171, e)
+            g_set(172, 1)
+        }
+    }
+    return p
+}
+
+@capabilities(ffi)
+fn wintun_send(session: i64, packet: i64) { callv2(wintun_fn(9), session, packet) }
+
+// True after a read or a room failed for good: stop, then open again.
+@capabilities(ffi)
+fn wintun_dead() -> bool { return g_get(172) == 1 }

@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use std::ffi::{read_i64}
+
+@capabilities(ffi)
+fn bump() { let mut i = 0  while i < 50000 { g_add(9, 1)  i = i + 1 }  g_add(10, 1) }
+
+fn check(name: str, ok: bool) { println((if ok { "ok   " } else { "FAIL " }) + name) }
+
+@capabilities(ffi)
+fn main() {
+    let p = mem_new(64)
+    put32(p, 3735928559)
+    put16(p + 4, 65535)
+    check("hex", hex_of(p, 6) == "deadbeefffff")
+    check("get32", get32(p) == 3735928559 and get16(p + 4) == 65535)
+    let q = mem_new(64)
+    check("unhex", hex_to("DEADbeefffff", q, 6) and mem_same(p, q, 6))
+    check("unhex refuses bad text", not hex_to("zz", q, 1) and not hex_to("abc", q, 1) and not hex_to("abcd", q, 1))
+    put8(q + 5, 1)
+    check("differs", not mem_same(p, q, 6))
+    text_put(p, 16, "hello")
+    check("text", text_get(p) == "hello")
+    text_put(p, 16, "hello world, too long")
+    check("text cut", text_get(p) == "hello wo")
+    text_put(p, 16, "")
+    check("text empty", text_get(p) == "")
+    let a = mem_new(40)
+    let b = mem_new(40)
+    let mut i = 0
+    while i < 37 { put8(a + i, i * 7)  i = i + 1 }
+    mem_copy(b, a, 37)
+    check("copy", mem_same(a, b, 37) and get8(b + 37) == 0)
+    let mut t = 0
+    while t < 4 { spawn bump()  t = t + 1 }
+    while g_get(10) < 4 { sleep(2) }
+    check("shared adds", g_get(9) == 200000)
+}

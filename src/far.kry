@@ -1,0 +1,4163 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// TCP and UDP for the connections that knet itself opens through a tunnel
+// (docs/architecture.md). Pure logic: no sockets, no clock, no threads. IP packets
+// from the tunnel go into far_input, the ones for it come out of far_output.
+//
+// For the caller:
+// - One F belongs to one thread at a time. After any other call: far_output until
+//   it gives 0, far_changed until it gives 0, then wait at most far_due.
+// - `out` holds one packet: as many bytes as the mtu of far_net.
+// - Bytes to send go to the place far_room names, received ones lie at the place
+//   far_ready names. A place stays where it is until far_put or far_take (0 when
+//   nothing was done with it), also when the connection breaks meanwhile. far_close
+//   ends both places at once: nobody may be reading or writing there any more.
+// - far_room may be used before the connection is open. It gives 0 when enough is
+//   waiting; far_changed names the connection when there is room again.
+// - Bytes that came before a connection broke are still there in state 5.
+// - far_finish, then far_close: everything is delivered and both ends close in
+//   order. far_close alone: what was put is delivered, then the connection is reset.
+//
+// How it works. A connection counts its bytes from 0 in both directions; sequence
+// numbers exist only at the edge. Bytes lie in pieces of 32 KB that come when they
+// are needed and go when they are used up, so nothing has to move when a window
+// grows. What is under way is a list of segments with the time each was sent: a
+// loss is found by time (RACK-TLP, RFC 8985), the speed follows CUBIC (RFC 9438)
+// with HyStart++ (9406), PRR (9937) and pacing. The window we offer grows with what
+// arrives in a round trip (up to FAR_WIN). Everything that comes in is hostile:
+// lengths are checked, numbers wrap, tables are fixed, all buffers together stay
+// below FAR_CAP.
+use mem
+use std::ffi::{read_i8, read_i16, read_i32, read_i64, write_i8, write_i16, write_i32, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+    fn kryos_inet_sum(p: i64, n: i64, start: i64) -> i64
+    fn kryos_random_bytes(p: i64, n: i64) -> i64
+}
+
+let FAR_CONNS = 2048
+let FAR_FLOWS = 512
+let FAR_M32 = 4294967295
+let FAR_NEVER = 1125899906842624
+// all buffers of one tunnel together
+let FAR_CAP = 268435456
+// what a connection may hold in each direction when memory is short
+let FAR_LEAST = 65536
+let FAR_PIECE = 32768
+// the window we offer: at first, and at most
+let FAR_WIN1 = 1048576
+let FAR_WIN = 8388608
+// bytes that may wait for sending, at most
+let FAR_OUT = 8388608
+// segments under way, at most, and places in the list of what came too early
+let FAR_SEGS = 16384
+let FAR_HOLES = 4096
+let FAR_RING = 4096
+
+// times in ms
+let FAR_ACK_WAIT = 20
+let FAR_RTO_LEAST = 200
+let FAR_RTO_MOST = 8000
+let FAR_SYN_LIMIT = 31000
+let FAR_QUIET = 75000
+let FAR_ASK = 15000
+let FAR_GIVE_UP = 100000
+// a port of ours is not used again for so long, in seconds: others remember a
+// connection that ended for one to four minutes
+let FAR_PORT_REST = 240
+
+// how often a call goes out again at once because something else was answered
+let FAR_STRAYS = 4
+
+// states
+let FAR_FREE = 0
+let FAR_CALLING = 1
+let FAR_CROSSED = 2
+let FAR_OPEN = 3
+let FAR_RESTING = 4
+let FAR_BROKEN = 5
+
+// flags of a connection
+let FAR_CLOSED = 1
+let FAR_DONE = 2
+let FAR_THEYDONE = 4
+let FAR_FINACKED = 8
+let FAR_WANTROOM = 16
+let FAR_SACK = 32
+let FAR_INAQ = 64
+let FAR_INSQ = 128
+let FAR_INCQ = 256
+let FAR_QUEUED = 448
+let FAR_PUTTING = 512
+let FAR_TAKING = 1024
+let FAR_ASKNOW = 2048
+let FAR_TAILNOW = 4096
+let FAR_SMALLNOW = 8192
+let FAR_REORDERS = 16384
+let FAR_LIMITED = 32768
+let FAR_SYNNOW = 65536
+let FAR_RSTNOW = 131072
+let FAR_RUDE = 262144
+let FAR_FIRSTEND = 524288
+
+// flags of a segment
+let FAR_S_SACKED = 1
+let FAR_S_LOST = 2
+let FAR_S_AGAIN = 4
+let FAR_S_FLYING = 8
+
+// what a connection waits for
+let FAR_W_NONE = 0
+let FAR_W_SYN = 1
+let FAR_W_RTO = 2
+let FAR_W_TAIL = 3
+let FAR_W_REORDER = 4
+let FAR_W_WINDOW = 5
+
+// TCP header flags
+let FAR_FIN = 1
+let FAR_SYN = 2
+let FAR_RST = 4
+let FAR_PSH = 8
+let FAR_ACK = 16
+
+// --- one tunnel ------------------------------------------------------------------
+let FX_CONNS = 0
+let FX_FLOWS = 8
+let FX_PORTS = 16          // our TCP ports: 2 bytes each, the number of the connection
+let FX_UPORTS = 24          // our UDP ports: the number of the flow
+let FX_HEAP = 32          // who wants to be looked at next: when * 4096 + place in the table
+let FX_HEAPN = 40
+let FX_FREE = 48
+let FX_FRESH = 56          // places in the table that were never used
+let FX_UFREE = 64
+let FX_LIVE = 72
+let FX_ULIVE = 80
+let FX_NOW = 88
+let FX_USED = 96          // bytes of all buffers
+let FX_SPARE = 104          // pieces kept for the next one who needs one
+let FX_SPARES = 112
+let FX_MTU = 120
+let FX_HAS4 = 128
+let FX_HAS6 = 136
+let FX_V4 = 144
+let FX_V6 = 160
+let FX_SUM4 = 176
+let FX_SUM6 = 184
+// queues: a ring of numbers, how many were taken out, how many were put in
+let FX_AQ = 192          // connections that owe an acknowledgement
+let FX_SQ = 216          // connections that may have something to send
+let FX_CQ = 240          // connections and flows the caller is to be told about
+let FX_MADE = 264          // packets that are ready: datagrams, refusals
+let FX_MADET = 272
+let FX_MADEN = 280
+let FX_MADEB = 288
+let FX_TURN = 296
+let FX_IPID = 304
+let FX_HEARD = 312          // when a packet last came
+let FX_SLEPT = 320          // when the machine last woke up
+let FX_HAND = 328          // how long a handshake takes here, in 1/8 ms: the longest of late
+let FX_HANDLOW = 336          // and the shortest
+let FX_HANDN = 344
+let FX_REFUSE = 352
+let FX_REFUSEAT = 360
+let FX_FRAGS = 368
+let FX_PATHS = 376
+let FX_SHORT = 384          // somebody waits for memory
+let FX_SHORTAT = 392
+let FX_POOR = 400          // a table could not be had
+// what the acknowledgement that is being looked at tells
+let FX_NEW = 408
+let FX_SAMPLE = 416
+let FX_PROOF = 424
+let FX_TWICE = 432
+let FX_LOST = 440
+let FX_AGAIN = 448
+let FX_TMP = 456
+let FX_COUNT = 472
+let FX_PORTAT = 608          // when each of our TCP ports was last in use: 4 bytes, in seconds
+let FX_SIZE = 616
+
+// --- a connection ----------------------------------------------------------------
+let FC_ID = 0
+let FC_GEN = 8
+let FC_NEXT = 16
+let FC_FLAGS = 24
+let FC_STATE = 32
+let FC_WHY = 40
+let FC_HPOS = 48          // place in the heap + 1, 0 not in it
+let FC_DUE = 56
+let FC_FAM = 64
+let FC_LPORT = 72
+let FC_RPORT = 80
+let FC_RADDR = 88
+let FC_SUM = 104          // of both addresses and the protocol, for checksums
+let FC_HEAD = 112          // the first bytes of every packet: addresses and ports
+// numbers in the stream count from 0, the first byte is 0; the end counts as a byte
+let FC_SBASE = 160          // sequence number of our byte 0
+let FC_RBASE = 168          // and of theirs
+let FC_UNA = 176
+let FC_NXT = 184
+let FC_TOP = 192          // the highest that was ever sent
+let FC_TXIN = 200          // what the caller gave
+let FC_TXPLACE = 208          // size of the place it holds
+let FC_WND = 216
+let FC_WNDMAX = 224
+let FC_WL1 = 232
+let FC_MSS = 240
+let FC_SHRUNK = 248          // the size was reduced on a guess: 1, 2 a large one may tell
+let FC_BIG = 256          // what it was before
+let FC_PROBE = 264          // the number of that large one, -1 not sent yet
+let FC_SSHIFT = 272
+// what is under way: a ring of segments, the numbers of the first and the one after the last
+let FC_SEGS = 280
+let FC_SEGCAP = 288
+let FC_LO = 296
+let FC_HI = 304
+let FC_FLY = 312          // segments in the net, in the order they were sent
+let FC_GONE = 328          // segments given up, to be sent again, in the order of the stream
+let FC_GONEAT = 344          // who joined them last
+let FC_FLYB = 352          // bytes in the net
+let FC_NO = 360          // counts everything that is sent
+let FC_SACKN = 368          // segments they have beyond una
+let FC_SMALL = 376
+// time
+let FC_SRTT = 384          // in 1/8 ms
+let FC_MDEV = 392          // in 1/4 ms
+let FC_MDEVMAX = 400
+let FC_RTTVAR = 408
+let FC_RTTSEQ = 416
+let FC_RTTMIN = 424
+let FC_RTO = 432
+let FC_BACK = 440          // how often the timer doubled
+let FC_TRIES = 448          // timeouts in a row without anything confirmed
+let FC_SENTAT = 456
+let FC_HEARDAT = 464
+let FC_HEARDTX = 472          // when something of ours was last confirmed
+// loss detection
+let FC_RKNO = 480
+let FC_RKAT = 488
+let FC_RKRTT = 496
+let FC_FACK = 504
+let FC_REOMULT = 512
+let FC_REOKEEP = 520
+let FC_REOSEQ = 528
+let FC_TLPEND = 536
+let FC_TLPAGAIN = 544
+let FC_DUPS = 552
+// how fast
+let FC_CWND = 560
+let FC_SSTH = 568
+let FC_CA = 576
+let FC_RECOVER = 584
+let FC_CUTNO = 592
+let FC_PRRIN = 600
+let FC_PRROUT = 608
+let FC_PRRFS = 616
+let FC_WMAX = 624
+let FC_WAS = 632
+let FC_EPOCH = 640
+let FC_KTIME = 648
+let FC_ORIGIN = 656
+let FC_WEST = 664
+let FC_REM1 = 672
+let FC_REM2 = 680
+let FC_HSEND = 688
+let FC_HSLAST = 696
+let FC_HSCUR = 704
+let FC_HSN = 712
+let FC_HSCSS = 720
+let FC_HSBASE = 728
+let FC_HSRTT = 736
+let FC_HSOVER = 744          // since when every round trip is longer than those of the round before
+let FC_OLDCWND = 752
+let FC_OLDSSTH = 760
+let FC_OLDWMAX = 768
+let FC_UNDO = 776
+let FC_UNDON = 784
+let FC_CREDIT = 792
+let FC_CREDITAT = 800
+// receiving
+let FC_RXNXT = 808
+let FC_RXOUT = 816
+let FC_RXPLACE = 824
+let FC_FINAT = 832          // where their stream ends, -1 not known
+let FC_EDGE = 840          // what we allowed them to send
+let FC_LIMIT = 848
+let FC_RSHIFT = 856
+let FC_RMSS = 864
+let FC_RXAT = 872
+let FC_OOO = 880          // what came too early: a ring of 32 numbers, then pairs from, to
+let FC_OOOCAP = 888
+let FC_OOON = 896
+let FC_OOOACKS = 904
+let FC_SEEN = 912
+let FC_TOLD = 920
+let FC_WALK = 928
+let FC_ROT = 936
+let FC_TWICEN = 944
+let FC_TWICE = 952
+// acknowledgements that are owed
+let FC_POINTS = 1016
+let FC_POINT0 = 1144
+let FC_POINTN = 1152
+let FC_ACKNOW = 1160
+let FC_DUPN = 1168
+let FC_COUNTED = 1176
+let FC_QUICK = 1184
+let FC_EVERY = 1192
+let FC_CHALAT = 1200
+let FC_MEASAT = 1208
+let FC_MEASOUT = 1216
+let FC_MEASWAS = 1224
+let FC_UPDATES = 1232
+// when
+let FC_LOSSAT = 1240
+let FC_LOSSKIND = 1248
+let FC_RTOAT = 1256
+let FC_TLPAT = 1264
+let FC_REOAT = 1272
+let FC_ACKAT = 1280
+let FC_SENDAT = 1288
+let FC_WUPAT = 1296
+let FC_IDLEAT = 1304
+let FC_IDLEN = 1312
+let FC_BEGAN = 1320
+let FC_CROSSAT = 1328          // how often we had called when they called us
+let FC_HANDMS = 1336          // the handshake took this long at most, when it is not known better
+let FC_ENDAT = 1344
+let FC_TX = 1352
+let FC_RX = 1448
+let FC_STRAY = 1544          // how often something else than our call was answered
+let FC_ROUND = 1552          // where the round trip ends that is under way,
+let FC_ROUNDMIN = 1560          // the quickest answer in it,
+let FC_ROUNDWAS = 1568          // and in the one before
+let FC_SPARE = 1576          // losses that cost no speed: so many more may be found, 0 when that is over
+let FC_SIZE = 1584
+
+// --- a segment under way ---------------------------------------------------------
+let FS_OFF = 0
+let FS_LEN = 8
+let FS_FLAGS = 16
+let FS_AT = 24          // when it was sent the last time
+let FS_NO = 32          // and as which one
+let FS_NEXT = 40
+let FS_PREV = 48
+let FS_SKIP = 56          // a confirmed one: the next that may not be
+let FS_SIZE = 64
+
+// --- a UDP flow ------------------------------------------------------------------
+let FU_ID = 0
+let FU_GEN = 8
+let FU_NEXT = 16
+let FU_FLAGS = 24
+let FU_LPORT = 32
+let FU_PEERS = 40
+let FU_PEERCAP = 48
+let FU_PEERN = 56
+let FU_PEERAT = 64
+let FU_HIT = 72
+let FU_FIRST = 80
+let FU_LAST = 88
+let FU_BYTES = 96
+let FU_SIZE = 112
+
+// --- numbers ---------------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_get8(p: i64) -> i64 { return read_i8(p) & 255 }
+@capabilities(ffi)
+fn far_get16(p: i64) -> i64 {
+    let v = read_i16(p)
+    return ((v & 255) << 8) | ((v >> 8) & 255)
+}
+@capabilities(ffi)
+fn far_get32(p: i64) -> i64 {
+    let v = read_i32(p)
+    return ((v & 255) << 24) | ((v & 65280) << 8) | ((v >> 8) & 65280) | ((v >> 24) & 255)
+}
+@capabilities(ffi)
+fn far_put16(p: i64, v: i64) { write_i16(p, ((v & 255) << 8) | ((v >> 8) & 255)) }
+@capabilities(ffi)
+fn far_put32(p: i64, v: i64) {
+    write_i32(p, ((v & 255) << 24) | ((v & 65280) << 8) | ((v >> 8) & 65280) | ((v >> 24) & 255))
+}
+
+// a - b for sequence numbers: how far a is ahead of b, or behind it.
+fn far_ahead(a: i64, b: i64) -> i64 {
+    let d = (a - b) & FAR_M32
+    return if d >= 2147483648 { d - 4294967296 } else { d }
+}
+
+@capabilities(ffi)
+fn far_has(c: i64, bits: i64) -> bool { return (read_i64(c + FC_FLAGS) & bits) != 0 }
+@capabilities(ffi)
+fn far_set(c: i64, bits: i64) { write_i64(c + FC_FLAGS, read_i64(c + FC_FLAGS) | bits) }
+@capabilities(ffi)
+fn far_unset(c: i64, bits: i64) { write_i64(c + FC_FLAGS, read_i64(c + FC_FLAGS) & (bits ^ -1)) }
+@capabilities(ffi)
+fn far_add(p: i64, v: i64) { write_i64(p, read_i64(p) + v) }
+
+// --- queues ----------------------------------------------------------------------
+
+// Everybody is in a queue at most once (his flag says so), so a ring of 4,096
+// places never overflows.
+@capabilities(ffi)
+fn far_queue(q: i64, flags: i64, bit: i64, number: i64) {
+    let have = read_i64(flags)
+    if (have & bit) != 0 { return }
+    write_i64(flags, have | bit)
+    let last = read_i64(q + 16)
+    write_i64(read_i64(q) + (last & (FAR_RING - 1)) * 8, number)
+    write_i64(q + 16, last + 1)
+}
+
+// The next number of a queue, 0 when it is empty.
+@capabilities(ffi)
+fn far_next(q: i64) -> i64 {
+    let first = read_i64(q + 8)
+    if first == read_i64(q + 16) { return 0 }
+    write_i64(q + 8, first + 1)
+    return read_i64(read_i64(q) + (first & (FAR_RING - 1)) * 8)
+}
+
+@capabilities(ffi)
+fn far_number(f: i64, c: i64) -> i64 { return (c - read_i64(f + FX_CONNS)) / FC_SIZE + 1 }
+@capabilities(ffi)
+fn far_at(f: i64, number: i64) -> i64 { return read_i64(f + FX_CONNS) + (number - 1) * FC_SIZE }
+
+@capabilities(ffi)
+fn far_wants_ack(f: i64, c: i64) { far_queue(f + FX_AQ, c + FC_FLAGS, FAR_INAQ, far_number(f, c)) }
+@capabilities(ffi)
+fn far_wants_out(f: i64, c: i64) { far_queue(f + FX_SQ, c + FC_FLAGS, FAR_INSQ, far_number(f, c)) }
+
+// The caller is to look at this connection.
+@capabilities(ffi)
+fn far_tell(f: i64, c: i64) {
+    if far_has(c, FAR_CLOSED) { return }
+    far_queue(f + FX_CQ, c + FC_FLAGS, FAR_INCQ, far_number(f, c))
+}
+
+// --- who wants to be looked at next ------------------------------------------------
+
+// A heap of when * 4096 + place. A time that moves back is only written down in
+// the connection; the heap learns it when the old time is reached (far_soonest).
+@capabilities(ffi)
+fn far_up(f: i64, from: i64, key: i64) {
+    let heap = read_i64(f + FX_HEAP)
+    let mut i = from
+    while i > 0 {
+        let over = (i - 1) / 2
+        let k = read_i64(heap + over * 8)
+        if k <= key { break }
+        write_i64(heap + i * 8, k)
+        write_i64(far_at(f, (k & 4095) + 1) + FC_HPOS, i + 1)
+        i = over
+    }
+    write_i64(heap + i * 8, key)
+    write_i64(far_at(f, (key & 4095) + 1) + FC_HPOS, i + 1)
+}
+
+@capabilities(ffi)
+fn far_down(f: i64, from: i64, key: i64) {
+    let heap = read_i64(f + FX_HEAP)
+    let n = read_i64(f + FX_HEAPN)
+    let mut i = from
+    loop {
+        let mut below = i * 2 + 1
+        if below >= n { break }
+        let mut k = read_i64(heap + below * 8)
+        if below + 1 < n {
+            let other = read_i64(heap + below * 8 + 8)
+            if other < k {
+                k = other
+                below = below + 1
+            }
+        }
+        if key <= k { break }
+        write_i64(heap + i * 8, k)
+        write_i64(far_at(f, (k & 4095) + 1) + FC_HPOS, i + 1)
+        i = below
+    }
+    write_i64(heap + i * 8, key)
+    write_i64(far_at(f, (key & 4095) + 1) + FC_HPOS, i + 1)
+}
+
+@capabilities(ffi)
+fn far_heap_out(f: i64, c: i64) {
+    let i = read_i64(c + FC_HPOS) - 1
+    if i < 0 { return }
+    write_i64(c + FC_HPOS, 0)
+    let n = read_i64(f + FX_HEAPN) - 1
+    write_i64(f + FX_HEAPN, n)
+    if i == n { return }
+    let heap = read_i64(f + FX_HEAP)
+    let key = read_i64(heap + n * 8)
+    if i > 0 and read_i64(heap + ((i - 1) / 2) * 8) > key { far_up(f, i, key) } else { far_down(f, i, key) }
+}
+
+// To be called after anything that moved one of the times of a connection.
+@capabilities(ffi)
+fn far_when(f: i64, c: i64) {
+    let i = read_i64(c + FC_HPOS) - 1
+    if i < 0 { return }
+    let mut due = read_i64(c + FC_LOSSAT)
+    let ack = read_i64(c + FC_ACKAT)
+    if ack < due { due = ack }
+    let out = read_i64(c + FC_SENDAT)
+    if out < due { due = out }
+    let window = read_i64(c + FC_WUPAT)
+    if window < due { due = window }
+    let idle = read_i64(c + FC_IDLEAT)
+    if idle < due { due = idle }
+    write_i64(c + FC_DUE, due)
+    let key = due * 4096 + far_number(f, c) - 1
+    if key < read_i64(read_i64(f + FX_HEAP) + i * 8) { far_up(f, i, key) }
+}
+
+// When the next one is due.
+@capabilities(ffi)
+fn far_soonest(f: i64) -> i64 {
+    while read_i64(f + FX_HEAPN) > 0 {
+        let key = read_i64(read_i64(f + FX_HEAP))
+        let i = key & 4095
+        let due = read_i64(far_at(f, i + 1) + FC_DUE)
+        if due * 4096 + i == key { return due }
+        far_down(f, 0, due * 4096 + i)
+    }
+    return FAR_NEVER
+}
+
+// --- memory ------------------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_new_bytes(f: i64, n: i64) -> i64 {
+    let p = alloc(n)
+    if p != 0 { far_add(f + FX_USED, n) }
+    return p
+}
+@capabilities(ffi)
+fn far_free_bytes(f: i64, p: i64, n: i64) {
+    if p == 0 { return }
+    free_bytes(p, n)
+    far_add(f + FX_USED, 0 - n)
+}
+
+// What is left for everybody, beyond the least that each connection may always have.
+@capabilities(ffi)
+fn far_spare(f: i64) -> i64 {
+    let kept = min(read_i64(f + FX_LIVE) * 2 * FAR_LEAST, FAR_CAP / 2)
+    return FAR_CAP - kept - read_i64(f + FX_USED)
+}
+
+// One more piece for somebody who has `held` bytes of them? 0 when memory is short.
+@capabilities(ffi)
+fn far_piece(f: i64, held: i64) -> i64 {
+    if far_spare(f) < FAR_PIECE {
+        if held >= FAR_LEAST or read_i64(f + FX_USED) + FAR_PIECE > FAR_CAP { return 0 }
+    }
+    let kept = read_i64(f + FX_SPARE)
+    if kept == 0 { return far_new_bytes(f, FAR_PIECE) }
+    write_i64(f + FX_SPARE, read_i64(kept))
+    far_add(f + FX_SPARES, -1)
+    far_add(f + FX_USED, FAR_PIECE)
+    return kept
+}
+
+@capabilities(ffi)
+fn far_piece_back(f: i64, p: i64) {
+    if read_i64(f + FX_SPARES) >= 64 {
+        far_free_bytes(f, p, FAR_PIECE)
+        return
+    }
+    write_i64(p, read_i64(f + FX_SPARE))
+    write_i64(f + FX_SPARE, p)
+    far_add(f + FX_SPARES, 1)
+    far_add(f + FX_USED, 0 - FAR_PIECE)
+}
+
+// The bytes of one direction: a table of pieces by their number in the stream.
+// FD_LO is the first number that may be there. Eight places are in the
+// connection itself, a table of its own comes when a window grows beyond them.
+let FD_TAB = 0
+let FD_CAP = 8
+let FD_LO = 16
+let FD_N = 24
+let FD_OWN = 32
+
+@capabilities(ffi)
+fn far_table_grow(f: i64, d: i64, need: i64) -> bool {
+    let cap = read_i64(d + FD_CAP)
+    let mut more = cap
+    while more < need { more = more * 8 }
+    if more > 4096 { return false }
+    let t = far_new_bytes(f, more * 8)
+    if t == 0 { return false }
+    let old = read_i64(d + FD_TAB)
+    let lo = read_i64(d + FD_LO)
+    let mut i = lo
+    while i < lo + cap {
+        write_i64(t + (i & (more - 1)) * 8, read_i64(old + (i & (cap - 1)) * 8))
+        i = i + 1
+    }
+    if old != d + FD_OWN { far_free_bytes(f, old, cap * 8) }
+    write_i64(d + FD_TAB, t)
+    write_i64(d + FD_CAP, more)
+    return true
+}
+
+// The address of byte `off`, with a new piece when there is none yet. 0: no memory.
+@capabilities(ffi)
+fn far_place(f: i64, d: i64, off: i64) -> i64 {
+    let k = off >> 15
+    let need = k - read_i64(d + FD_LO) + 1
+    if need < 1 { return 0 }
+    if need > read_i64(d + FD_CAP) {
+        if not far_table_grow(f, d, need) { return 0 }
+    }
+    let at = read_i64(d + FD_TAB) + (k & (read_i64(d + FD_CAP) - 1)) * 8
+    let mut p = read_i64(at)
+    if p == 0 {
+        p = far_piece(f, read_i64(d + FD_N) * FAR_PIECE)
+        if p == 0 { return 0 }
+        write_i64(at, p)
+        far_add(d + FD_N, 1)
+    }
+    return p + (off & (FAR_PIECE - 1))
+}
+
+// The address of a byte that is there.
+@capabilities(ffi)
+fn far_look(d: i64, off: i64) -> i64 {
+    return read_i64(read_i64(d + FD_TAB) + ((off >> 15) & (read_i64(d + FD_CAP) - 1)) * 8) + (off & (FAR_PIECE - 1))
+}
+
+@capabilities(ffi)
+fn far_piece_out(f: i64, d: i64, k: i64) {
+    let at = read_i64(d + FD_TAB) + (k & (read_i64(d + FD_CAP) - 1)) * 8
+    let p = read_i64(at)
+    if p == 0 { return }
+    write_i64(at, 0)
+    far_add(d + FD_N, -1)
+    far_piece_back(f, p)
+}
+
+// Everything before byte `off` is used up. With `also` its own piece goes too.
+@capabilities(ffi)
+fn far_used_up(f: i64, d: i64, off: i64, also: bool) {
+    let to = off >> 15
+    let mut k = read_i64(d + FD_LO)
+    while k < to and read_i64(d + FD_N) > 0 {
+        far_piece_out(f, d, k)
+        k = k + 1
+    }
+    if to > read_i64(d + FD_LO) { write_i64(d + FD_LO, to) }
+    if also and read_i64(d + FD_N) > 0 { far_piece_out(f, d, to) }
+}
+
+// Gives back all pieces but number `keep` (-1: all, and the table).
+@capabilities(ffi)
+fn far_drain(f: i64, d: i64, keep: i64) {
+    let lo = read_i64(d + FD_LO)
+    let cap = read_i64(d + FD_CAP)
+    let mut k = lo
+    while k < lo + cap and read_i64(d + FD_N) > 0 {
+        if k != keep { far_piece_out(f, d, k) }
+        k = k + 1
+    }
+    if keep < 0 and read_i64(d + FD_TAB) != d + FD_OWN {
+        far_free_bytes(f, read_i64(d + FD_TAB), cap * 8)
+        write_i64(d + FD_TAB, d + FD_OWN)
+        write_i64(d + FD_CAP, 8)
+        kryos_mem_zero(d + FD_OWN, 64)
+    }
+}
+
+// --- addresses ---------------------------------------------------------------------
+
+// 4 or 6; 0 when nobody can be reached under it (none, this machine, everybody).
+@capabilities(ffi)
+fn far_family(a: i64) -> i64 {
+    if read_i64(a) == 0 {
+        if far_get32(a + 8) != 65535 { return 0 }
+        let first = far_get8(a + 12)
+        return if first == 0 or first == 127 or first >= 224 { 0 } else { 4 }
+    }
+    let first = far_get16(a)
+    return if first >= 65280 or (first & 65472) == 65152 { 0 } else { 6 }
+}
+
+@capabilities(ffi)
+fn far_same(a: i64, b: i64) -> bool {
+    return read_i64(a) == read_i64(b) and read_i64(a + 8) == read_i64(b + 8)
+}
+
+// The 16 bytes for an address as it stands in a packet.
+@capabilities(ffi)
+fn far_address(to: i64, fam: i64, p: i64) {
+    if fam == 6 {
+        kryos_mem_copy(to, p, 16)
+        return
+    }
+    write_i64(to, 0)
+    far_put32(to + 8, 65535)
+    write_i32(to + 12, read_i32(p))
+}
+
+// The largest packet that gets to an address, as far as we were told: 64 places,
+// the address decides which, forgotten after ten minutes, a guess after one.
+@capabilities(ffi)
+fn far_path_at(f: i64, a: i64) -> i64 {
+    let v = read_i64(a) ^ read_i64(a + 8)
+    let w = v ^ (v >> 32)
+    return read_i64(f + FX_PATHS) + ((w ^ (w >> 8) ^ (w >> 16) ^ (w >> 24)) & 63) * 32
+}
+@capabilities(ffi)
+fn far_path(f: i64, a: i64) -> i64 {
+    let mtu = read_i64(f + FX_MTU)
+    let p = far_path_at(f, a)
+    if read_i64(p + 16) == 0 or not far_same(p, a) { return mtu }
+    if read_i64(f + FX_NOW) - read_i64(p + 24) > 600000 { return mtu }
+    return min(mtu, read_i64(p + 16))
+}
+@capabilities(ffi)
+fn far_path_set(f: i64, a: i64, mtu: i64, guess: bool) {
+    let p = far_path_at(f, a)
+    kryos_mem_copy(p, a, 16)
+    write_i64(p + 16, mtu)
+    write_i64(p + 24, read_i64(f + FX_NOW) - (if guess { 540000 } else { 0 }))
+}
+
+// --- set up ------------------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_table(f: i64, at: i64, n: i64) {
+    let p = alloc(n)
+    write_i64(f + at, p)
+    if p == 0 { write_i64(f + FX_POOR, 1) }
+}
+
+// 0: no memory.
+@capabilities(ffi)
+fn far_new() -> i64 {
+    let f = alloc(FX_SIZE)
+    if f == 0 { return 0 }
+    far_table(f, FX_CONNS, FAR_CONNS * FC_SIZE)
+    far_table(f, FX_FLOWS, FAR_FLOWS * FU_SIZE)
+    far_table(f, FX_PORTS, 131072)
+    far_table(f, FX_UPORTS, 131072)
+    far_table(f, FX_PORTAT, 262144)
+    far_table(f, FX_HEAP, FAR_CONNS * 8)
+    far_table(f, FX_AQ, FAR_RING * 8)
+    far_table(f, FX_SQ, FAR_RING * 8)
+    far_table(f, FX_CQ, FAR_RING * 8)
+    far_table(f, FX_FRAGS, FAR_FRAGS * FAR_FRAG)
+    far_table(f, FX_PATHS, 64 * 32)
+    if read_i64(f + FX_POOR) != 0 {
+        far_tables_back(f)
+        return 0
+    }
+    write_i64(f + FX_MTU, 1280)
+    write_i64(f + FX_REFUSE, 50)
+    return f
+}
+
+@capabilities(ffi)
+fn far_tables_back(f: i64) {
+    free_bytes(read_i64(f + FX_CONNS), FAR_CONNS * FC_SIZE)
+    free_bytes(read_i64(f + FX_FLOWS), FAR_FLOWS * FU_SIZE)
+    free_bytes(read_i64(f + FX_PORTS), 131072)
+    free_bytes(read_i64(f + FX_UPORTS), 131072)
+    free_bytes(read_i64(f + FX_PORTAT), 262144)
+    free_bytes(read_i64(f + FX_HEAP), FAR_CONNS * 8)
+    free_bytes(read_i64(f + FX_AQ), FAR_RING * 8)
+    free_bytes(read_i64(f + FX_SQ), FAR_RING * 8)
+    free_bytes(read_i64(f + FX_CQ), FAR_RING * 8)
+    free_bytes(read_i64(f + FX_FRAGS), FAR_FRAGS * FAR_FRAG)
+    free_bytes(read_i64(f + FX_PATHS), 64 * 32)
+    free_bytes(f, FX_SIZE)
+}
+
+@capabilities(ffi)
+fn far_free(f: i64) {
+    let mut i = 1
+    while i <= FAR_CONNS {
+        let c = far_at(f, i)
+        if read_i64(c + FC_STATE) != FAR_FREE { far_release(f, c) }
+        i = i + 1
+    }
+    i = 0
+    while i < FAR_FLOWS {
+        let u = read_i64(f + FX_FLOWS) + i * FU_SIZE
+        if read_i64(u + FU_ID) != 0 { far_udp_close(f, read_i64(u + FU_ID)) }
+        i = i + 1
+    }
+    while read_i64(f + FX_MADE) != 0 { far_made_drop(f) }
+    i = 0
+    while i < FAR_FRAGS {
+        let b = read_i64(read_i64(f + FX_FRAGS) + i * FAR_FRAG + 72)
+        if b != 0 { free_bytes(b, FAR_FRAG_ROOM) }
+        i = i + 1
+    }
+    let mut p = read_i64(f + FX_SPARE)
+    while p != 0 {
+        let next = read_i64(p)
+        free_bytes(p, FAR_PIECE)
+        p = next
+    }
+    far_tables_back(f)
+}
+
+@capabilities(ffi)
+fn far_net(f: i64, v4: i64, v6: i64, mtu: i64) {
+    let size = max(576, min(mtu, 65535))
+    if size < read_i64(f + FX_MTU) {
+        // `out` may be smaller now
+        while read_i64(f + FX_MADE) != 0 { far_made_drop(f) }
+    }
+    write_i64(f + FX_MTU, size)
+    far_own(f, 4, f + FX_HAS4, f + FX_V4, v4)
+    // IPv6 needs 1,280 bytes everywhere
+    far_own(f, 6, f + FX_HAS6, f + FX_V6, if size < 1280 { 0 } else { v6 })
+    write_i64(f + FX_SUM4, kryos_inet_sum(f + FX_V4 + 12, 4, 0))
+    write_i64(f + FX_SUM6, kryos_inet_sum(f + FX_V6, 16, 0))
+    let mut i = 1
+    let mut left = read_i64(f + FX_LIVE)
+    while i <= FAR_CONNS and left > 0 {
+        let c = far_at(f, i)
+        if read_i64(c + FC_STATE) != FAR_FREE {
+            left = left - 1
+            let most = size - far_heads(c)
+            if read_i64(c + FC_BIG) > most { write_i64(c + FC_BIG, most) }
+            if read_i64(c + FC_MSS) > most { far_smaller(f, c, most) }
+            far_when(f, c)
+        }
+        i = i + 1
+    }
+}
+
+// IP and TCP header together.
+@capabilities(ffi)
+fn far_heads(c: i64) -> i64 { return if read_i64(c + FC_FAM) == 4 { 40 } else { 60 } }
+
+@capabilities(ffi)
+fn far_own(f: i64, fam: i64, has: i64, ours: i64, a: i64) {
+    let mut on = 0
+    if a != 0 {
+        if (read_i64(a) | read_i64(a + 8)) != 0 { on = 1 }
+    }
+    if on == read_i64(has) {
+        if on == 0 { return }
+        if far_same(a, ours) { return }
+    }
+    write_i64(has, on)
+    if on == 1 { kryos_mem_copy(ours, a, 16) } else { kryos_mem_zero(ours, 16) }
+    // what is ready still names the old one
+    while read_i64(f + FX_MADE) != 0 { far_made_drop(f) }
+    let mut i = 1
+    while i <= FAR_CONNS {
+        let c = far_at(f, i)
+        let state = read_i64(c + FC_STATE)
+        if state != FAR_FREE and state != FAR_BROKEN and read_i64(c + FC_FAM) == fam { far_break(f, c, 5) }
+        i = i + 1
+    }
+}
+
+// --- the clock ---------------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_clock(f: i64, now: i64) {
+    let was = read_i64(f + FX_NOW)
+    if now <= was { return }
+    write_i64(f + FX_NOW, now)
+    // The machine slept: nobody could answer meanwhile.
+    if now - was > 5000 and was != 0 { far_slept(f, now - was) }
+}
+
+@capabilities(ffi)
+fn far_slept(f: i64, gap: i64) {
+    write_i64(f + FX_SLEPT, read_i64(f + FX_NOW))
+    let mut left = read_i64(f + FX_LIVE)
+    let mut i = 1
+    while i <= FAR_CONNS and left > 0 {
+        let c = far_at(f, i)
+        if read_i64(c + FC_STATE) != FAR_FREE {
+            left = left - 1
+            far_add(c + FC_HEARDTX, gap)
+            far_add(c + FC_HEARDAT, gap)
+            if read_i64(c + FC_BEGAN) != 0 { far_add(c + FC_BEGAN, gap) }
+        }
+        i = i + 1
+    }
+}
+
+// The first packet after a silence: the way is open again, so everybody who
+// waits longer and longer for an answer tries at once.
+@capabilities(ffi)
+fn far_awake(f: i64, now: i64) {
+    let mut left = read_i64(f + FX_LIVE)
+    let mut i = 1
+    while i <= FAR_CONNS and left > 0 {
+        let c = far_at(f, i)
+        if read_i64(c + FC_STATE) != FAR_FREE {
+            left = left - 1
+            let kind = read_i64(c + FC_LOSSKIND)
+            // whose window is closed and who says so each time needs nothing
+            let unheard = kind == FAR_W_WINDOW and read_i64(c + FC_IDLEN) > 1
+            if read_i64(c + FC_BACK) > 0 and (kind == FAR_W_RTO or kind == FAR_W_SYN or unheard) and now - read_i64(c + FC_SENTAT) > read_i64(c + FC_RTO) {
+                let soon = now + (i & 63)
+                write_i64(c + FC_BACK, 0)
+                if soon < read_i64(c + FC_LOSSAT) {
+                    write_i64(c + FC_LOSSAT, soon)
+                    write_i64(c + FC_RTOAT, soon)
+                    far_when(f, c)
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// --- a connection comes and goes -----------------------------------------------------
+
+// A port of ours that nobody uses, by chance.
+@capabilities(ffi, crypto)
+fn far_port(f: i64, ports: i64) -> i64 {
+    let mut i = 0
+    while i < 10000 {
+        kryos_random_bytes(f + FX_TMP, 8)
+        let port = 16384 + (read_i64(f + FX_TMP) & FAR_M32) % 49152
+        if read_i16(ports + port * 2) == 0 { return port }
+        i = i + 1
+    }
+    return 0
+}
+
+// A port for a call. The other side may remember an old connection from the same
+// port, and would take the call for a part of it: so none that was in use in the
+// last minutes, unless there is nothing else.
+@capabilities(ffi, crypto)
+fn far_call_port(f: i64) -> i64 {
+    let now = read_i64(f + FX_NOW) / 1000
+    let mut port = 0
+    let mut i = 0
+    while i < 64 {
+        port = far_port(f, read_i64(f + FX_PORTS))
+        let at = read_i32(read_i64(f + FX_PORTAT) + port * 4) & FAR_M32
+        if at == 0 or ((now - at) & FAR_M32) >= FAR_PORT_REST { return port }
+        i = i + 1
+    }
+    return port
+}
+
+@capabilities(ffi, crypto)
+fn far_tcp(f: i64, a: i64, port: i64, now: i64) -> i64 {
+    far_clock(f, now)
+    let t = read_i64(f + FX_NOW)
+    let fam = far_family(a)
+    if port < 1 or port > 65535 or fam == 0 { return -1 }
+    if read_i64(f + (if fam == 4 { FX_HAS4 } else { FX_HAS6 })) == 0 { return -1 }
+    let mut n = read_i64(f + FX_FREE)
+    if n != 0 {
+        write_i64(f + FX_FREE, read_i64(far_at(f, n) + FC_NEXT))
+    } elif read_i64(f + FX_FRESH) < FAR_CONNS {
+        n = read_i64(f + FX_FRESH) + 1
+        write_i64(f + FX_FRESH, n)
+    } else {
+        n = far_oldest_rest(f)
+        if n == 0 { return 0 }
+        write_i64(f + FX_FREE, read_i64(far_at(f, n) + FC_NEXT))
+    }
+    let ours = far_call_port(f)
+    let c = far_at(f, n)
+    let gen = (read_i64(c + FC_GEN) + 1) & 1099511627775
+    // a place in a queue outlives the connection that took it
+    let queued = read_i64(c + FC_FLAGS) & FAR_QUEUED
+    kryos_mem_zero(c, FC_SIZE)
+    write_i64(c + FC_GEN, gen)
+    write_i64(c + FC_ID, (gen << 12) | n)
+    write_i64(c + FC_FLAGS, queued | FAR_SYNNOW)
+    write_i64(c + FC_STATE, FAR_CALLING)
+    write_i64(c + FC_FAM, fam)
+    write_i64(c + FC_LPORT, ours)
+    write_i64(c + FC_RPORT, port)
+    kryos_mem_copy(c + FC_RADDR, a, 16)
+    write_i16(read_i64(f + FX_PORTS) + ours * 2, n)
+    far_add(f + FX_LIVE, 1)
+
+    // the first bytes of every packet
+    let h = c + FC_HEAD
+    if fam == 4 {
+        far_put16(h, 17664)
+        far_put16(h + 6, 16384)
+        far_put16(h + 8, 32774)
+        write_i32(h + 12, read_i32(f + FX_V4 + 12))
+        write_i32(h + 16, read_i32(a + 12))
+        far_put16(h + 20, ours)
+        far_put16(h + 22, port)
+        write_i64(c + FC_SUM, kryos_inet_sum(h + 12, 8, 6))
+    } else {
+        kryos_random_bytes(f + FX_TMP, 8)
+        far_put32(h, 1610612736 | (read_i64(f + FX_TMP) & 1048575))
+        far_put16(h + 6, 1664)
+        kryos_mem_copy(h + 8, f + FX_V6, 16)
+        kryos_mem_copy(h + 24, a, 16)
+        far_put16(h + 40, ours)
+        far_put16(h + 42, port)
+        write_i64(c + FC_SUM, kryos_inet_sum(h + 8, 32, 6))
+    }
+    write_i64(c + FC_MSS, far_path(f, a) - far_heads(c))
+    kryos_random_bytes(f + FX_TMP, 8)
+    write_i64(c + FC_SBASE, read_i64(f + FX_TMP) & FAR_M32)
+    // our SYN is byte -1
+    write_i64(c + FC_UNA, -1)
+    write_i64(c + FC_RTTMIN, FAR_NEVER)
+    write_i64(c + FC_ROUNDMIN, FAR_NEVER)
+    write_i64(c + FC_ROUNDWAS, FAR_NEVER)
+    write_i64(c + FC_RTO, far_syn_wait(f))
+    write_i64(c + FC_FINAT, -1)
+    write_i64(c + FC_TLPEND, -1)
+    write_i64(c + FC_REOMULT, 1)
+    write_i64(c + FC_REOSEQ, -1)
+    write_i64(c + FC_CWND, 14600)
+    write_i64(c + FC_SSTH, FAR_NEVER)
+    write_i64(c + FC_LIMIT, FAR_WIN1)
+    write_i64(c + FC_RMSS, 536)
+    write_i64(c + FC_QUICK, 16)
+    write_i64(c + FC_EVERY, 2)
+    write_i64(c + FC_HEARDAT, t)
+    write_i64(c + FC_HEARDTX, t)
+    write_i64(c + FC_TX + FD_TAB, c + FC_TX + FD_OWN)
+    write_i64(c + FC_TX + FD_CAP, 8)
+    write_i64(c + FC_RX + FD_TAB, c + FC_RX + FD_OWN)
+    write_i64(c + FC_RX + FD_CAP, 8)
+    far_no_times(c)
+    let last = read_i64(f + FX_HEAPN)
+    write_i64(f + FX_HEAPN, last + 1)
+    write_i64(c + FC_DUE, FAR_NEVER)
+    far_up(f, last, FAR_NEVER * 4096 + n - 1)
+    far_wants_out(f, c)
+    return (gen << 12) | n
+}
+
+@capabilities(ffi)
+fn far_no_times(c: i64) {
+    write_i64(c + FC_LOSSKIND, FAR_W_NONE)
+    write_i64(c + FC_LOSSAT, FAR_NEVER)
+    write_i64(c + FC_RTOAT, FAR_NEVER)
+    write_i64(c + FC_TLPAT, FAR_NEVER)
+    write_i64(c + FC_REOAT, FAR_NEVER)
+    write_i64(c + FC_ACKAT, FAR_NEVER)
+    write_i64(c + FC_SENDAT, FAR_NEVER)
+    write_i64(c + FC_WUPAT, FAR_NEVER)
+    write_i64(c + FC_IDLEAT, FAR_NEVER)
+}
+
+// How long to wait for the first answer: a second (RFC 6298), less where
+// handshakes are known to be quick, more where none ever is.
+@capabilities(ffi)
+fn far_syn_wait(f: i64) -> i64 {
+    let few = read_i64(f + FX_HANDN) < 4
+    let wait = if few { 1000 } else { max(400, min(1000, read_i64(f + FX_HAND) * 3 / 8 + 100)) }
+    return max(wait, min(3000, read_i64(f + FX_HANDLOW) * 3 / 16 + 200))
+}
+
+// A first answer took so long.
+@capabilities(ffi)
+fn far_learn(f: i64, took: i64) {
+    let t = took * 8
+    let high = read_i64(f + FX_HAND)
+    let low = read_i64(f + FX_HANDLOW)
+    write_i64(f + FX_HAND, if t > high { t } else { high - (high - t) / 16 })
+    write_i64(f + FX_HANDLOW, if low == 0 or t < low { t } else { low + (t - low) / 16 })
+    far_add(f + FX_HANDN, 1)
+}
+
+// The table is full: one that only waits for late packets gives up its place.
+@capabilities(ffi)
+fn far_oldest_rest(f: i64) -> i64 {
+    let mut best = 0
+    let mut when = FAR_NEVER
+    let mut i = 1
+    while i <= FAR_CONNS {
+        let c = far_at(f, i)
+        if read_i64(c + FC_STATE) == FAR_RESTING and read_i64(c + FC_IDLEAT) < when {
+            when = read_i64(c + FC_IDLEAT)
+            best = i
+        }
+        i = i + 1
+    }
+    if best != 0 { far_release(f, far_at(f, best)) }
+    return best
+}
+
+@capabilities(ffi)
+fn far_port_back(f: i64, c: i64) {
+    let port = read_i64(c + FC_LPORT)
+    let at = read_i64(f + FX_PORTS) + port * 2
+    if (read_i16(at) & 65535) != far_number(f, c) { return }
+    write_i16(at, 0)
+    write_i32(read_i64(f + FX_PORTAT) + port * 4, read_i64(f + FX_NOW) / 1000)
+}
+
+// Everything but received bytes that nobody took yet.
+@capabilities(ffi)
+fn far_strip(f: i64, c: i64) {
+    let fl = read_i64(c + FC_FLAGS)
+    far_drain(f, c + FC_TX, if (fl & FAR_PUTTING) != 0 { read_i64(c + FC_TXIN) >> 15 } else { -1 })
+    far_free_bytes(f, read_i64(c + FC_SEGS), read_i64(c + FC_SEGCAP) * FS_SIZE)
+    write_i64(c + FC_SEGS, 0)
+    write_i64(c + FC_SEGCAP, 0)
+    write_i64(c + FC_HI, read_i64(c + FC_LO))
+    far_ooo_free(f, c)
+    far_unset(c, FAR_ASKNOW | FAR_TAILNOW | FAR_SMALLNOW | FAR_SYNNOW | FAR_RSTNOW)
+}
+
+@capabilities(ffi)
+fn far_ooo_free(f: i64, c: i64) {
+    let p = read_i64(c + FC_OOO)
+    if p == 0 { return }
+    far_free_bytes(f, p, 256 + read_i64(c + FC_OOOCAP) * 16)
+    write_i64(c + FC_OOO, 0)
+    write_i64(c + FC_OOOCAP, 0)
+    write_i64(c + FC_OOON, 0)
+}
+
+// The end of a connection's number.
+@capabilities(ffi)
+fn far_release(f: i64, c: i64) {
+    far_port_back(f, c)
+    far_unset(c, FAR_PUTTING | FAR_TAKING)
+    far_strip(f, c)
+    far_drain(f, c + FC_RX, -1)
+    far_no_times(c)
+    far_heap_out(f, c)
+    write_i64(c + FC_STATE, FAR_FREE)
+    write_i64(c + FC_ID, 0)
+    write_i64(c + FC_FLAGS, read_i64(c + FC_FLAGS) & FAR_QUEUED)
+    write_i64(c + FC_NEXT, read_i64(f + FX_FREE))
+    write_i64(f + FX_FREE, far_number(f, c))
+    far_add(f + FX_LIVE, -1)
+}
+
+// It broke. The caller learns why; what came in before is still his.
+@capabilities(ffi)
+fn far_break(f: i64, c: i64, why: i64) {
+    if far_has(c, FAR_CLOSED) {
+        far_release(f, c)
+        return
+    }
+    write_i64(c + FC_STATE, FAR_BROKEN)
+    write_i64(c + FC_WHY, why)
+    far_port_back(f, c)
+    far_strip(f, c)
+    far_no_times(c)
+    far_when(f, c)
+    far_tell(f, c)
+}
+
+// --- segments under way --------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_seg(c: i64, i: i64) -> i64 {
+    return read_i64(c + FC_SEGS) + (i & (read_i64(c + FC_SEGCAP) - 1)) * FS_SIZE
+}
+
+// Room for one more?
+@capabilities(ffi)
+fn far_seg_room(f: i64, c: i64) -> bool {
+    let lo = read_i64(c + FC_LO)
+    let n = read_i64(c + FC_HI) - lo
+    let cap = read_i64(c + FC_SEGCAP)
+    if n < cap { return true }
+    if cap >= FAR_SEGS { return false }
+    let more = if cap == 0 { 16 } else { cap * 2 }
+    let t = far_new_bytes(f, more * FS_SIZE)
+    if t == 0 { return false }
+    let old = read_i64(c + FC_SEGS)
+    let mut i = lo
+    while i < lo + n {
+        kryos_mem_copy(t + (i & (more - 1)) * FS_SIZE, old + (i & (cap - 1)) * FS_SIZE, FS_SIZE)
+        i = i + 1
+    }
+    far_free_bytes(f, old, cap * FS_SIZE)
+    write_i64(c + FC_SEGS, t)
+    write_i64(c + FC_SEGCAP, more)
+    return true
+}
+
+// The two lists (FC_FLY, FC_GONE) hold numbers + 1, first and last.
+@capabilities(ffi)
+fn far_link(c: i64, list: i64, i: i64) {
+    let s = far_seg(c, i)
+    let last = read_i64(c + list + 8)
+    write_i64(s + FS_NEXT, 0)
+    write_i64(s + FS_PREV, last)
+    if last == 0 { write_i64(c + list, i + 1) } else { write_i64(far_seg(c, last - 1) + FS_NEXT, i + 1) }
+    write_i64(c + list + 8, i + 1)
+}
+
+@capabilities(ffi)
+fn far_link_first(c: i64, list: i64, i: i64) {
+    let s = far_seg(c, i)
+    let first = read_i64(c + list)
+    write_i64(s + FS_PREV, 0)
+    write_i64(s + FS_NEXT, first)
+    if first == 0 { write_i64(c + list + 8, i + 1) } else { write_i64(far_seg(c, first - 1) + FS_PREV, i + 1) }
+    write_i64(c + list, i + 1)
+}
+
+// Into FC_GONE at its place in the stream: what is missing first must go out
+// first. Mostly that is the end, or right behind the one that came before.
+@capabilities(ffi)
+fn far_link_gone(c: i64, i: i64) {
+    let mut after = read_i64(c + FC_GONE + 8)
+    if after - 1 > i {
+        let hint = read_i64(c + FC_GONEAT)
+        if hint > read_i64(c + FC_LO) and hint <= read_i64(c + FC_HI) {
+            if (read_i64(far_seg(c, hint - 1) + FS_FLAGS) & FAR_S_LOST) != 0 { after = hint }
+        }
+        while after - 1 < i {
+            let next = read_i64(far_seg(c, after - 1) + FS_NEXT)
+            if next == 0 or next - 1 > i { break }
+            after = next
+        }
+        while after - 1 > i { after = read_i64(far_seg(c, after - 1) + FS_PREV) }
+    }
+    let s = far_seg(c, i)
+    let next = if after == 0 { read_i64(c + FC_GONE) } else { read_i64(far_seg(c, after - 1) + FS_NEXT) }
+    write_i64(s + FS_PREV, after)
+    write_i64(s + FS_NEXT, next)
+    if after == 0 { write_i64(c + FC_GONE, i + 1) } else { write_i64(far_seg(c, after - 1) + FS_NEXT, i + 1) }
+    if next == 0 { write_i64(c + FC_GONE + 8, i + 1) } else { write_i64(far_seg(c, next - 1) + FS_PREV, i + 1) }
+    write_i64(c + FC_GONEAT, i + 1)
+}
+
+// Takes a segment out of the list it is in.
+@capabilities(ffi)
+fn far_unlink(c: i64, s: i64) {
+    let fl = read_i64(s + FS_FLAGS)
+    let list = if (fl & FAR_S_FLYING) != 0 { FC_FLY } elif (fl & FAR_S_LOST) != 0 { FC_GONE } else { return }
+    if list == FC_FLY { far_add(c + FC_FLYB, 0 - read_i64(s + FS_LEN)) }
+    let next = read_i64(s + FS_NEXT)
+    let prev = read_i64(s + FS_PREV)
+    if prev == 0 { write_i64(c + list, next) } else { write_i64(far_seg(c, prev - 1) + FS_NEXT, next) }
+    if next == 0 { write_i64(c + list + 8, prev) } else { write_i64(far_seg(c, next - 1) + FS_PREV, prev) }
+    write_i64(s + FS_FLAGS, fl & (FAR_S_SACKED | FAR_S_AGAIN))
+}
+
+// Given up: to be sent again.
+@capabilities(ffi)
+fn far_lose(f: i64, c: i64, i: i64) {
+    let s = far_seg(c, i)
+    far_unlink(c, s)
+    let fl = read_i64(s + FS_FLAGS)
+    far_link_gone(c, i)
+    write_i64(s + FS_FLAGS, fl | FAR_S_LOST)
+    far_add(f + FX_LOST, 1)
+    // what was sent since the speed was cut last got lost too
+    if (fl & FAR_S_AGAIN) != 0 and read_i64(s + FS_NO) > read_i64(c + FC_CUTNO) { write_i64(f + FX_AGAIN, 1) }
+    far_add(f + FX_COUNT + 8, 1)
+}
+
+// --- packets out -----------------------------------------------------------------------
+
+// Lengths and checksums. `n` is the TCP header with everything behind it.
+@capabilities(ffi)
+fn far_seal(f: i64, c: i64, out: i64, n: i64) -> i64 {
+    let sum = read_i64(c + FC_SUM) + n
+    if read_i64(c + FC_FAM) == 4 {
+        let id = (read_i64(f + FX_IPID) + 1) & 65535
+        write_i64(f + FX_IPID, id)
+        far_put16(out + 2, 20 + n)
+        far_put16(out + 4, id)
+        far_put16(out + 10, kryos_inet_sum(out, 20, 0) ^ 65535)
+        far_put16(out + 36, kryos_inet_sum(out + 20, n, sum) ^ 65535)
+        return 20 + n
+    }
+    far_put16(out + 4, n)
+    far_put16(out + 56, kryos_inet_sum(out + 40, n, sum) ^ 65535)
+    return 40 + n
+}
+
+// The fixed part of a packet. Returns where the TCP header is.
+@capabilities(ffi)
+fn far_head(c: i64, out: i64, seq: i64, ack: i64, words: i64, flags: i64, window: i64) -> i64 {
+    kryos_mem_copy(out, c + FC_HEAD, 48)
+    let t = if read_i64(c + FC_FAM) == 4 { out + 20 } else { out + 40 }
+    far_put32(t + 4, seq)
+    far_put32(t + 8, ack)
+    far_put16(t + 12, (words << 12) | flags)
+    far_put16(t + 14, window)
+    write_i32(t + 16, 0)
+    return t
+}
+
+@capabilities(ffi)
+fn far_seq(c: i64, off: i64) -> i64 { return (read_i64(c + FC_SBASE) + off) & FAR_M32 }
+
+// What we expect next, their end counted.
+@capabilities(ffi)
+fn far_rx_next(c: i64) -> i64 {
+    return read_i64(c + FC_RXNXT) + (if far_has(c, FAR_THEYDONE) { 1 } else { 0 })
+}
+
+// How far they may send. It never moves back.
+@capabilities(ffi)
+fn far_edge(f: i64, c: i64) -> i64 {
+    let edge = read_i64(c + FC_EDGE)
+    if far_has(c, FAR_CLOSED | FAR_THEYDONE) { return edge }
+    let mut limit = read_i64(c + FC_LIMIT)
+    let share = FAR_LEAST + max(0, far_spare(f)) / 4
+    if limit > share { limit = share }
+    let want = read_i64(c + FC_RXOUT) + limit
+    // not in small steps (RFC 9293, 3.8.6.2.2)
+    if want - edge < min(limit / 2, read_i64(c + FC_RMSS) * 2) { return edge }
+    // A sender without SACK counts repeated acknowledgements only while the
+    // window stays as it is.
+    if read_i64(c + FC_OOON) > 0 and not far_has(c, FAR_SACK) { return edge }
+    return want
+}
+
+// The window for an acknowledgement up to `ack`, and what was promised with it.
+@capabilities(ffi)
+fn far_window(c: i64, ack: i64, edge: i64) -> i64 {
+    let s = read_i64(c + FC_RSHIFT)
+    let mut w = (edge - ack) >> s
+    if w < 0 { w = 0 }
+    if w > 65535 { w = 65535 }
+    let to = ack + (w << s)
+    if to > read_i64(c + FC_EDGE) { write_i64(c + FC_EDGE, to) }
+    return w
+}
+
+// This packet says all there is to say about what we received.
+@capabilities(ffi)
+fn far_acked(c: i64) {
+    write_i64(c + FC_POINTN, 0)
+    write_i64(c + FC_ACKNOW, 0)
+    write_i64(c + FC_COUNTED, 0)
+    write_i64(c + FC_ACKAT, FAR_NEVER)
+}
+
+@capabilities(ffi)
+fn far_syn_out(f: i64, c: i64, out: i64) -> i64 {
+    // They called us, or somebody in their name: our own call goes on in turn.
+    let crossed = read_i64(c + FC_STATE) == FAR_CROSSED and ((read_i64(c + FC_BACK) - read_i64(c + FC_CROSSAT)) & 1) == 0
+    let v4 = read_i64(c + FC_FAM) == 4
+    let mut flags = FAR_SYN
+    let mut ack = 0
+    if crossed {
+        flags = FAR_SYN | FAR_ACK
+        ack = read_i64(c + FC_RBASE)
+    }
+    let t = far_head(c, out, far_seq(c, -1), ack, 8, flags, 65535)
+    // size of a segment, window scale 8, SACK: in the order of Windows
+    far_put32(t + 20, 33816576 | (read_i64(f + FX_MTU) - far_heads(c)))
+    far_put32(t + 24, 16974600)
+    far_put32(t + 28, 16843778)
+    if crossed {
+        if read_i64(c + FC_RSHIFT) == 0 { far_put32(t + 24, 16843009) }
+        if not far_has(c, FAR_SACK) { far_put32(t + 28, 16843009) }
+    }
+    write_i64(c + FC_EDGE, 65535)
+    return far_seal(f, c, out, 32)
+}
+
+// An acknowledgement without data. A row of them is owed after many packets at
+// once: every one opens the sender's window a little more.
+@capabilities(ffi)
+fn far_ack_out(f: i64, c: i64, out: i64) -> i64 {
+    let n = read_i64(c + FC_POINTN)
+    let seq = far_seq(c, read_i64(c + FC_TOP))
+    let base = read_i64(c + FC_RBASE)
+    if n > 1 {
+        let first = read_i64(c + FC_POINT0)
+        let ack = read_i64(c + FC_POINTS + (first & 15) * 8)
+        write_i64(c + FC_POINT0, first + 1)
+        write_i64(c + FC_POINTN, n - 1)
+        far_head(c, out, seq, (base + ack) & FAR_M32, 5, FAR_ACK, far_window(c, ack, read_i64(c + FC_EDGE)))
+        return far_seal(f, c, out, 20)
+    }
+    let ack = far_rx_next(c)
+    let w = far_window(c, ack, far_edge(f, c))
+    far_acked(c)
+    let dups = read_i64(c + FC_DUPN)
+    if dups > 0 {
+        write_i64(c + FC_DUPN, dups - 1)
+        if dups > 1 { write_i64(c + FC_ACKNOW, 1) }
+    }
+    let t = far_head(c, out, seq, (base + ack) & FAR_M32, 5, FAR_ACK, w)
+    let opt = far_sacks_out(c, t + 20)
+    if opt > 0 { far_put16(t + 12, ((5 + opt / 4) << 12) | FAR_ACK) }
+    return far_seal(f, c, out, 20 + opt)
+}
+
+// Asks for a sign of life: a number they have already.
+@capabilities(ffi)
+fn far_ask_out(f: i64, c: i64, out: i64) -> i64 {
+    let ack = far_rx_next(c)
+    let w = far_window(c, ack, far_edge(f, c))
+    far_acked(c)
+    far_head(c, out, far_seq(c, read_i64(c + FC_UNA) - 1), (read_i64(c + FC_RBASE) + ack) & FAR_M32, 5, FAR_ACK, w)
+    return far_seal(f, c, out, 20)
+}
+
+@capabilities(ffi)
+fn far_rst_out(f: i64, c: i64, out: i64) -> i64 {
+    let ack = (read_i64(c + FC_RBASE) + far_rx_next(c)) & FAR_M32
+    far_head(c, out, far_seq(c, read_i64(c + FC_TOP)), ack, 5, FAR_RST | FAR_ACK, 0)
+    return far_seal(f, c, out, 20)
+}
+
+// Bytes off .. off + n of the stream, with our end when `fin`.
+@capabilities(ffi)
+fn far_data_out(f: i64, c: i64, out: i64, off: i64, n: i64, fin: bool) -> i64 {
+    let ack = far_rx_next(c)
+    let w = far_window(c, ack, far_edge(f, c))
+    far_acked(c)
+    let mut flags = FAR_ACK
+    if fin { flags = FAR_ACK | FAR_FIN }
+    if n > 0 and off + n == read_i64(c + FC_TXIN) { flags = flags | FAR_PSH }
+    let t = far_head(c, out, far_seq(c, off), (read_i64(c + FC_RBASE) + ack) & FAR_M32, 5, flags, w)
+    if n > 0 {
+        let d = c + FC_TX
+        let first = min(n, FAR_PIECE - (off & (FAR_PIECE - 1)))
+        kryos_mem_copy(t + 20, far_look(d, off), first)
+        if first < n { kryos_mem_copy(t + 20 + first, far_look(d, off + first), n - first) }
+    }
+    return far_seal(f, c, out, 20 + n)
+}
+
+// --- speed: how much may be in the net ---------------------------------------------------
+
+@capabilities(ffi)
+fn far_rtt(c: i64, sample: i64) {
+    let r = max(sample, 1)
+    if r < read_i64(c + FC_RTTMIN) { write_i64(c + FC_RTTMIN, r) }
+    if r < read_i64(c + FC_ROUNDMIN) { write_i64(c + FC_ROUNDMIN, r) }
+    if read_i64(c + FC_UNA) >= read_i64(c + FC_ROUND) {
+        write_i64(c + FC_ROUND, read_i64(c + FC_NXT))
+        write_i64(c + FC_ROUNDWAS, read_i64(c + FC_ROUNDMIN))
+        write_i64(c + FC_ROUNDMIN, FAR_NEVER)
+    }
+    let srtt = read_i64(c + FC_SRTT)
+    let mut mdev = r * 2
+    let mut var = 0
+    if srtt == 0 {
+        write_i64(c + FC_SRTT, r * 8)
+        write_i64(c + FC_MDEVMAX, max(mdev, FAR_RTO_LEAST))
+        var = read_i64(c + FC_MDEVMAX)
+        write_i64(c + FC_RTTSEQ, read_i64(c + FC_NXT))
+    } else {
+        // as Linux does it: the largest deviation of a round trip counts, for
+        // there are many samples in one
+        let mut m = r - srtt / 8
+        write_i64(c + FC_SRTT, srtt + m)
+        mdev = read_i64(c + FC_MDEV)
+        if m < 0 {
+            m = 0 - m - mdev / 4
+            // it got quicker: no reason to wait longer
+            if m > 0 { m = m / 8 }
+        } else {
+            m = m - mdev / 4
+        }
+        mdev = mdev + m
+        var = read_i64(c + FC_RTTVAR)
+        if mdev > read_i64(c + FC_MDEVMAX) {
+            write_i64(c + FC_MDEVMAX, mdev)
+            if mdev > var { var = mdev }
+        }
+        if read_i64(c + FC_UNA) > read_i64(c + FC_RTTSEQ) {
+            let most = read_i64(c + FC_MDEVMAX)
+            if most < var { var = var - (var - most) / 4 }
+            write_i64(c + FC_RTTSEQ, read_i64(c + FC_NXT))
+            write_i64(c + FC_MDEVMAX, FAR_RTO_LEAST)
+        }
+    }
+    write_i64(c + FC_MDEV, mdev)
+    write_i64(c + FC_RTTVAR, var)
+    write_i64(c + FC_RTO, min(FAR_RTO_MOST, read_i64(c + FC_SRTT) / 8 + max(var, FAR_RTO_LEAST)))
+}
+
+// The whole number below the cube root.
+fn far_cube_root(v: i64) -> i64 {
+    let mut r = 0
+    let mut bit = 1048576
+    while bit > 0 {
+        let t = r + bit
+        if t <= 2097151 {
+            if t * t * t <= v { r = t }
+        }
+        bit = bit / 2
+    }
+    return r
+}
+
+// CUBIC (RFC 9438), in bytes and ms.
+@capabilities(ffi)
+fn far_cubic(c: i64, acked: i64, now: i64) {
+    let mss = read_i64(c + FC_MSS)
+    let cwnd = read_i64(c + FC_CWND)
+    if read_i64(c + FC_EPOCH) == 0 {
+        write_i64(c + FC_EPOCH, now)
+        let top = read_i64(c + FC_WMAX)
+        write_i64(c + FC_KTIME, if cwnd < top { far_cube_root((top - cwnd) * 2500000000 / mss) } else { 0 })
+        write_i64(c + FC_ORIGIN, max(top, cwnd))
+        write_i64(c + FC_WEST, cwnd)
+        write_i64(c + FC_REM1, 0)
+        write_i64(c + FC_REM2, 0)
+    }
+    let t = now - read_i64(c + FC_EPOCH)
+    let at = far_cube(c, t)
+    let target = max(cwnd, min(cwnd + cwnd / 2, far_cube(c, t + read_i64(c + FC_SRTT) / 8)))
+    // what Reno would have by now
+    let mut west = read_i64(c + FC_WEST)
+    let share = if west < read_i64(c + FC_WAS) { 529 } else { 1000 }
+    let rem = read_i64(c + FC_REM1) + acked * mss * share / 1000
+    west = west + rem / cwnd
+    write_i64(c + FC_REM1, rem % cwnd)
+    write_i64(c + FC_WEST, west)
+    if at < west {
+        if west > cwnd { write_i64(c + FC_CWND, west) }
+        return
+    }
+    let more = read_i64(c + FC_REM2) + (target - cwnd) * acked
+    write_i64(c + FC_CWND, cwnd + more / cwnd)
+    write_i64(c + FC_REM2, more % cwnd)
+}
+
+@capabilities(ffi)
+fn far_cube(c: i64, t: i64) -> i64 {
+    let d = max(-150000, min(150000, t - read_i64(c + FC_KTIME)))
+    return read_i64(c + FC_ORIGIN) + d * d * d / 1000000 * read_i64(c + FC_MSS) / 2500
+}
+
+// Something got lost: the new threshold.
+@capabilities(ffi)
+fn far_cut(c: i64) {
+    let spared = read_i64(c + FC_SPARE) > 0
+    // what was spared before was ours as well: the window of that time counts
+    let cwnd = if spared { read_i64(c + FC_OLDCWND) } else { read_i64(c + FC_CWND) }
+    let least = 2 * read_i64(c + FC_MSS)
+    write_i64(c + FC_CUTNO, read_i64(c + FC_NO))
+    write_i64(c + FC_SPARE, 0)
+    if read_i64(c + FC_CA) != 0 and not spared {
+        // again, while it is being mended
+        write_i64(c + FC_SSTH, max(read_i64(c + FC_SSTH) * 7 / 10, least))
+        return
+    }
+    write_i64(c + FC_WAS, cwnd)
+    write_i64(c + FC_WMAX, if cwnd < read_i64(c + FC_WMAX) { cwnd * 17 / 20 } else { cwnd })
+    write_i64(c + FC_SSTH, max(cwnd * 7 / 10, least))
+    write_i64(c + FC_EPOCH, 0)
+    write_i64(c + FC_HSCSS, 0)
+}
+
+// Some packets just vanish: radio, or a free server with too much to do. Who slows
+// down for each of them never gets above a few Mbit/s over a long way, with one lost
+// in a thousand. When the way is too full they first wait somewhere, and answers take
+// longer. So a loss is ours only when they do, or when more than one in 40 is lost.
+@capabilities(ffi)
+fn far_calm(c: i64) -> bool {
+    let least = read_i64(c + FC_RTTMIN)
+    return least >= 20 and least < FAR_NEVER and min(read_i64(c + FC_ROUNDMIN), read_i64(c + FC_ROUNDWAS)) <= least + least / 16 + 4
+}
+
+@capabilities(ffi)
+fn far_remember(c: i64) {
+    write_i64(c + FC_OLDCWND, read_i64(c + FC_CWND))
+    write_i64(c + FC_OLDSSTH, read_i64(c + FC_SSTH))
+    write_i64(c + FC_OLDWMAX, read_i64(c + FC_WMAX))
+    write_i64(c + FC_UNDO, read_i64(c + FC_UNA) + 1)
+    write_i64(c + FC_UNDON, 0)
+}
+
+// HyStart++ (RFC 9406): leaves slow start when round trips grow longer. Not only
+// from one round to the next: with a large window the queue fills within one.
+@capabilities(ffi)
+fn far_hystart(c: i64, now: i64) {
+    let last = read_i64(c + FC_HSLAST)
+    let long = last + max(4, min(last / 8, 16))
+    let mut css = read_i64(c + FC_HSCSS)
+    let sample = read_i64(c + FC_HSRTT)
+    if sample > 0 {
+        let cur = read_i64(c + FC_HSCUR)
+        if cur == 0 or sample < cur { write_i64(c + FC_HSCUR, sample) }
+        far_add(c + FC_HSN, 1)
+        write_i64(c + FC_HSRTT, 0)
+        if last > 0 and css == 0 {
+            if sample < long {
+                write_i64(c + FC_HSOVER, 0)
+            } elif read_i64(c + FC_HSOVER) == 0 {
+                write_i64(c + FC_HSOVER, now)
+            } elif now - read_i64(c + FC_HSOVER) > max(4, last / 8) and read_i64(c + FC_HSN) >= 8 {
+                css = 1
+                write_i64(c + FC_HSCSS, 1)
+                write_i64(c + FC_HSBASE, long)
+                write_i64(c + FC_HSCUR, sample)
+                write_i64(c + FC_HSN, 0)
+            }
+        }
+    }
+    let cur = read_i64(c + FC_HSCUR)
+    if read_i64(c + FC_HSN) >= 8 and css > 0 {
+        if cur < read_i64(c + FC_HSBASE) {
+            css = 0
+            write_i64(c + FC_HSCSS, 0)
+            write_i64(c + FC_HSOVER, 0)
+        } elif cur > read_i64(c + FC_RTTMIN) * 3 / 2 + 16 {
+            // half as much again waits somewhere: that is enough
+            write_i64(c + FC_SSTH, read_i64(c + FC_CWND))
+        }
+    }
+    if read_i64(c + FC_UNA) >= read_i64(c + FC_HSEND) {
+        write_i64(c + FC_HSEND, read_i64(c + FC_NXT))
+        write_i64(c + FC_HSLAST, if css == 0 { cur } else { last })
+        write_i64(c + FC_HSCUR, 0)
+        write_i64(c + FC_HSN, 0)
+        if css > 0 {
+            write_i64(c + FC_HSCSS, css + 1)
+            if css >= 5 { write_i64(c + FC_SSTH, read_i64(c + FC_CWND)) }
+        }
+    }
+}
+
+// `acked` bytes arrived; `before` were in the net until then.
+@capabilities(ffi)
+fn far_faster(c: i64, acked: i64, before: i64, now: i64) {
+    let cwnd = read_i64(c + FC_CWND)
+    let ssth = read_i64(c + FC_SSTH)
+    let limited = far_has(c, FAR_LIMITED)
+    far_unset(c, FAR_LIMITED)
+    if cwnd < ssth {
+        if read_i64(c + FC_CA) == 0 { far_hystart(c, now) }
+        if not limited and before * 2 < cwnd { return }
+        let more = if read_i64(c + FC_HSCSS) > 0 { acked / 4 } else { acked }
+        write_i64(c + FC_CWND, min(cwnd + more, ssth))
+    } elif limited or before + 3 * read_i64(c + FC_MSS) >= cwnd {
+        far_cubic(c, acked, now)
+    }
+    if read_i64(c + FC_CWND) > 2 * FAR_OUT { write_i64(c + FC_CWND, 2 * FAR_OUT) }
+}
+
+// Proportional rate reduction (RFC 9937), at every acknowledgement of a recovery.
+@capabilities(ffi)
+fn far_reduce(c: i64, acked: i64, safe: bool) {
+    if acked <= 0 { return }
+    let mss = read_i64(c + FC_MSS)
+    let ssth = read_i64(c + FC_SSTH)
+    let fly = read_i64(c + FC_FLYB)
+    let arrived = read_i64(c + FC_PRRIN) + acked
+    let sent = read_i64(c + FC_PRROUT)
+    write_i64(c + FC_PRRIN, arrived)
+    let mut n = 0
+    if fly > ssth {
+        let fs = max(1, read_i64(c + FC_PRRFS))
+        n = (arrived * ssth + fs - 1) / fs - sent
+    } else {
+        n = max(arrived - sent, acked)
+        if safe { n = n + mss }
+        n = min(ssth - fly, n)
+    }
+    if sent == 0 and n < mss { n = mss }
+    write_i64(c + FC_CWND, max(fly + max(n, 0), mss))
+}
+
+// --- timers of the sender -------------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_rto_now(c: i64) -> i64 {
+    return min(FAR_RTO_MOST, read_i64(c + FC_RTO) << min(read_i64(c + FC_BACK), 6))
+}
+
+// Bytes that wait for their first sending, our end counted.
+@capabilities(ffi)
+fn far_unsent(c: i64) -> i64 {
+    return read_i64(c + FC_TXIN) + (if far_has(c, FAR_DONE) { 1 } else { 0 }) - read_i64(c + FC_NXT)
+}
+
+// news 0: nothing new, 1: something was sent, 2: something arrived.
+@capabilities(ffi)
+fn far_arm(c: i64, now: i64, news: i64) {
+    if read_i64(c + FC_LO) == read_i64(c + FC_HI) {
+        write_i64(c + FC_RTOAT, FAR_NEVER)
+        write_i64(c + FC_REOAT, FAR_NEVER)
+        write_i64(c + FC_TLPAT, FAR_NEVER)
+        // Everything arrived but the rest does not fit their window: it may
+        // open unnoticed when that packet gets lost.
+        let rest = far_unsent(c)
+        let wnd = read_i64(c + FC_WND)
+        if rest > 0 and wnd < rest and wnd < read_i64(c + FC_MSS) and wnd * 2 < max(2, read_i64(c + FC_WNDMAX)) {
+            if read_i64(c + FC_LOSSKIND) != FAR_W_WINDOW or news == 2 {
+                write_i64(c + FC_LOSSKIND, FAR_W_WINDOW)
+                write_i64(c + FC_LOSSAT, now + far_rto_now(c))
+            }
+            return
+        }
+        write_i64(c + FC_LOSSKIND, FAR_W_NONE)
+        write_i64(c + FC_LOSSAT, FAR_NEVER)
+        return
+    }
+    if news == 2 or read_i64(c + FC_RTOAT) == FAR_NEVER { write_i64(c + FC_RTOAT, now + far_rto_now(c)) }
+    let mut at = read_i64(c + FC_RTOAT)
+    let mut kind = FAR_W_RTO
+    if read_i64(c + FC_CA) == 0 and read_i64(c + FC_SACKN) == 0 and read_i64(c + FC_TLPEND) < 0 and far_has(c, FAR_SACK) {
+        if news > 0 {
+            let srtt = read_i64(c + FC_SRTT)
+            let mut wait = if srtt == 0 { read_i64(c + FC_RTO) * 3 / 4 } else { srtt / 4 }
+            // a single segment may wait for a delayed acknowledgement
+            if read_i64(c + FC_HI) - read_i64(c + FC_LO) == 1 { wait = wait + 200 }
+            write_i64(c + FC_TLPAT, now + max(wait, 2))
+        }
+        if read_i64(c + FC_TLPAT) <= at {
+            at = read_i64(c + FC_TLPAT)
+            kind = FAR_W_TAIL
+        }
+    }
+    if read_i64(c + FC_REOAT) < at {
+        at = read_i64(c + FC_REOAT)
+        kind = FAR_W_REORDER
+    }
+    write_i64(c + FC_LOSSKIND, kind)
+    write_i64(c + FC_LOSSAT, at)
+}
+
+// --- sending ---------------------------------------------------------------------------------
+
+// May something go out now? Else the time to come back is set. At most 64
+// segments at once, however late the caller is.
+@capabilities(ffi)
+fn far_paced(c: i64, now: i64) -> bool {
+    let srtt = read_i64(c + FC_SRTT)
+    if srtt == 0 { return true }
+    let cwnd = read_i64(c + FC_CWND)
+    let quick = cwnd < read_i64(c + FC_SSTH)
+    // bytes * 256 per ms: twice what fits into a round trip in slow start, else 5/4
+    let rate = max(256, (if quick { cwnd * 4096 } else { cwnd * 2560 }) / srtt)
+    let dt = min(now - read_i64(c + FC_CREDITAT), 1000)
+    let mss = read_i64(c + FC_MSS)
+    let mut credit = read_i64(c + FC_CREDIT)
+    if dt > 0 {
+        let most = max(10 * mss * 256, min(rate * 16, 64 * mss * 256))
+        credit = min(credit + rate * dt, most)
+        write_i64(c + FC_CREDIT, credit)
+        write_i64(c + FC_CREDITAT, now)
+    }
+    if credit > 0 { return true }
+    write_i64(c + FC_SENDAT, now + max(1, (mss * 256 - credit) / rate))
+    return false
+}
+
+// Segment i once more.
+@capabilities(ffi)
+fn far_again_out(f: i64, c: i64, i: i64, out: i64, now: i64) -> i64 {
+    let s = far_seg(c, i)
+    far_unlink(c, s)
+    let n = read_i64(s + FS_LEN)
+    let off = read_i64(s + FS_OFF)
+    let no = read_i64(c + FC_NO) + 1
+    write_i64(c + FC_NO, no)
+    write_i64(s + FS_NO, no)
+    write_i64(s + FS_AT, now)
+    write_i64(s + FS_FLAGS, FAR_S_AGAIN | FAR_S_FLYING)
+    far_link(c, FC_FLY, i)
+    far_add(c + FC_FLYB, n)
+    far_add(c + FC_UNDON, 1)
+    far_add(c + FC_PRROUT, n)
+    far_add(c + FC_CREDIT, 0 - n * 256)
+    far_add(f + FX_COUNT, 1)
+    write_i64(c + FC_SENTAT, now)
+    // the first one decides when the timer runs out
+    if i == read_i64(c + FC_LO) { write_i64(c + FC_RTOAT, FAR_NEVER) }
+    let end = off + n
+    let fin = end > read_i64(c + FC_TXIN)
+    let p = far_data_out(f, c, out, off, if fin { n - 1 } else { n }, fin)
+    far_arm(c, now, 1)
+    return p
+}
+
+// The next packet of a connection, 0 when it has none to send now.
+@capabilities(ffi)
+fn far_send(f: i64, c: i64, out: i64, now: i64) -> i64 {
+    let state = read_i64(c + FC_STATE)
+    let fl = read_i64(c + FC_FLAGS)
+    if state == FAR_CALLING or state == FAR_CROSSED {
+        if (fl & FAR_SYNNOW) == 0 { return 0 }
+        far_unset(c, FAR_SYNNOW)
+        write_i64(c + FC_LOSSKIND, FAR_W_SYN)
+        write_i64(c + FC_LOSSAT, now + far_rto_now(c))
+        write_i64(c + FC_SENTAT, now)
+        if read_i64(c + FC_BEGAN) == 0 { write_i64(c + FC_BEGAN, now) }
+        return far_syn_out(f, c, out)
+    }
+    if state != FAR_OPEN { return 0 }
+    if (fl & FAR_RSTNOW) != 0 {
+        let n = far_rst_out(f, c, out)
+        far_release(f, c)
+        return n
+    }
+    let cwnd = read_i64(c + FC_CWND)
+    let fly = read_i64(c + FC_FLYB)
+    let mss = read_i64(c + FC_MSS)
+    let nxt = read_i64(c + FC_NXT)
+    let una = read_i64(c + FC_UNA)
+    let tail = (fl & FAR_TAILNOW) != 0
+
+    // what got lost comes first
+    let lost = read_i64(c + FC_GONE)
+    if lost != 0 {
+        if fly > 0 and fly + mss > cwnd {
+            far_set(c, FAR_LIMITED)
+            return 0
+        }
+        if not far_paced(c, now) { return 0 }
+        return far_again_out(f, c, lost - 1, out, now)
+    }
+
+    let txin = read_i64(c + FC_TXIN)
+    let done = (fl & FAR_DONE) != 0
+    let rest = txin - nxt
+    if rest > 0 or (done and rest == 0) {
+        let room = una + read_i64(c + FC_WND) - nxt
+        let mut n = min(rest, mss)
+        if read_i64(c + FC_SHRUNK) == 2 and read_i64(c + FC_PROBE) < 0 {
+            let big = read_i64(c + FC_BIG)
+            if rest >= big and room >= big and fly + big <= cwnd { n = big }
+        }
+        if n > room { n = room }
+        let fin = done and n == rest and room > n
+        let size = if fin { n + 1 } else { n }
+        let mut go = size > 0
+        if go and n < mss and not fin {
+            if n < rest {
+                // cut off by their window: wait for more of it
+                go = n * 2 >= read_i64(c + FC_WNDMAX) or (fl & FAR_SMALLNOW) != 0
+            } elif read_i64(c + FC_SMALL) >= 16 and una < nxt {
+                // many small ones are under way: collect
+                go = false
+            }
+        }
+        if go {
+            if not tail and fly > 0 and fly + n > cwnd {
+                far_set(c, FAR_LIMITED)
+                return 0
+            }
+            if not tail and not far_paced(c, now) { return 0 }
+            if not far_seg_room(f, c) {
+                write_i64(c + FC_SENDAT, now + 100)
+                return 0
+            }
+            return far_new_out(f, c, n, size, out, now)
+        }
+    }
+    if tail {
+        // nothing new to send: the last one again
+        far_unset(c, FAR_TAILNOW)
+        let hi = read_i64(c + FC_HI)
+        if hi > read_i64(c + FC_LO) {
+            write_i64(c + FC_TLPEND, nxt)
+            write_i64(c + FC_TLPAGAIN, 1)
+            return far_again_out(f, c, hi - 1, out, now)
+        }
+        return 0
+    }
+    if (fl & FAR_ASKNOW) != 0 {
+        far_unset(c, FAR_ASKNOW)
+        if una == nxt { return far_ask_out(f, c, out) }
+    }
+    far_arm(c, now, 0)
+    return 0
+}
+
+// The next n bytes for the first time. size: with our end counted.
+@capabilities(ffi)
+fn far_new_out(f: i64, c: i64, n: i64, size: i64, out: i64, now: i64) -> i64 {
+    let nxt = read_i64(c + FC_NXT)
+    let i = read_i64(c + FC_HI)
+    let mss = read_i64(c + FC_MSS)
+    if read_i64(c + FC_LO) == i { far_after_idle(c, now) }
+    write_i64(c + FC_HI, i + 1)
+    if n > mss { write_i64(c + FC_PROBE, i) }
+    let s = far_seg(c, i)
+    let no = read_i64(c + FC_NO) + 1
+    write_i64(c + FC_NO, no)
+    write_i64(s + FS_OFF, nxt)
+    write_i64(s + FS_LEN, size)
+    write_i64(s + FS_AT, now)
+    write_i64(s + FS_NO, no)
+    write_i64(s + FS_SKIP, i + 1)
+    // after a change of the size it may be there already
+    let top = read_i64(c + FC_TOP)
+    write_i64(s + FS_FLAGS, if nxt < top { FAR_S_FLYING | FAR_S_AGAIN } else { FAR_S_FLYING })
+    far_link(c, FC_FLY, i)
+    far_add(c + FC_FLYB, size)
+    far_add(c + FC_PRROUT, size)
+    far_add(c + FC_CREDIT, 0 - size * 256)
+    write_i64(c + FC_NXT, nxt + size)
+    if nxt + size > top { write_i64(c + FC_TOP, nxt + size) }
+    write_i64(c + FC_SMALL, if n < mss { read_i64(c + FC_SMALL) + 1 } else { 0 })
+    write_i64(c + FC_SENTAT, now)
+    if size > n and not far_has(c, FAR_THEYDONE) { far_set(c, FAR_FIRSTEND) }
+    if far_has(c, FAR_TAILNOW) {
+        far_unset(c, FAR_TAILNOW)
+        write_i64(c + FC_TLPEND, nxt + size)
+        write_i64(c + FC_TLPAGAIN, 0)
+    }
+    far_unset(c, FAR_SMALLNOW)
+    let p = far_data_out(f, c, out, nxt, n, size > n)
+    far_arm(c, now, 1)
+    return p
+}
+
+// The first segment after a pause: what the path carried then says less and less.
+@capabilities(ffi)
+fn far_after_idle(c: i64, now: i64) {
+    let gap = now - read_i64(c + FC_SENTAT)
+    let first = 10 * read_i64(c + FC_MSS)
+    let rto = max(1, read_i64(c + FC_RTO))
+    let mut cwnd = read_i64(c + FC_CWND)
+    if gap > rto and cwnd > first {
+        write_i64(c + FC_SSTH, max(read_i64(c + FC_SSTH), cwnd * 3 / 4))
+        let mut left = gap
+        while left > rto and cwnd > first {
+            cwnd = max(cwnd / 2, first)
+            left = left - rto
+        }
+        write_i64(c + FC_CWND, cwnd)
+    }
+    if read_i64(c + FC_EPOCH) != 0 and gap > 0 { far_add(c + FC_EPOCH, gap) }
+    // nobody waits for an answer that is as old as the pause
+    if read_i64(c + FC_UNA) == read_i64(c + FC_TOP) { write_i64(c + FC_HEARDTX, now) }
+    write_i64(c + FC_SMALL, 0)
+}
+
+// --- what is due -------------------------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_tick(f: i64, c: i64, now: i64) {
+    let state = read_i64(c + FC_STATE)
+    if read_i64(c + FC_LOSSAT) <= now {
+        let kind = read_i64(c + FC_LOSSKIND)
+        write_i64(c + FC_LOSSAT, FAR_NEVER)
+        if kind == FAR_W_SYN {
+            if now - read_i64(c + FC_BEGAN) >= (if far_has(c, FAR_CLOSED) { 10000 } else { FAR_SYN_LIMIT }) {
+                far_break(f, c, 3)
+                return
+            }
+            far_add(c + FC_BACK, 1)
+            far_set(c, FAR_SYNNOW)
+        } elif kind == FAR_W_RTO {
+            far_rto(f, c, now)
+            if read_i64(c + FC_STATE) != FAR_OPEN { return }
+        } elif kind == FAR_W_TAIL {
+            far_set(c, FAR_TAILNOW)
+            write_i64(c + FC_RTOAT, now + far_rto_now(c))
+            write_i64(c + FC_LOSSKIND, FAR_W_RTO)
+            write_i64(c + FC_LOSSAT, read_i64(c + FC_RTOAT))
+        } elif kind == FAR_W_REORDER {
+            let before = read_i64(c + FC_FLYB)
+            write_i64(f + FX_NEW, 0)
+            write_i64(f + FX_LOST, 0)
+            write_i64(f + FX_AGAIN, 0)
+            far_search(f, c, now)
+            far_losses(f, c, before)
+            if read_i64(c + FC_SHRUNK) != 0 { far_guess(f, c, false) }
+            far_arm(c, now, 0)
+        } elif kind == FAR_W_WINDOW {
+            if far_silent(c, now) {
+                far_break(f, c, 3)
+                return
+            }
+            far_add(c + FC_BACK, 1)
+            far_add(c + FC_IDLEN, 1)
+            far_set(c, if read_i64(c + FC_WND) > 0 { FAR_SMALLNOW } else { FAR_ASKNOW })
+            write_i64(c + FC_LOSSAT, now + far_rto_now(c))
+        }
+        far_wants_out(f, c)
+    }
+    if read_i64(c + FC_SENDAT) <= now {
+        write_i64(c + FC_SENDAT, FAR_NEVER)
+        far_wants_out(f, c)
+    }
+    if read_i64(c + FC_ACKAT) <= now {
+        write_i64(c + FC_ACKAT, FAR_NEVER)
+        write_i64(c + FC_ACKNOW, 1)
+        far_wants_ack(f, c)
+    }
+    if read_i64(c + FC_WUPAT) <= now {
+        // The window was closed and is open again: said once more, until bytes come.
+        let n = read_i64(c + FC_UPDATES) + 1
+        write_i64(c + FC_UPDATES, n)
+        write_i64(c + FC_WUPAT, if n > 6 { FAR_NEVER } else { now + (far_rto_now(c) << n) })
+        write_i64(c + FC_ACKNOW, 1)
+        far_wants_ack(f, c)
+    }
+    if read_i64(c + FC_IDLEAT) <= now { far_idle(f, c, state, now) }
+}
+
+// Nothing of ours was confirmed for a long time, and nothing came either.
+@capabilities(ffi)
+fn far_silent(c: i64, now: i64) -> bool {
+    let sent = now - read_i64(c + FC_HEARDTX)
+    let heard = now - read_i64(c + FC_HEARDAT)
+    if far_has(c, FAR_CLOSED) and sent > 30000 { return true }
+    return heard > 30000 and sent > FAR_GIVE_UP
+}
+
+@capabilities(ffi)
+fn far_idle(f: i64, c: i64, state: i64, now: i64) {
+    if state == FAR_RESTING {
+        far_release(f, c)
+        return
+    }
+    write_i64(c + FC_IDLEAT, FAR_NEVER)
+    if state != FAR_OPEN { return }
+    if far_has(c, FAR_CLOSED) {
+        // Closed by us, and they do not end it.
+        if read_i64(c + FC_UNA) == read_i64(c + FC_NXT) and far_unsent(c) == 0 {
+            far_set(c, FAR_RSTNOW)
+            far_wants_out(f, c)
+            write_i64(c + FC_IDLEAT, now + 1000)
+        } elif far_silent(c, now) {
+            far_break(f, c, 3)
+        } else {
+            write_i64(c + FC_IDLEAT, now + 5000)
+        }
+        return
+    }
+    let quiet = now - read_i64(c + FC_HEARDAT)
+    let under_way = read_i64(c + FC_LO) != read_i64(c + FC_HI) or read_i64(c + FC_LOSSKIND) == FAR_W_WINDOW
+    if quiet < FAR_QUIET or under_way {
+        write_i64(c + FC_IDLEN, 0)
+        write_i64(c + FC_IDLEAT, if under_way { now + FAR_QUIET } else { now - quiet + FAR_QUIET })
+        return
+    }
+    let n = read_i64(c + FC_IDLEN) + 1
+    if n > 5 {
+        far_break(f, c, 3)
+        return
+    }
+    write_i64(c + FC_IDLEN, n)
+    write_i64(c + FC_IDLEAT, now + FAR_ASK)
+    far_set(c, FAR_ASKNOW)
+    far_wants_out(f, c)
+}
+
+// Nothing came back in time.
+@capabilities(ffi)
+fn far_rto(f: i64, c: i64, now: i64) {
+    let lo = read_i64(c + FC_LO)
+    if lo == read_i64(c + FC_HI) { return }
+    if far_silent(c, now) {
+        far_break(f, c, 3)
+        return
+    }
+    far_add(c + FC_BACK, 1)
+    let tries = read_i64(c + FC_TRIES) + 1
+    write_i64(c + FC_TRIES, tries)
+    far_add(f + FX_COUNT + 16, 1)
+    let ca = read_i64(c + FC_CA)
+    if ca == 0 { far_remember(c) }
+    if ca == 0 or (ca == 2 and tries == 1) or read_i64(c + FC_SPARE) > 0 { far_cut(c) }
+    if ca != 2 or tries == 1 { write_i64(c + FC_RECOVER, read_i64(c + FC_NXT)) }
+    write_i64(c + FC_CA, 2)
+    write_i64(c + FC_CUTNO, read_i64(c + FC_NO))
+    write_i64(c + FC_TLPEND, -1)
+    write_i64(c + FC_REOAT, FAR_NEVER)
+    // Full segments vanish again and again: perhaps they are too large for the
+    // path and nobody says so (RFC 4821). 1,280 bytes nearly always get through.
+    let first = far_seg(c, lo)
+    let len = read_i64(first + FS_LEN)
+    if read_i64(c + FC_SHRUNK) == 2 and read_i64(c + FC_PROBE) >= 0 {
+        far_stays_small(f, c)
+        return
+    }
+    let mut size = 0
+    if tries == 3 and len > 1220 { size = 1220 }
+    if tries == 4 and len > 512 and read_i64(c + FC_FAM) == 4 { size = 512 }
+    if size > 0 {
+        if read_i64(c + FC_SHRUNK) == 0 { write_i64(c + FC_BIG, read_i64(c + FC_MSS)) }
+        far_smaller(f, c, size)
+        write_i64(c + FC_SHRUNK, 1)
+        return
+    }
+    // They confirmed the first one out of order but do not have it any more.
+    if (read_i64(first + FS_FLAGS) & FAR_S_SACKED) != 0 { far_forget(c) }
+    // Given up: the first one and all that had time enough for an answer. Who
+    // does not say what he has gets everything again.
+    let late = if far_has(c, FAR_SACK) { now - read_i64(c + FC_RKRTT) - far_patience(c) } else { now }
+    let mut i = read_i64(c + FC_FLY)
+    while i != 0 {
+        let s = far_seg(c, i - 1)
+        let next = read_i64(s + FS_NEXT)
+        if i - 1 == lo or read_i64(s + FS_AT) <= late { far_lose(f, c, i - 1) }
+        i = next
+    }
+    write_i64(f + FX_LOST, 0)
+    write_i64(f + FX_AGAIN, 0)
+    write_i64(c + FC_CWND, read_i64(c + FC_FLYB) + read_i64(c + FC_MSS))
+    write_i64(c + FC_CREDIT, max(read_i64(c + FC_CREDIT), 256))
+    write_i64(c + FC_RTOAT, now + far_rto_now(c))
+    write_i64(c + FC_LOSSKIND, FAR_W_RTO)
+    write_i64(c + FC_LOSSAT, read_i64(c + FC_RTOAT))
+}
+
+// What they said they have out of order does not count any more.
+@capabilities(ffi)
+fn far_forget(c: i64) {
+    let hi = read_i64(c + FC_HI)
+    let mut i = read_i64(c + FC_LO)
+    while i < hi {
+        let s = far_seg(c, i)
+        let fl = read_i64(s + FS_FLAGS)
+        if (fl & FAR_S_SACKED) != 0 {
+            write_i64(s + FS_SKIP, i + 1)
+            far_link_gone(c, i)
+            write_i64(s + FS_FLAGS, (fl & FAR_S_AGAIN) | FAR_S_LOST)
+        }
+        i = i + 1
+    }
+    write_i64(c + FC_SACKN, 0)
+}
+
+// The segments are too large: everything under way again in smaller ones.
+@capabilities(ffi)
+fn far_smaller(f: i64, c: i64, mss: i64) {
+    let size = max(mss, 88)
+    if size >= read_i64(c + FC_MSS) { return }
+    write_i64(c + FC_MSS, size)
+    write_i64(c + FC_SHRUNK, 0)
+    if read_i64(c + FC_STATE) == FAR_OPEN { far_once_more(f, c) }
+}
+
+// Everything under way is cut anew and sent from the start.
+@capabilities(ffi)
+fn far_once_more(f: i64, c: i64) {
+    let size = read_i64(c + FC_MSS)
+    write_i64(c + FC_FLY, 0)
+    write_i64(c + FC_FLY + 8, 0)
+    write_i64(c + FC_GONE, 0)
+    write_i64(c + FC_GONE + 8, 0)
+    write_i64(c + FC_FLYB, 0)
+    write_i64(c + FC_SACKN, 0)
+    write_i64(c + FC_LO, read_i64(c + FC_HI))
+    write_i64(c + FC_NXT, read_i64(c + FC_UNA))
+    write_i64(c + FC_TLPEND, -1)
+    write_i64(c + FC_CA, 0)
+    write_i64(c + FC_SPARE, 0)
+    write_i64(c + FC_UNDO, 0)
+    write_i64(c + FC_CWND, max(min(read_i64(c + FC_CWND), 10 * size), 2 * size))
+    let heard = read_i64(c + FC_HEARDTX)
+    far_arm(c, read_i64(f + FX_NOW), 2)
+    write_i64(c + FC_HEARDTX, heard)
+    far_wants_out(f, c)
+}
+
+// The size was reduced on a guess, perhaps wrongly: the way may have been broken
+// for a moment. Now something gets through again, so one large segment tells.
+// moved: they confirmed something new.
+@capabilities(ffi)
+fn far_guess(f: i64, c: i64, moved: bool) {
+    if read_i64(c + FC_SHRUNK) == 1 {
+        if not moved { return }
+        far_path_set(f, c + FC_RADDR, read_i64(c + FC_MSS) + far_heads(c), true)
+        write_i64(c + FC_SHRUNK, 2)
+        write_i64(c + FC_PROBE, -1)
+        return
+    }
+    let i = read_i64(c + FC_PROBE)
+    if i < 0 { return }
+    if i >= read_i64(c + FC_LO) {
+        let fl = read_i64(far_seg(c, i) + FS_FLAGS)
+        if (fl & FAR_S_LOST) != 0 {
+            far_stays_small(f, c)
+            return
+        }
+        if (fl & FAR_S_SACKED) == 0 { return }
+    }
+    write_i64(c + FC_MSS, read_i64(c + FC_BIG))
+    write_i64(c + FC_SHRUNK, 0)
+    far_path_set(f, c + FC_RADDR, 0, false)
+}
+
+// It was right.
+@capabilities(ffi)
+fn far_stays_small(f: i64, c: i64) {
+    write_i64(c + FC_SHRUNK, 0)
+    far_path_set(f, c + FC_RADDR, read_i64(c + FC_MSS) + far_heads(c), false)
+    far_once_more(f, c)
+}
+// --- acknowledgements that come in ---------------------------------------------------------------
+
+// A segment arrived there, by whatever we learned it.
+@capabilities(ffi)
+fn far_arrived(f: i64, c: i64, i: i64, now: i64) {
+    let s = far_seg(c, i)
+    let fl = read_i64(s + FS_FLAGS)
+    let n = read_i64(s + FS_LEN)
+    let end = read_i64(s + FS_OFF) + n
+    let at = read_i64(s + FS_AT)
+    let took = now - at
+    // who slept meanwhile does not know when the answer came
+    let slept = at < read_i64(f + FX_SLEPT)
+    far_add(f + FX_NEW, n)
+    let again = (fl & FAR_S_AGAIN) != 0
+    // Given up but not sent again since, or so soon after it was sent again
+    // that the first one must have arrived: nothing was lost there.
+    if (fl & FAR_S_LOST) != 0 and not again { write_i64(f + FX_PROOF, 1) }
+    let known = read_i64(c + FC_RTTMIN)
+    let least = if known == FAR_NEVER { 0 } else { known }
+    let doubt = again and took < least
+    if again and took * 4 < least * 3 { write_i64(f + FX_PROOF, 1) }
+    if not again {
+        let have = read_i64(f + FX_SAMPLE)
+        if not slept and (have < 0 or took < have) { write_i64(f + FX_SAMPLE, took) }
+        if end < read_i64(c + FC_FACK) { far_set(c, FAR_REORDERS) }
+    }
+    if end > read_i64(c + FC_FACK) { write_i64(c + FC_FACK, end) }
+    if not doubt {
+        let no = read_i64(s + FS_NO)
+        if no > read_i64(c + FC_RKNO) {
+            write_i64(c + FC_RKNO, no)
+            write_i64(c + FC_RKAT, at)
+            if not slept { write_i64(c + FC_RKRTT, took) }
+        }
+    }
+    far_unlink(c, s)
+}
+
+// Everything before `ack` is there.
+@capabilities(ffi)
+fn far_through(f: i64, c: i64, ack: i64, now: i64) {
+    let hi = read_i64(c + FC_HI)
+    let mut i = read_i64(c + FC_LO)
+    while i < hi {
+        let s = far_seg(c, i)
+        let off = read_i64(s + FS_OFF)
+        let n = read_i64(s + FS_LEN)
+        let fl = read_i64(s + FS_FLAGS)
+        if off + n > ack {
+            if off < ack {
+                // a part of it
+                let part = ack - off
+                write_i64(s + FS_OFF, ack)
+                write_i64(s + FS_LEN, n - part)
+                if (fl & FAR_S_FLYING) != 0 { far_add(c + FC_FLYB, 0 - part) }
+                if (fl & FAR_S_SACKED) == 0 { far_add(f + FX_NEW, part) }
+            }
+            break
+        }
+        if (fl & FAR_S_SACKED) != 0 { far_add(c + FC_SACKN, -1) } else { far_arrived(f, c, i, now) }
+        i = i + 1
+    }
+    write_i64(c + FC_LO, i)
+    write_i64(c + FC_UNA, ack)
+    if read_i64(c + FC_NXT) < ack { write_i64(c + FC_NXT, ack) }
+}
+
+// The first segment that starts at `off` or later.
+@capabilities(ffi)
+fn far_find(c: i64, off: i64) -> i64 {
+    let mut lo = read_i64(c + FC_LO)
+    let mut hi = read_i64(c + FC_HI)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if read_i64(far_seg(c, mid) + FS_OFF) < off { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+
+// They have from .. to out of order. A run of confirmed segments is skipped at
+// once: its first one remembers where it ended when it was looked at last.
+@capabilities(ffi)
+fn far_confirm(f: i64, c: i64, from: i64, to: i64, now: i64) {
+    let hi = read_i64(c + FC_HI)
+    let first = far_find(c, from)
+    let mut i = first
+    while i < hi {
+        let s = far_seg(c, i)
+        if (read_i64(s + FS_FLAGS) & FAR_S_SACKED) != 0 {
+            let next = read_i64(s + FS_SKIP)
+            if next < hi {
+                let t = far_seg(c, next)
+                if (read_i64(t + FS_FLAGS) & FAR_S_SACKED) != 0 { write_i64(s + FS_SKIP, read_i64(t + FS_SKIP)) }
+            }
+            i = next
+            continue
+        }
+        if read_i64(s + FS_OFF) + read_i64(s + FS_LEN) > to { break }
+        far_arrived(f, c, i, now)
+        write_i64(s + FS_FLAGS, read_i64(s + FS_FLAGS) | FAR_S_SACKED)
+        write_i64(s + FS_SKIP, i + 1)
+        far_add(c + FC_SACKN, 1)
+        i = i + 1
+    }
+    if i > first {
+        let s = far_seg(c, first)
+        if (read_i64(s + FS_FLAGS) & FAR_S_SACKED) != 0 { write_i64(s + FS_SKIP, max(read_i64(s + FS_SKIP), i)) }
+    }
+}
+
+// The SACK blocks of a packet that acknowledges up to `ack`.
+@capabilities(ffi)
+fn far_blocks(f: i64, c: i64, p: i64, n: i64, ack: i64, now: i64) {
+    let una = read_i64(c + FC_UNA)
+    let base = far_seq(c, una)
+    let top = read_i64(c + FC_TOP)
+    let mut i = 0
+    while i < n {
+        let from = una + far_ahead(far_get32(p + i * 8), base)
+        let to = una + far_ahead(far_get32(p + i * 8 + 4), base)
+        let mut twice = false
+        if i == 0 and from < to {
+            if from < ack {
+                twice = to <= ack
+            } elif n > 1 {
+                let from2 = una + far_ahead(far_get32(p + 8), base)
+                let to2 = una + far_ahead(far_get32(p + 12), base)
+                twice = from >= from2 and to <= to2
+            }
+        }
+        if twice {
+            far_twice_there(f, c, from, to)
+        } elif from >= una and from < to and to <= top {
+            far_confirm(f, c, from, to, now)
+        }
+        i = i + 1
+    }
+}
+
+// They got from .. to twice (RFC 2883): what we sent again was not needed.
+@capabilities(ffi)
+fn far_twice_there(f: i64, c: i64, from: i64, to: i64) {
+    let mss = read_i64(c + FC_MSS)
+    let left = read_i64(c + FC_UNDON)
+    if left > 0 and to >= read_i64(c + FC_UNDO) {
+        let rest = max(0, left - (to - from + mss - 1) / mss)
+        write_i64(c + FC_UNDON, rest)
+        if rest == 0 { write_i64(f + FX_TWICE, 1) }
+    }
+    if read_i64(c + FC_TLPAGAIN) == 1 and to == read_i64(c + FC_TLPEND) { write_i64(c + FC_TLPEND, -1) }
+    // more patience with packets that overtake each other, once in a round trip
+    if read_i64(c + FC_UNA) >= read_i64(c + FC_REOSEQ) {
+        write_i64(c + FC_REOSEQ, read_i64(c + FC_NXT))
+        write_i64(c + FC_REOMULT, min(read_i64(c + FC_REOMULT) + 1, 16))
+    }
+    write_i64(c + FC_REOKEEP, 16)
+}
+
+// How long a later packet may be ahead before an earlier one counts as lost.
+@capabilities(ffi)
+fn far_patience(c: i64) -> i64 {
+    if not far_has(c, FAR_REORDERS) {
+        if read_i64(c + FC_CA) != 0 or read_i64(c + FC_SACKN) >= 3 { return 0 }
+    }
+    let least = read_i64(c + FC_RTTMIN)
+    if least == FAR_NEVER { return 0 }
+    return min(read_i64(c + FC_REOMULT) * least / 4, read_i64(c + FC_SRTT) / 8)
+}
+
+// RACK: whatever was sent before something that arrived, and long enough ago, is lost.
+@capabilities(ffi)
+fn far_search(f: i64, c: i64, now: i64) {
+    write_i64(c + FC_REOAT, FAR_NEVER)
+    let newest = read_i64(c + FC_RKNO)
+    let wait = read_i64(c + FC_RKRTT) + far_patience(c)
+    let mut i = read_i64(c + FC_FLY)
+    while i != 0 {
+        let s = far_seg(c, i - 1)
+        if read_i64(s + FS_NO) >= newest { break }
+        let at = read_i64(s + FS_AT) + wait
+        if at > now {
+            write_i64(c + FC_REOAT, at)
+            break
+        }
+        let next = read_i64(s + FS_NEXT)
+        far_lose(f, c, i - 1)
+        i = next
+    }
+}
+
+// What follows from newly found losses. `before`: bytes in the net until then.
+@capabilities(ffi)
+fn far_losses(f: i64, c: i64, before: i64) {
+    let n = read_i64(f + FX_LOST)
+    if n == 0 { return }
+    let ca = read_i64(c + FC_CA)
+    let spare = read_i64(c + FC_SPARE)
+    if ca == 0 {
+        far_remember(c)
+        let room = 2 + before / read_i64(c + FC_MSS) / 40
+        if n <= room and far_calm(c) {
+            write_i64(c + FC_SPARE, room - n + 1)
+            write_i64(c + FC_SSTH, read_i64(c + FC_CWND))
+            write_i64(c + FC_CUTNO, read_i64(c + FC_NO))
+        } else {
+            far_cut(c)
+        }
+        write_i64(c + FC_RECOVER, read_i64(c + FC_NXT))
+        write_i64(c + FC_CA, 1)
+        write_i64(c + FC_PRRIN, 0)
+        write_i64(c + FC_PRROUT, 0)
+        write_i64(c + FC_PRRFS, max(before, read_i64(c + FC_FLYB)))
+        write_i64(c + FC_TLPEND, -1)
+        // found by the timer: no acknowledgement gives room for the first one
+        if read_i64(f + FX_NEW) == 0 { write_i64(c + FC_CWND, read_i64(c + FC_FLYB) + read_i64(c + FC_MSS)) }
+        far_add(f + FX_COUNT + 24, 1)
+    } elif ca == 1 {
+        let again = read_i64(f + FX_AGAIN) != 0
+        if not again and spare == 0 { return }
+        if not again and n < spare and far_calm(c) {
+            write_i64(c + FC_SPARE, spare - n)
+            return
+        }
+        far_cut(c)
+        write_i64(c + FC_PRRIN, 0)
+        write_i64(c + FC_PRROUT, 0)
+        write_i64(c + FC_PRRFS, max(before, read_i64(c + FC_FLYB)))
+        if again { write_i64(c + FC_UNDO, 0) }
+    }
+}
+
+// Nothing was lost after all: as fast as before.
+@capabilities(ffi)
+fn far_undo(f: i64, c: i64) {
+    write_i64(c + FC_CWND, max(read_i64(c + FC_CWND), read_i64(c + FC_OLDCWND)))
+    write_i64(c + FC_SSTH, max(read_i64(c + FC_SSTH), read_i64(c + FC_OLDSSTH)))
+    write_i64(c + FC_WMAX, read_i64(c + FC_OLDWMAX))
+    write_i64(c + FC_EPOCH, 0)
+    write_i64(c + FC_UNDO, 0)
+    write_i64(c + FC_CA, 0)
+    write_i64(c + FC_SPARE, 0)
+    far_add(f + FX_COUNT + 32, 1)
+    // what was given up is still on its way, older than all others
+    let mut i = read_i64(c + FC_GONE + 8)
+    while i != 0 {
+        let s = far_seg(c, i - 1)
+        let prev = read_i64(s + FS_PREV)
+        far_unlink(c, s)
+        write_i64(s + FS_FLAGS, (read_i64(s + FS_FLAGS) & FAR_S_AGAIN) | FAR_S_FLYING)
+        far_link_first(c, FC_FLY, i - 1)
+        far_add(c + FC_FLYB, read_i64(s + FS_LEN))
+        i = prev
+    }
+}
+
+// The acknowledgement of a valid packet. ack: a number in our stream; so: where
+// the packet is in theirs; bare: it carries no data; p, n: its SACK blocks.
+@capabilities(ffi)
+fn far_ack(f: i64, c: i64, ack: i64, so: i64, window: i64, bare: bool, p: i64, n: i64, now: i64) {
+    let una = read_i64(c + FC_UNA)
+    let before = read_i64(c + FC_FLYB)
+    let wnd = read_i64(c + FC_WND)
+    let idle = read_i64(c + FC_LO) == read_i64(c + FC_HI)
+    // nothing of ours is under way or waits: a download
+    if idle and ack == una and window == wnd and far_unsent(c) == 0 and not far_has(c, FAR_CLOSED) {
+        if so > read_i64(c + FC_WL1) { write_i64(c + FC_WL1, so) }
+        return
+    }
+    write_i64(f + FX_NEW, 0)
+    write_i64(f + FX_SAMPLE, -1)
+    write_i64(f + FX_PROOF, 0)
+    write_i64(f + FX_TWICE, 0)
+    write_i64(f + FX_LOST, 0)
+    write_i64(f + FX_AGAIN, 0)
+
+    // An old packet must not take back what a newer one offered.
+    let wl1 = read_i64(c + FC_WL1)
+    let mut opened = false
+    if ack >= una and (ack > una or so > wl1 or (so == wl1 and (window > wnd or window == 0))) {
+        write_i64(c + FC_WND, window)
+        if so > wl1 { write_i64(c + FC_WL1, so) }
+        if window > read_i64(c + FC_WNDMAX) { write_i64(c + FC_WNDMAX, window) }
+        opened = ack + window > una + wnd
+    }
+
+    if ack > una { far_through(f, c, ack, now) }
+    let sack = far_has(c, FAR_SACK)
+    if sack {
+        if n > 0 { far_blocks(f, c, p, n, ack, now) }
+    } elif ack > una {
+        // what the repeats stood for is part of this
+        let dups = read_i64(c + FC_DUPS)
+        write_i64(f + FX_NEW, max(0, read_i64(f + FX_NEW) - dups * read_i64(c + FC_MSS)))
+        write_i64(c + FC_DUPS, 0)
+        if read_i64(c + FC_CA) == 1 and ack < read_i64(c + FC_RECOVER) and read_i64(c + FC_FLY) != 0 {
+            // NewReno: the next one is missing too
+            let lo = read_i64(c + FC_LO)
+            if (read_i64(far_seg(c, lo) + FS_FLAGS) & FAR_S_FLYING) != 0 { far_lose(f, c, lo) }
+            write_i64(f + FX_AGAIN, 0)
+        }
+    } elif ack == una and bare and window == wnd and not idle {
+        let dups = read_i64(c + FC_DUPS) + 1
+        write_i64(c + FC_DUPS, dups)
+        write_i64(f + FX_NEW, read_i64(c + FC_MSS))
+        if dups == 3 and read_i64(c + FC_CA) == 0 { far_lose(f, c, read_i64(c + FC_LO)) }
+    }
+
+    let new = read_i64(f + FX_NEW)
+    let fresh = ack > una or new > 0
+    let sample = read_i64(f + FX_SAMPLE)
+    if sample >= 0 {
+        if read_i64(c + FC_SRTT) == 0 { far_learn(f, max(1, sample)) }
+        far_rtt(c, sample)
+        write_i64(c + FC_HSRTT, max(1, sample))
+    }
+    if fresh { write_i64(c + FC_HEARDTX, now) }
+    if opened and read_i64(c + FC_LOSSKIND) == FAR_W_WINDOW { write_i64(c + FC_BACK, 0) }
+    if ack > una {
+        write_i64(c + FC_BACK, 0)
+        write_i64(c + FC_TRIES, 0)
+        if read_i64(c + FC_SMALL) > 0 { write_i64(c + FC_SMALL, 0) }
+    }
+
+    // a tail probe that filled a hole: that was a loss (RFC 8985, 7.4)
+    let probe = read_i64(c + FC_TLPEND)
+    if probe >= 0 and ack >= probe {
+        let again = read_i64(c + FC_TLPAGAIN) == 1
+        if not again or ack > probe {
+            write_i64(c + FC_TLPEND, -1)
+            if again and read_i64(c + FC_CA) == 0 {
+                far_cut(c)
+                write_i64(c + FC_CWND, read_i64(c + FC_SSTH))
+            }
+        } elif ack == una and bare and n == 0 {
+            write_i64(c + FC_TLPEND, -1)
+        }
+    }
+
+    if new > 0 and sack { far_search(f, c, now) }
+
+    let mut ca = read_i64(c + FC_CA)
+    let end = read_i64(c + FC_RECOVER)
+    if ca == 2 and read_i64(f + FX_PROOF) != 0 and ack < end and read_i64(c + FC_UNDO) != 0 {
+        far_undo(f, c)
+        write_i64(f + FX_LOST, 0)
+    } elif read_i64(f + FX_TWICE) != 0 and read_i64(c + FC_UNDO) != 0 and read_i64(c + FC_UNDON) <= 0 {
+        far_undo(f, c)
+        write_i64(f + FX_LOST, 0)
+    }
+    ca = read_i64(c + FC_CA)
+    if ca != 0 and ack >= end {
+        if ca == 1 { write_i64(c + FC_CWND, read_i64(c + FC_SSTH)) }
+        if read_i64(c + FC_SPARE) > 0 {
+            // nothing changed: a start goes on too
+            write_i64(c + FC_SPARE, 0)
+            write_i64(c + FC_SSTH, max(read_i64(c + FC_SSTH), read_i64(c + FC_OLDSSTH)))
+        }
+        write_i64(c + FC_CA, 0)
+        ca = 0
+        let keep = read_i64(c + FC_REOKEEP) - 1
+        if keep >= 0 { write_i64(c + FC_REOKEEP, keep) }
+        if keep == 0 { write_i64(c + FC_REOMULT, 1) }
+    }
+    let found = read_i64(f + FX_LOST) != 0
+    far_losses(f, c, before)
+    if read_i64(c + FC_CA) == 1 {
+        far_reduce(c, new, ack > una and not found)
+    } elif new > 0 and (sack or ack > una) {
+        far_faster(c, new, before, now)
+    }
+
+    if read_i64(c + FC_SHRUNK) != 0 { far_guess(f, c, ack > una) }
+    far_arm(c, now, if fresh { 2 } else { 0 })
+    if ack > una {
+        let have = min(ack, read_i64(c + FC_TXIN))
+        far_used_up(f, c + FC_TX, have, have == read_i64(c + FC_TXIN) and not far_has(c, FAR_PUTTING))
+        if ack > read_i64(c + FC_TXIN) and not far_has(c, FAR_FINACKED) {
+            far_set(c, FAR_FINACKED)
+            write_i64(c + FC_ENDAT, now)
+            far_tell(f, c)
+        }
+        // nothing under way: a large list is not needed any more
+        if read_i64(c + FC_LO) == read_i64(c + FC_HI) and read_i64(c + FC_SEGCAP) > 64 {
+            far_free_bytes(f, read_i64(c + FC_SEGS), read_i64(c + FC_SEGCAP) * FS_SIZE)
+            write_i64(c + FC_SEGS, 0)
+            write_i64(c + FC_SEGCAP, 0)
+        }
+        if far_has(c, FAR_WANTROOM) {
+            if far_free_room(f, c) > 0 {
+                far_unset(c, FAR_WANTROOM)
+                far_tell(f, c)
+            }
+        }
+    }
+    if read_i64(c + FC_GONE) != 0 or far_unsent(c) > 0 { far_wants_out(f, c) }
+    if far_has(c, FAR_CLOSED) { far_ending(f, c, now) }
+}
+
+// Closed by us: is there still something to do?
+@capabilities(ffi)
+fn far_ending(f: i64, c: i64, now: i64) {
+    if read_i64(c + FC_STATE) != FAR_OPEN { return }
+    if read_i64(c + FC_UNA) < read_i64(c + FC_TXIN) + (if far_has(c, FAR_DONE) { 1 } else { 0 }) { return }
+    if far_has(c, FAR_RUDE) {
+        far_set(c, FAR_RSTNOW)
+        far_wants_out(f, c)
+        return
+    }
+    if not far_has(c, FAR_THEYDONE) {
+        if read_i64(c + FC_IDLEAT) > now + 15000 { write_i64(c + FC_IDLEAT, now + 15000) }
+        return
+    }
+    // Both ended. Who ended first stays a moment, for their last packet may
+    // have to be answered again.
+    let rest = max(3000, min(15000, 4 * (read_i64(c + FC_SRTT) / 8 + 500)))
+    let until = read_i64(c + FC_ENDAT) + rest
+    if not far_has(c, FAR_FIRSTEND) or until <= now {
+        // an acknowledgement that is owed goes first
+        if read_i64(c + FC_ACKNOW) == 0 and read_i64(c + FC_POINTN) == 0 {
+            far_release(f, c)
+            return
+        }
+    }
+    far_strip(f, c)
+    far_drain(f, c + FC_RX, -1)
+    let ack = read_i64(c + FC_ACKNOW) | read_i64(c + FC_POINTN)
+    far_no_times(c)
+    write_i64(c + FC_STATE, FAR_RESTING)
+    write_i64(c + FC_IDLEAT, max(until, now + 100))
+    if ack != 0 { far_wants_ack(f, c) }
+}
+
+// --- what came too early ---------------------------------------------------------------------------
+
+// FC_OOO: 32 numbers (where the last packets out of order began), then the
+// ranges as pairs from, to, in order and never touching.
+
+// The range that holds `off`, -1 none.
+@capabilities(ffi)
+fn far_range_at(c: i64, off: i64) -> i64 {
+    let r = read_i64(c + FC_OOO) + 256
+    let mut lo = 0
+    let mut hi = read_i64(c + FC_OOON)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if read_i64(r + mid * 16 + 8) <= off { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < read_i64(c + FC_OOON) {
+        if read_i64(r + lo * 16) <= off { return lo }
+    }
+    return -1
+}
+
+// Notes from .. to. 0: no place for one more, 1: a new one, 2: joined to others.
+@capabilities(ffi)
+fn far_range_add(f: i64, c: i64, from: i64, to: i64) -> i64 {
+    let n = read_i64(c + FC_OOON)
+    let cap = read_i64(c + FC_OOOCAP)
+    if n == cap {
+        if n >= FAR_HOLES { return 0 }
+        let more = if cap == 0 { 16 } else { cap * 4 }
+        let t = far_new_bytes(f, 256 + more * 16)
+        if t == 0 { return 0 }
+        if cap > 0 {
+            let old = read_i64(c + FC_OOO)
+            kryos_mem_copy(t, old, 256 + n * 16)
+            far_free_bytes(f, old, 256 + cap * 16)
+        }
+        write_i64(c + FC_OOO, t)
+        write_i64(c + FC_OOOCAP, more)
+    }
+    let r = read_i64(c + FC_OOO) + 256
+    let mut lo = 0
+    let mut hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if read_i64(r + mid * 16 + 8) < from { lo = mid + 1 } else { hi = mid }
+    }
+    let at = r + lo * 16
+    let mut alone = lo == n
+    if not alone { alone = read_i64(at) > to }
+    if alone {
+        kryos_mem_copy(at + 16, at, (n - lo) * 16)
+        write_i64(at, from)
+        write_i64(at + 8, to)
+        write_i64(c + FC_OOON, n + 1)
+        return 1
+    }
+    if from < read_i64(at) { write_i64(at, from) }
+    let mut end = max(to, read_i64(at + 8))
+    let mut k = lo + 1
+    while k < n {
+        if read_i64(r + k * 16) > end { break }
+        end = max(end, read_i64(r + k * 16 + 8))
+        k = k + 1
+    }
+    write_i64(at + 8, end)
+    if k > lo + 1 {
+        kryos_mem_copy(at + 16, r + k * 16, (n - k) * 16)
+        write_i64(c + FC_OOON, n - (k - lo - 1))
+    }
+    return 2
+}
+
+// Bytes are there up to `to`: does something that came early continue them?
+@capabilities(ffi)
+fn far_range_join(c: i64, to: i64) -> i64 {
+    let n = read_i64(c + FC_OOON)
+    let r = read_i64(c + FC_OOO) + 256
+    let mut end = to
+    let mut k = 0
+    while k < n {
+        if read_i64(r + k * 16) > end { break }
+        end = max(end, read_i64(r + k * 16 + 8))
+        k = k + 1
+    }
+    if k > 0 {
+        kryos_mem_copy(r, r + k * 16, (n - k) * 16)
+        write_i64(c + FC_OOON, n - k)
+        if n == k {
+            write_i64(c + FC_OOOACKS, 0)
+            write_i64(c + FC_TOLD, read_i64(c + FC_SEEN))
+        }
+    }
+    return end
+}
+
+// Writes the SACK option of an acknowledgement and gives its length. First what
+// came twice (RFC 2883), then the newest ranges, each at least once, and one
+// older range in turn: many acknowledgements get lost.
+@capabilities(ffi)
+fn far_sacks_out(c: i64, o: i64) -> i64 {
+    if not far_has(c, FAR_SACK) { return 0 }
+    let mut k = 0
+    let twice = read_i64(c + FC_TWICEN)
+    if twice > 0 {
+        far_block(c, o, 0, read_i64(c + FC_TWICE), read_i64(c + FC_TWICE + 8))
+        kryos_mem_copy(c + FC_TWICE, c + FC_TWICE + 16, 48)
+        write_i64(c + FC_TWICEN, twice - 1)
+        if twice > 1 { write_i64(c + FC_ACKNOW, 1) }
+        k = 1
+    }
+    let n = read_i64(c + FC_OOON)
+    if n > 0 {
+        let ring = read_i64(c + FC_OOO)
+        let r = ring + 256
+        let seen = read_i64(c + FC_SEEN)
+        let told = max(read_i64(c + FC_TOLD), seen - 32)
+        // where an acknowledgement before this one had to stop
+        let walk = read_i64(c + FC_WALK)
+        let mut i = if walk > told { walk - 1 } else { seen - 1 }
+        let last = max(0, seen - 32)
+        // the ranges that are in this one already
+        let mut a = -1
+        let mut b = -1
+        let mut d = -1
+        while i >= last and k < 4 {
+            // leave a place for an old one when all new ones are told
+            if k == 3 and i < told and n > 3 { break }
+            let at = far_range_at(c, read_i64(ring + (i & 31) * 8))
+            if at >= 0 and at != a and at != b and at != d {
+                far_block(c, o, k, read_i64(r + at * 16), read_i64(r + at * 16 + 8))
+                k = k + 1
+                d = b
+                b = a
+                a = at
+            }
+            i = i - 1
+        }
+        if i >= told {
+            write_i64(c + FC_WALK, i + 1)
+            write_i64(c + FC_ACKNOW, 1)
+        } else {
+            write_i64(c + FC_WALK, 0)
+            write_i64(c + FC_TOLD, seen)
+        }
+        let mut turns = 0
+        while k < 4 and turns < 4 and turns < n {
+            let at = read_i64(c + FC_ROT) % n
+            write_i64(c + FC_ROT, at + 1)
+            if at != a and at != b and at != d {
+                far_block(c, o, k, read_i64(r + at * 16), read_i64(r + at * 16 + 8))
+                k = k + 1
+                d = b
+                b = a
+                a = at
+            }
+            turns = turns + 1
+        }
+    }
+    if k == 0 { return 0 }
+    far_put32(o, 16844032 | (k * 8 + 2))
+    return 4 + k * 8
+}
+
+@capabilities(ffi)
+fn far_block(c: i64, o: i64, k: i64, from: i64, to: i64) {
+    let base = read_i64(c + FC_RBASE)
+    far_put32(o + 4 + k * 8, (base + from) & FAR_M32)
+    far_put32(o + 8 + k * 8, (base + to) & FAR_M32)
+}
+
+// --- receiving -------------------------------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_ack_now(f: i64, c: i64) {
+    write_i64(c + FC_ACKNOW, 1)
+    far_wants_ack(f, c)
+}
+
+// An acknowledgement of exactly what is there now, also when more comes before it goes.
+@capabilities(ffi)
+fn far_point(f: i64, c: i64) {
+    let n = read_i64(c + FC_POINTN)
+    let k = if n < 16 { n } else { 15 }
+    write_i64(c + FC_POINTS + ((read_i64(c + FC_POINT0) + k) & 15) * 8, far_rx_next(c))
+    write_i64(c + FC_POINTN, k + 1)
+    write_i64(c + FC_COUNTED, 0)
+    write_i64(c + FC_ACKAT, FAR_NEVER)
+    far_wants_ack(f, c)
+}
+
+// Something that should not be answered every time (RFC 5961, 7).
+@capabilities(ffi)
+fn far_answer(f: i64, c: i64, now: i64, gap: i64) {
+    if now - read_i64(c + FC_CHALAT) < gap { return }
+    write_i64(c + FC_CHALAT, now)
+    far_ack_now(f, c)
+}
+
+// They sent from .. to although it is here.
+@capabilities(ffi)
+fn far_twice_here(f: i64, c: i64, from: i64, to: i64) {
+    let n = read_i64(c + FC_TWICEN)
+    if from < to and far_has(c, FAR_SACK) {
+        if n < 4 {
+            write_i64(c + FC_TWICE + n * 16, from)
+            write_i64(c + FC_TWICE + n * 16 + 8, to)
+            write_i64(c + FC_TWICEN, n + 1)
+        }
+    }
+    far_ack_now(f, c)
+}
+
+@capabilities(ffi)
+fn far_store(f: i64, c: i64, off: i64, p: i64, n: i64) -> bool {
+    let mut done = 0
+    while done < n {
+        let at = far_place(f, c + FC_RX, off + done)
+        if at == 0 { return false }
+        let k = min(n - done, FAR_PIECE - ((off + done) & (FAR_PIECE - 1)))
+        kryos_mem_copy(at, p + done, k)
+        done = done + k
+    }
+    return true
+}
+
+// No memory for the bytes that are missing while later ones take it: the last
+// ranges are given up. The sender keeps what is only confirmed in SACK blocks.
+@capabilities(ffi)
+fn far_give_way(f: i64, c: i64) -> bool {
+    let n = read_i64(c + FC_OOON)
+    if n == 0 { return false }
+    let r = read_i64(c + FC_OOO) + 256
+    let from = read_i64(r + n * 16 - 16)
+    let to = read_i64(r + n * 16 - 8)
+    // the range goes, or its last piece
+    let k = (to - 1) >> 15
+    let cut = max(from, k << 15)
+    if cut == from { write_i64(c + FC_OOON, n - 1) } else { write_i64(r + n * 16 - 8, cut) }
+    let mut keep = read_i64(c + FC_RXNXT)
+    if read_i64(c + FC_OOON) > 0 { keep = read_i64(r + read_i64(c + FC_OOON) * 16 - 8) }
+    if keep <= (k << 15) { far_piece_out(f, c + FC_RX, k) }
+    return true
+}
+
+// The bytes of a packet: so is where they belong, fin that their end follows.
+@capabilities(ffi)
+fn far_text(f: i64, c: i64, so0: i64, p0: i64, n0: i64, fin0: i64, now: i64) {
+    let rx = read_i64(c + FC_RXNXT)
+    if far_has(c, FAR_THEYDONE) { return }
+    let mut so = so0
+    let mut p = p0
+    let mut n = n0
+    let mut fin = fin0
+    if n > read_i64(c + FC_RMSS) { write_i64(c + FC_RMSS, n) }
+    if so < rx {
+        let old = min(rx - so, n)
+        so = so + old
+        p = p + old
+        n = n - old
+    }
+    let edge = read_i64(c + FC_EDGE)
+    if so + n > edge {
+        n = max(0, edge - so)
+        fin = 0
+    }
+    let end = read_i64(c + FC_FINAT)
+    if end >= 0 and so + n + fin > end {
+        // nothing comes after their end
+        if so > end { return }
+        fin = if so + n >= end { 1 } else { 0 }
+        n = min(n, end - so)
+    }
+    if n == 0 and fin == 0 { return }
+    let gap = now - read_i64(c + FC_RXAT)
+    write_i64(c + FC_RXAT, now)
+    if gap > 1000 { write_i64(c + FC_QUICK, 16) }
+
+    if far_has(c, FAR_CLOSED) {
+        // Nobody reads it. Until ours is through it is only counted.
+        if n > 0 { far_set(c, FAR_RUDE) }
+        if so == rx {
+            write_i64(c + FC_RXNXT, rx + n)
+            if fin == 1 { far_set(c, FAR_THEYDONE) }
+            far_ack_now(f, c)
+        }
+        far_ending(f, c, now)
+        return
+    }
+
+    if fin == 1 and end < 0 {
+        // Bytes beyond an end cannot be: then it is not the end.
+        let k = read_i64(c + FC_OOON)
+        let mut last = 0
+        if k > 0 { last = read_i64(read_i64(c + FC_OOO) + 256 + k * 16 - 8) }
+        if last <= so + n { write_i64(c + FC_FINAT, so + n) }
+    }
+    if so > rx {
+        far_early(f, c, so, p, n, now)
+        return
+    }
+
+    let mut to = rx + n
+    let mut mended = false
+    if n > 0 {
+        while not far_store(f, c, rx, p, n) {
+            if not far_give_way(f, c) {
+                far_add(f + FX_COUNT + 40, 1)
+                return
+            }
+        }
+        if read_i64(c + FC_OOON) > 0 {
+            to = far_range_join(c, to)
+            mended = true
+        }
+        write_i64(c + FC_RXNXT, to)
+        write_i64(c + FC_WUPAT, FAR_NEVER)
+        if not far_has(c, FAR_TAKING) { far_tell(f, c) }
+    }
+    if to == read_i64(c + FC_FINAT) {
+        far_set(c, FAR_THEYDONE)
+        far_tell(f, c)
+        far_point(f, c)
+        return
+    }
+    let counted = read_i64(c + FC_COUNTED) + 1
+    write_i64(c + FC_COUNTED, counted)
+    let quick = read_i64(c + FC_QUICK)
+    if quick > 0 { write_i64(c + FC_QUICK, quick - 1) }
+    if mended or quick > 0 or counted >= read_i64(c + FC_EVERY) or read_i64(c + FC_OOON) > 0 {
+        far_point(f, c)
+    } elif read_i64(c + FC_ACKAT) == FAR_NEVER {
+        write_i64(c + FC_ACKAT, now + FAR_ACK_WAIT)
+    }
+}
+
+// Bytes behind a hole.
+@capabilities(ffi)
+fn far_early(f: i64, c: i64, so: i64, p: i64, n: i64, now: i64) {
+    if n == 0 {
+        far_ack_now(f, c)
+        return
+    }
+    if read_i64(c + FC_OOON) > 0 {
+        let at = far_range_at(c, so)
+        if at >= 0 {
+            if so + n <= read_i64(read_i64(c + FC_OOO) + 256 + at * 16 + 8) {
+                far_twice_here(f, c, so, so + n)
+                return
+            }
+        }
+    }
+    if not far_store(f, c, so, p, n) {
+        far_add(f + FX_COUNT + 40, 1)
+        return
+    }
+    let how = far_range_add(f, c, so, so + n)
+    if how == 0 { return }
+    let seen = read_i64(c + FC_SEEN)
+    write_i64(read_i64(c + FC_OOO) + (seen & 31) * 8, so)
+    write_i64(c + FC_SEEN, seen + 1)
+    write_i64(c + FC_WALK, 0)
+    if not far_has(c, FAR_SACK) {
+        // they count the repeats
+        write_i64(c + FC_DUPN, min(read_i64(c + FC_DUPN) + 1, 64))
+        far_ack_now(f, c)
+        return
+    }
+    // The first ones at once, then every second or so: a fast sender has
+    // thousands under way until the missing one comes.
+    let acks = read_i64(c + FC_OOOACKS) + 1
+    write_i64(c + FC_OOOACKS, acks)
+    if acks <= 8 or how == 1 or seen + 1 - read_i64(c + FC_TOLD) >= read_i64(c + FC_EVERY) {
+        far_ack_now(f, c)
+    } elif read_i64(c + FC_ACKAT) > now + 5 {
+        write_i64(c + FC_ACKAT, now + 5)
+    }
+}
+
+// --- a TCP packet ------------------------------------------------------------------------------------
+
+// Both SYNs are through: it is open.
+@capabilities(ffi)
+fn far_opened(f: i64, c: i64, now: i64) {
+    let mss = read_i64(c + FC_MSS)
+    write_i64(c + FC_STATE, FAR_OPEN)
+    write_i64(c + FC_UNA, 0)
+    write_i64(c + FC_LOSSKIND, FAR_W_NONE)
+    write_i64(c + FC_LOSSAT, FAR_NEVER)
+    // RFC 6928; carefully when the SYN was lost again and again
+    write_i64(c + FC_CWND, if read_i64(c + FC_BACK) > 1 { 2 * mss } else { min(10 * mss, max(2 * mss, 14600)) })
+    if read_i64(c + FC_BACK) == 0 {
+        let took = max(1, now - read_i64(c + FC_SENTAT))
+        far_rtt(c, took)
+        far_learn(f, took)
+    } else {
+        // which of the calls they answer is not known
+        let most = now - read_i64(c + FC_BEGAN)
+        write_i64(c + FC_HANDMS, most)
+        write_i64(c + FC_RTO, max(1000, min(3000, 2 * most)))
+    }
+    write_i64(c + FC_BACK, 0)
+    write_i64(c + FC_HEARDAT, now)
+    write_i64(c + FC_HEARDTX, now)
+    write_i64(c + FC_IDLEAT, now + (if far_has(c, FAR_CLOSED) { 30000 } else { FAR_QUIET }))
+    write_i64(c + FC_MEASAT, now)
+    write_i64(c + FC_SMALL, 0)
+    far_tell(f, c)
+    far_wants_out(f, c)
+}
+
+// What the SYN of the other side says about it.
+@capabilities(ffi)
+fn far_options(f: i64, c: i64, t: i64, doff: i64) {
+    let mut mss = 536
+    let mut shift = -1
+    let mut sack = false
+    let mut i = 20
+    while i < doff {
+        let kind = far_get8(t + i)
+        if kind == 0 { break }
+        if kind == 1 {
+            i = i + 1
+            continue
+        }
+        if i + 1 >= doff { break }
+        let len = far_get8(t + i + 1)
+        if len < 2 or i + len > doff { break }
+        if kind == 2 and len == 4 { mss = far_get16(t + i + 2) }
+        if kind == 3 and len == 3 { shift = min(far_get8(t + i + 2), 14) }
+        if kind == 4 and len == 2 { sack = true }
+        i = i + len
+    }
+    write_i64(c + FC_MSS, min(read_i64(c + FC_MSS), max(mss, 88)))
+    if sack { far_set(c, FAR_SACK) }
+    if shift >= 0 {
+        write_i64(c + FC_SSHIFT, shift)
+        write_i64(c + FC_RSHIFT, 8)
+    } else {
+        write_i64(c + FC_LIMIT, 65535)
+    }
+}
+
+// They answered something else than our call: we said so, and do not wait for the
+// clock to call again. Mostly it is an old connection between the same ports, and
+// some remember it for minutes whatever we say (RFC 1337): so from another port.
+// With a SYN of their own it is somebody who looks whether we are real before he
+// lets us through: he waits for the same call, right behind what we said.
+@capabilities(ffi, crypto)
+fn far_stray(f: i64, c: i64, syn: bool, now: i64) {
+    if read_i64(c + FC_STRAY) >= FAR_STRAYS { return }
+    far_add(c + FC_STRAY, 1)
+    if syn {
+        write_i64(c + FC_LOSSAT, now + 2)
+        return
+    }
+    far_port_back(f, c)
+    let ours = far_call_port(f)
+    write_i64(c + FC_LPORT, ours)
+    write_i16(read_i64(f + FX_PORTS) + ours * 2, far_number(f, c))
+    far_put16(c + FC_HEAD + (if read_i64(c + FC_FAM) == 4 { 20 } else { 40 }), ours)
+    kryos_random_bytes(f + FX_TMP, 8)
+    write_i64(c + FC_SBASE, read_i64(f + FX_TMP) & FAR_M32)
+    write_i64(c + FC_BACK, 0)
+    far_set(c, FAR_SYNNOW)
+    far_wants_out(f, c)
+}
+
+@capabilities(ffi, crypto)
+fn far_calling(f: i64, c: i64, t: i64, n: i64, doff: i64, now: i64) {
+    let fl = far_get8(t + 13)
+    let seq = far_get32(t + 4)
+    if (fl & FAR_ACK) != 0 and far_get32(t + 8) != read_i64(c + FC_SBASE) {
+        if (fl & FAR_RST) != 0 { return }
+        far_refuse(f, read_i64(c + FC_FAM), c + FC_RADDR, t, n)
+        far_stray(f, c, (fl & FAR_SYN) != 0, now)
+        return
+    }
+    if (fl & FAR_RST) != 0 {
+        if (fl & FAR_ACK) != 0 { far_break(f, c, 1) }
+        return
+    }
+    if (fl & FAR_SYN) == 0 { return }
+    write_i64(c + FC_RBASE, (seq + 1) & FAR_M32)
+    write_i64(c + FC_WND, far_get16(t + 14))
+    write_i64(c + FC_WNDMAX, far_get16(t + 14))
+    write_i64(c + FC_WL1, -1)
+    // as if nobody had called before
+    write_i64(c + FC_MSS, far_path(f, c + FC_RADDR) - far_heads(c))
+    write_i64(c + FC_SSHIFT, 0)
+    write_i64(c + FC_RSHIFT, 0)
+    write_i64(c + FC_LIMIT, FAR_WIN1)
+    far_unset(c, FAR_SACK)
+    far_options(f, c, t, doff)
+    far_unset(c, FAR_SYNNOW)
+    if (fl & FAR_ACK) == 0 {
+        // they call us at the same moment
+        write_i64(c + FC_STATE, FAR_CROSSED)
+        write_i64(c + FC_CROSSAT, read_i64(c + FC_BACK))
+        far_set(c, FAR_SYNNOW)
+        far_wants_out(f, c)
+        return
+    }
+    far_opened(f, c, now)
+    far_ack_now(f, c)
+    if n > doff or (fl & FAR_FIN) != 0 { far_text(f, c, 0, t + doff, n - doff, fl & FAR_FIN, now) }
+}
+
+// A packet for connection c, its checksum is right.
+@capabilities(ffi, crypto)
+fn far_segment(f: i64, c: i64, t: i64, n: i64, doff: i64, now: i64) {
+    let state = read_i64(c + FC_STATE)
+    if state == FAR_CALLING {
+        far_calling(f, c, t, n, doff, now)
+        return
+    }
+    let fl = far_get8(t + 13)
+    if state == FAR_CROSSED {
+        // A SYN proves nothing: whoever knows our number is the right one.
+        if (fl & FAR_ACK) == 0 or far_get32(t + 8) != read_i64(c + FC_SBASE) { return }
+        if (fl & (FAR_SYN | FAR_RST)) != 0 {
+            far_calling(f, c, t, n, doff, now)
+            return
+        }
+    }
+    let syn = (fl & FAR_SYN) != 0
+    let bytes = if syn { 0 } else { n - doff }
+    let fin = if syn { 0 } else { fl & FAR_FIN }
+    let next = far_rx_next(c)
+    let base = read_i64(c + FC_RBASE)
+    let so = next + far_ahead(far_get32(t + 4), (base + next) & FAR_M32)
+    let edge = max(read_i64(c + FC_EDGE), next)
+    if state == FAR_CROSSED and (so < next or so > edge) {
+        // the SYN that we have was not theirs: our own call goes on
+        write_i64(c + FC_STATE, FAR_CALLING)
+        return
+    }
+    if state == FAR_RESTING {
+        // their last packet again: our answer got lost
+        if (fl & FAR_RST) == 0 and bytes + fin > 0 { far_answer(f, c, now, 200) }
+        return
+    }
+
+    if (fl & FAR_RST) != 0 {
+        // Both ends are through: whoever is gone already cannot take it back.
+        if far_has(c, FAR_THEYDONE) and far_has(c, FAR_FINACKED) { return }
+        // Only at the exact place (RFC 5961); also right behind what came early.
+        let mut exact = so == next
+        let early = read_i64(c + FC_OOON)
+        if early > 0 and not exact { exact = so == read_i64(read_i64(c + FC_OOO) + 256 + early * 16 - 8) }
+        if exact { far_break(f, c, 4) } elif so > next and so <= edge { far_answer(f, c, now, 500) }
+        return
+    }
+    if syn {
+        if state == FAR_OPEN { far_answer(f, c, now, 500) }
+        return
+    }
+    if (fl & FAR_ACK) == 0 { return }
+
+    // where the acknowledgement points to in our stream
+    let una = read_i64(c + FC_UNA)
+    let ack = una + far_ahead(far_get32(t + 8), far_seq(c, una))
+    // not what was never sent, nor what is older than any packet can be (RFC 5961)
+    let least = max(0, una - min(read_i64(c + FC_WNDMAX), 2 * FAR_OUT))
+    if ack > read_i64(c + FC_TOP) or ack < least {
+        far_answer(f, c, now, 500)
+        return
+    }
+    if state == FAR_CROSSED {
+        far_opened(f, c, now)
+        far_ack_now(f, c)
+    }
+
+    let mut use_text = bytes + fin > 0
+    if so + bytes + fin <= next and use_text {
+        // all of it is here already
+        far_twice_here(f, c, so, so + bytes)
+        use_text = false
+    } elif so > edge {
+        far_answer(f, c, now, 500)
+        return
+    } elif so == edge and bytes > 0 {
+        // the window is closed: they ask whether it still is
+        far_answer(f, c, now, 50)
+        use_text = false
+    } elif so < next and not use_text {
+        // a sign of life is asked for with a number that we have already
+        if so == next - 1 { far_answer(f, c, now, 50) }
+    }
+
+    write_i64(c + FC_HEARDAT, now)
+    write_i64(c + FC_IDLEN, 0)
+    let mut blocks = 0
+    let mut count = 0
+    if doff > 20 {
+        let mut i = 20
+        while i + 1 < doff {
+            let kind = far_get8(t + i)
+            if kind == 0 { break }
+            if kind == 1 {
+                i = i + 1
+                continue
+            }
+            let len = far_get8(t + i + 1)
+            if len < 2 or i + len > doff { break }
+            if kind == 5 {
+                blocks = t + i + 2
+                count = (len - 2) / 8
+            }
+            i = i + len
+        }
+    }
+    let window = far_get16(t + 14) << read_i64(c + FC_SSHIFT)
+    far_ack(f, c, ack, so, window, bytes + fin == 0, blocks, count, now)
+    if use_text and read_i64(c + FC_STATE) == FAR_OPEN { far_text(f, c, so, t + doff, bytes, fin, now) }
+}
+
+// fam, src: who sent it, as in the packet. t, n: the TCP part.
+@capabilities(ffi, crypto)
+fn far_tcp_in(f: i64, fam: i64, src: i64, t: i64, n: i64, now: i64) {
+    if n < 20 { return }
+    let doff = (far_get8(t + 12) >> 4) * 4
+    if doff < 20 or doff > n { return }
+    let i = read_i16(read_i64(f + FX_PORTS) + far_get16(t + 2) * 2) & 65535
+    if i != 0 {
+        let c = far_at(f, i)
+        if read_i64(c + FC_RPORT) == far_get16(t) and read_i64(c + FC_FAM) == fam {
+            let r = c + FC_RADDR
+            let mut same = false
+            if fam == 4 { same = read_i32(r + 12) == read_i32(src) } else { same = far_same(r, src) }
+            if same {
+                if kryos_inet_sum(t, n, read_i64(c + FC_SUM) + n) != 65535 { return }
+                far_segment(f, c, t, n, doff, now)
+                far_when(f, c)
+                return
+            }
+        }
+    }
+    // nobody's
+    let ours = read_i64(f + (if fam == 4 { FX_SUM4 } else { FX_SUM6 }))
+    let sum = kryos_inet_sum(src, if fam == 4 { 4 } else { 16 }, ours + 6 + n)
+    if kryos_inet_sum(t, n, sum) != 65535 { return }
+    far_address(f + FX_TMP, fam, src)
+    far_refuse(f, fam, f + FX_TMP, t, n)
+}
+
+// Answers a packet that belongs to no connection, so that the other side drops
+// its half. At most 50 a second.
+@capabilities(ffi)
+fn far_refuse(f: i64, fam: i64, a: i64, t: i64, n: i64) {
+    let fl = far_get8(t + 13)
+    if (fl & FAR_RST) != 0 or far_family(a) != fam { return }
+    let now = read_i64(f + FX_NOW)
+    let gain = (now - read_i64(f + FX_REFUSEAT)) / 20
+    if gain > 0 {
+        write_i64(f + FX_REFUSEAT, now)
+        write_i64(f + FX_REFUSE, min(50, read_i64(f + FX_REFUSE) + gain))
+    }
+    if read_i64(f + FX_REFUSE) < 1 or read_i64(f + FX_MADEN) > 256 { return }
+    far_add(f + FX_REFUSE, -1)
+    let h = if fam == 4 { 20 } else { 40 }
+    let p = far_made(f, h + 20)
+    if p == 0 { return }
+    let r = p + h
+    far_put16(r, far_get16(t + 2))
+    far_put16(r + 2, far_get16(t))
+    let mut flags = FAR_RST
+    if (fl & FAR_ACK) != 0 {
+        write_i32(r + 4, read_i32(t + 8))
+    } else {
+        let size = n - (far_get8(t + 12) >> 4) * 4 + (fl & 1) + ((fl >> 1) & 1)
+        far_put32(r + 8, (far_get32(t + 4) + size) & FAR_M32)
+        flags = FAR_RST | FAR_ACK
+    }
+    far_put16(r + 12, 20480 | flags)
+    let sum = far_ip(f, p, fam, 6, a, 20)
+    far_put16(r + 16, kryos_inet_sum(r, 20, sum + 26) ^ 65535)
+}
+
+// An IP header without a connection, from us to a. Returns the sum of the addresses.
+@capabilities(ffi)
+fn far_ip(f: i64, p: i64, fam: i64, proto: i64, a: i64, n: i64) -> i64 {
+    if fam == 4 {
+        let id = (read_i64(f + FX_IPID) + 1) & 65535
+        write_i64(f + FX_IPID, id)
+        far_put16(p, 17664)
+        far_put16(p + 2, 20 + n)
+        far_put16(p + 4, id)
+        far_put16(p + 6, 0)
+        far_put16(p + 8, 32768 | proto)
+        far_put16(p + 10, 0)
+        write_i32(p + 12, read_i32(f + FX_V4 + 12))
+        write_i32(p + 16, read_i32(a + 12))
+        far_put16(p + 10, kryos_inet_sum(p, 20, 0) ^ 65535)
+        return kryos_inet_sum(p + 12, 8, 0)
+    }
+    far_put32(p, 1610612736)
+    far_put16(p + 4, n)
+    far_put16(p + 6, (proto << 8) | 128)
+    kryos_mem_copy(p + 8, f + FX_V6, 16)
+    kryos_mem_copy(p + 24, a, 16)
+    return kryos_inet_sum(p + 8, 32, 0)
+}
+
+// --- packets that are ready ------------------------------------------------------------------------------
+
+// A packet of n bytes for the queue, zeroed: write it before the next call.
+// Each: the next one, its length, the packet.
+@capabilities(ffi)
+fn far_made(f: i64, n: i64) -> i64 {
+    let b = far_new_bytes(f, 16 + n)
+    if b == 0 { return 0 }
+    write_i64(b + 8, n)
+    let last = read_i64(f + FX_MADET)
+    if last == 0 { write_i64(f + FX_MADE, b) } else { write_i64(last, b) }
+    write_i64(f + FX_MADET, b)
+    far_add(f + FX_MADEN, 1)
+    far_add(f + FX_MADEB, n)
+    return b + 16
+}
+
+@capabilities(ffi)
+fn far_made_drop(f: i64) {
+    let b = read_i64(f + FX_MADE)
+    let n = read_i64(b + 8)
+    let next = read_i64(b)
+    write_i64(f + FX_MADE, next)
+    if next == 0 { write_i64(f + FX_MADET, 0) }
+    far_add(f + FX_MADEN, -1)
+    far_add(f + FX_MADEB, 0 - n)
+    far_free_bytes(f, b, 16 + n)
+}
+
+@capabilities(ffi)
+fn far_made_out(f: i64, out: i64) -> i64 {
+    let b = read_i64(f + FX_MADE)
+    if b == 0 { return 0 }
+    let n = read_i64(b + 8)
+    kryos_mem_copy(out, b + 16, n)
+    far_made_drop(f)
+    return n
+}
+
+// --- out -------------------------------------------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_output(f: i64, out: i64, now0: i64) -> i64 {
+    far_clock(f, now0)
+    let now = read_i64(f + FX_NOW)
+    while far_soonest(f) <= now {
+        let c = far_at(f, (read_i64(read_i64(f + FX_HEAP)) & 4095) + 1)
+        far_tick(f, c, now)
+        far_when(f, c)
+    }
+    if read_i64(f + FX_SHORT) != 0 and read_i64(f + FX_SHORTAT) <= now { far_shortage(f, now) }
+
+    // acknowledgements first: the other side waits for them
+    loop {
+        let i = far_next(f + FX_AQ)
+        if i == 0 { break }
+        let c = far_at(f, i)
+        far_unset(c, FAR_INAQ)
+        let state = read_i64(c + FC_STATE)
+        if state != FAR_OPEN and state != FAR_RESTING { continue }
+        let points = read_i64(c + FC_POINTN)
+        if points == 0 and read_i64(c + FC_ACKNOW) == 0 { continue }
+        let mut n = 0
+        if points < 2 and state == FAR_OPEN and (read_i64(c + FC_OOON) | read_i64(c + FC_TWICEN) | read_i64(c + FC_DUPN)) == 0 {
+            // data that goes now says it too
+            n = far_send(f, c, out, now)
+            if n > 0 { far_wants_out(f, c) }
+        }
+        if n == 0 { n = far_ack_out(f, c, out) }
+        if read_i64(c + FC_POINTN) > 0 or read_i64(c + FC_ACKNOW) != 0 { far_wants_ack(f, c) }
+        if read_i64(c + FC_STATE) == FAR_OPEN and far_has(c, FAR_CLOSED) { far_ending(f, c, now) }
+        far_when(f, c)
+        return n
+    }
+
+    // then what is ready and the data of the connections, in turn
+    let mut tries = 0
+    while tries < 2 {
+        let turn = 1 - read_i64(f + FX_TURN)
+        write_i64(f + FX_TURN, turn)
+        if turn == 0 {
+            let n = far_made_out(f, out)
+            if n > 0 { return n }
+        } else {
+            loop {
+                let i = far_next(f + FX_SQ)
+                if i == 0 { break }
+                let c = far_at(f, i)
+                far_unset(c, FAR_INSQ)
+                let n = far_send(f, c, out, now)
+                if n > 0 and read_i64(c + FC_STATE) != FAR_FREE { far_wants_out(f, c) }
+                far_when(f, c)
+                if n > 0 { return n }
+            }
+        }
+        tries = tries + 1
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn far_due(f: i64, now: i64) -> i64 {
+    if read_i64(f + FX_MADE) != 0 { return 0 }
+    if read_i64(f + FX_AQ + 8) != read_i64(f + FX_AQ + 16) or read_i64(f + FX_SQ + 8) != read_i64(f + FX_SQ + 16) { return 0 }
+    let mut at = far_soonest(f)
+    if read_i64(f + FX_SHORT) != 0 { at = min(at, read_i64(f + FX_SHORTAT)) }
+    return max(0, min(1000, at - max(now, read_i64(f + FX_NOW))))
+}
+
+@capabilities(ffi)
+fn far_changed(f: i64) -> i64 {
+    loop {
+        let i = far_next(f + FX_CQ)
+        if i == 0 { return 0 }
+        if i > 0 {
+            let c = far_at(f, i)
+            far_unset(c, FAR_INCQ)
+            let id = read_i64(c + FC_ID)
+            if id != 0 and not far_has(c, FAR_CLOSED) { return id }
+        } else {
+            let u = read_i64(f + FX_FLOWS) + (0 - i - 1) * FU_SIZE
+            write_i64(u + FU_FLAGS, 0)
+            let id = read_i64(u + FU_ID)
+            if id != 0 { return 0 - id }
+        }
+    }
+    return 0
+}
+
+// --- what the caller does with a connection -----------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_conn(f: i64, id: i64) -> i64 {
+    let n = id & 4095
+    if n < 1 or n > FAR_CONNS { return 0 }
+    let c = far_at(f, n)
+    if read_i64(c + FC_ID) != id or far_has(c, FAR_CLOSED) { return 0 }
+    return c
+}
+
+@capabilities(ffi)
+fn far_state(f: i64, id: i64) -> i64 {
+    let c = far_conn(f, id)
+    if c == 0 { return 5 }
+    let state = read_i64(c + FC_STATE)
+    if state == FAR_CALLING or state == FAR_CROSSED { return 1 }
+    if state != FAR_OPEN { return 5 }
+    let fl = read_i64(c + FC_FLAGS)
+    if (fl & FAR_THEYDONE) == 0 { return 2 }
+    if (fl & FAR_FINACKED) != 0 and (fl & FAR_TAKING) == 0 and read_i64(c + FC_RXOUT) == read_i64(c + FC_RXNXT) { return 4 }
+    return 3
+}
+
+@capabilities(ffi)
+fn far_why(f: i64, id: i64) -> i64 {
+    let c = far_conn(f, id)
+    return if c == 0 { 0 } else { read_i64(c + FC_WHY) }
+}
+
+// How many bytes more may wait for sending: twice what is on its way, so that
+// an acknowledgement always finds something to send.
+@capabilities(ffi)
+fn far_free_room(f: i64, c: i64) -> i64 {
+    let most = min(FAR_OUT, max(262144, 2 * read_i64(c + FC_CWND) + 65536))
+    let txin = read_i64(c + FC_TXIN)
+    let have = txin - max(0, min(read_i64(c + FC_UNA), txin))
+    let n = most - have
+    let piece = FAR_PIECE - (txin & (FAR_PIECE - 1))
+    if n < min(piece, 8192) { return 0 }
+    return min(n, piece)
+}
+
+@capabilities(ffi)
+fn far_room(f: i64, id: i64, at: i64) -> i64 {
+    let c = far_conn(f, id)
+    if c == 0 { return 0 }
+    let state = read_i64(c + FC_STATE)
+    if state == FAR_BROKEN or state == FAR_FREE or far_has(c, FAR_DONE) { return 0 }
+    let txin = read_i64(c + FC_TXIN)
+    let mut n = read_i64(c + FC_TXPLACE)
+    if not far_has(c, FAR_PUTTING) {
+        n = far_free_room(f, c)
+        if n == 0 {
+            far_set(c, FAR_WANTROOM)
+            return 0
+        }
+    }
+    let p = far_place(f, c + FC_TX, txin)
+    if p == 0 {
+        // no memory: looked at again soon
+        far_set(c, FAR_WANTROOM)
+        if read_i64(f + FX_SHORT) == 0 { write_i64(f + FX_SHORTAT, read_i64(f + FX_NOW) + 50) }
+        write_i64(f + FX_SHORT, 1)
+        return 0
+    }
+    far_set(c, FAR_PUTTING)
+    write_i64(c + FC_TXPLACE, n)
+    write_i64(at, p)
+    return n
+}
+
+// Memory was short: who waits for room is told when there is some.
+@capabilities(ffi)
+fn far_shortage(f: i64, now: i64) {
+    if far_spare(f) < 16 * FAR_PIECE {
+        write_i64(f + FX_SHORTAT, now + 50)
+        return
+    }
+    write_i64(f + FX_SHORT, 0)
+    let mut i = 1
+    while i <= read_i64(f + FX_FRESH) {
+        let c = far_at(f, i)
+        if read_i64(c + FC_STATE) != FAR_FREE and far_has(c, FAR_WANTROOM) {
+            if far_free_room(f, c) > 0 {
+                far_unset(c, FAR_WANTROOM)
+                far_tell(f, c)
+            }
+        }
+        i = i + 1
+    }
+}
+
+@capabilities(ffi)
+fn far_put(f: i64, id: i64, n: i64, now: i64) {
+    far_clock(f, now)
+    let c = far_conn(f, id)
+    if c == 0 { return }
+    if not far_has(c, FAR_PUTTING) { return }
+    far_unset(c, FAR_PUTTING)
+    let state = read_i64(c + FC_STATE)
+    if state == FAR_BROKEN {
+        far_drain(f, c + FC_TX, -1)
+        return
+    }
+    let more = max(0, min(n, read_i64(c + FC_TXPLACE)))
+    let txin = read_i64(c + FC_TXIN)
+    if more == 0 or far_has(c, FAR_DONE) {
+        if read_i64(c + FC_UNA) == txin { far_used_up(f, c + FC_TX, txin, true) }
+        return
+    }
+    write_i64(c + FC_TXIN, txin + more)
+    if state == FAR_OPEN {
+        far_wants_out(f, c)
+        far_when(f, c)
+    }
+}
+
+@capabilities(ffi)
+fn far_finish(f: i64, id: i64, now: i64) {
+    far_clock(f, now)
+    let c = far_conn(f, id)
+    if c == 0 { return }
+    if read_i64(c + FC_STATE) == FAR_BROKEN or far_has(c, FAR_DONE) { return }
+    far_set(c, FAR_DONE)
+    if read_i64(c + FC_STATE) == FAR_OPEN {
+        far_wants_out(f, c)
+        far_when(f, c)
+    }
+}
+
+@capabilities(ffi)
+fn far_ready(f: i64, id: i64, at: i64) -> i64 {
+    let c = far_conn(f, id)
+    if c == 0 { return 0 }
+    let out = read_i64(c + FC_RXOUT)
+    let have = read_i64(c + FC_RXNXT) - out
+    if have <= 0 { return 0 }
+    let n = min(have, FAR_PIECE - (out & (FAR_PIECE - 1)))
+    write_i64(at, far_look(c + FC_RX, out))
+    write_i64(c + FC_RXPLACE, n)
+    far_set(c, FAR_TAKING)
+    return n
+}
+
+@capabilities(ffi)
+fn far_take(f: i64, id: i64, n: i64, now0: i64) {
+    far_clock(f, now0)
+    let c = far_conn(f, id)
+    if c == 0 { return }
+    if not far_has(c, FAR_TAKING) { return }
+    far_unset(c, FAR_TAKING)
+    let now = read_i64(f + FX_NOW)
+    let used = max(0, min(n, read_i64(c + FC_RXPLACE)))
+    let out = read_i64(c + FC_RXOUT) + used
+    let have = read_i64(c + FC_RXNXT)
+    write_i64(c + FC_RXOUT, out)
+    far_used_up(f, c + FC_RX, out, out == have and read_i64(c + FC_OOON) == 0)
+    if out < have { far_tell(f, c) }
+    if read_i64(c + FC_STATE) != FAR_OPEN { return }
+    if far_has(c, FAR_THEYDONE) {
+        if out == have and far_has(c, FAR_FINACKED) { far_tell(f, c) }
+        return
+    }
+    far_measure(f, c, now)
+    // More room is only worth a packet of its own when they may be waiting for it.
+    let left = read_i64(c + FC_EDGE) - have
+    let more = far_edge(f, c) - read_i64(c + FC_EDGE)
+    if more > 0 and left * 2 < read_i64(c + FC_LIMIT) {
+        if left < read_i64(c + FC_RMSS) {
+            write_i64(c + FC_UPDATES, 0)
+            write_i64(c + FC_WUPAT, now + far_rto_now(c))
+        }
+        far_ack_now(f, c)
+    }
+    far_when(f, c)
+}
+
+// How much was taken in a round trip? The window is several times that: twice
+// for a sender that doubles, and as much again for what gets lost on the way.
+@capabilities(ffi)
+fn far_measure(f: i64, c: i64, now: i64) {
+    let took = now - read_i64(c + FC_MEASAT)
+    let known = read_i64(c + FC_RTTMIN)
+    let trip = max(10, if known == FAR_NEVER { min(3000, read_i64(c + FC_HANDMS)) } else { known })
+    if took < trip { return }
+    let out = read_i64(c + FC_RXOUT)
+    let bytes = out - read_i64(c + FC_MEASOUT)
+    let was = read_i64(c + FC_MEASWAS)
+    let round = bytes * trip / took
+    let grows = round > was + was / 4
+    write_i64(c + FC_MEASAT, now)
+    write_i64(c + FC_MEASOUT, out)
+    write_i64(c + FC_MEASWAS, round)
+    if read_i64(c + FC_RSHIFT) > 0 {
+        let want = min(FAR_WIN, round * (if grows { 8 } else { 4 }))
+        if want > read_i64(c + FC_LIMIT) { write_i64(c + FC_LIMIT, want) }
+    }
+    // Every second segment is acknowledged, at high speed fewer: each
+    // acknowledgement costs as much of the way up as 100 bytes.
+    let segments = bytes / read_i64(c + FC_RMSS) / took
+    write_i64(c + FC_EVERY, if grows { 2 } else { max(2, min(8, segments)) })
+}
+
+@capabilities(ffi)
+fn far_close(f: i64, id: i64, now: i64) {
+    far_clock(f, now)
+    let c = far_conn(f, id)
+    if c == 0 { return }
+    let state = read_i64(c + FC_STATE)
+    far_set(c, FAR_CLOSED)
+    if far_has(c, FAR_PUTTING) {
+        far_unset(c, FAR_PUTTING)
+        if state == FAR_OPEN and read_i64(c + FC_UNA) >= read_i64(c + FC_TXIN) { far_used_up(f, c + FC_TX, read_i64(c + FC_TXIN), true) }
+    }
+    far_unset(c, FAR_TAKING)
+    if (state == FAR_CALLING or state == FAR_CROSSED) and read_i64(c + FC_TXIN) > 0 {
+        // it is brought there when they answer
+        if not far_has(c, FAR_DONE) { far_set(c, FAR_RUDE) }
+        return
+    }
+    if state != FAR_OPEN {
+        far_release(f, c)
+        return
+    }
+    let have = read_i64(c + FC_RXNXT)
+    if not far_has(c, FAR_DONE) or have > read_i64(c + FC_RXOUT) or read_i64(c + FC_OOON) > 0 { far_set(c, FAR_RUDE) }
+    far_drain(f, c + FC_RX, -1)
+    far_ooo_free(f, c)
+    write_i64(c + FC_RXOUT, have)
+    write_i64(c + FC_RX + FD_LO, have >> 15)
+    write_i64(c + FC_WUPAT, FAR_NEVER)
+    let t = read_i64(f + FX_NOW)
+    write_i64(c + FC_IDLEAT, t + 30000)
+    write_i64(c + FC_HEARDTX, max(read_i64(c + FC_HEARDTX), t))
+    far_ending(f, c, t)
+    far_when(f, c)
+}
+
+// For tests and the curious. 0: connections, 1: flows, 2: bytes in use, 3: segments
+// sent again, 4: given up, 5: timeouts, 6: losses found, 7: false alarms,
+// 8: packets dropped for want of memory, 9: datagrams dropped.
+@capabilities(ffi)
+fn far_count(f: i64, what: i64) -> i64 {
+    if what == 0 { return read_i64(f + FX_LIVE) }
+    if what == 1 { return read_i64(f + FX_ULIVE) }
+    if what == 2 { return read_i64(f + FX_USED) }
+    if what < 3 or what > 18 { return 0 }
+    return read_i64(f + FX_COUNT + (what - 3) * 8)
+}
+
+// --- UDP -----------------------------------------------------------------------------------------------------
+
+let FAR_PEERS = 256
+// bytes that may wait in one flow, and for the way out
+let FAR_WAITING = 524288
+let FAR_READY = 1048576
+
+@capabilities(ffi, crypto)
+fn far_udp(f: i64) -> i64 {
+    let mut i = 0
+    let flows = read_i64(f + FX_FLOWS)
+    let first = read_i64(f + FX_UFREE)
+    while i < FAR_FLOWS {
+        let k = (first + i) % FAR_FLOWS
+        let u = flows + k * FU_SIZE
+        if read_i64(u + FU_ID) == 0 {
+            let gen = (read_i64(u + FU_GEN) + 1) & 1099511627775
+            let told = read_i64(u + FU_FLAGS)
+            kryos_mem_zero(u, FU_SIZE)
+            write_i64(u + FU_FLAGS, told)
+            write_i64(u + FU_GEN, gen)
+            write_i64(u + FU_ID, (gen << 10) | (k + 1))
+            let port = far_port(f, read_i64(f + FX_UPORTS))
+            write_i64(u + FU_LPORT, port)
+            write_i16(read_i64(f + FX_UPORTS) + port * 2, k + 1)
+            write_i64(f + FX_UFREE, k + 1)
+            far_add(f + FX_ULIVE, 1)
+            return (gen << 10) | (k + 1)
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn far_flow(f: i64, id: i64) -> i64 {
+    let n = id & 1023
+    if n < 1 or n > FAR_FLOWS { return 0 }
+    let u = read_i64(f + FX_FLOWS) + (n - 1) * FU_SIZE
+    return if read_i64(u + FU_ID) == id { u } else { 0 }
+}
+
+// Did this flow send there before? With `note` it counts as sent from now on:
+// each peer 16 bytes of address and the port, the oldest makes room.
+@capabilities(ffi)
+fn far_peer(f: i64, u: i64, a: i64, port: i64, note: bool) -> bool {
+    let n = read_i64(u + FU_PEERN)
+    let list = read_i64(u + FU_PEERS)
+    let hit = read_i64(u + FU_HIT)
+    if hit < n {
+        let p = list + hit * 24
+        if read_i64(p + 16) == port and far_same(p, a) { return true }
+    }
+    let mut i = 0
+    while i < n {
+        let p = list + i * 24
+        if read_i64(p + 16) == port and far_same(p, a) {
+            write_i64(u + FU_HIT, i)
+            return true
+        }
+        i = i + 1
+    }
+    if not note { return false }
+    let mut at = n
+    let cap = read_i64(u + FU_PEERCAP)
+    if n == cap {
+        if cap >= FAR_PEERS {
+            at = read_i64(u + FU_PEERAT)
+            write_i64(u + FU_PEERAT, (at + 1) % cap)
+        } else {
+            let more = if cap == 0 { 4 } else { cap * 4 }
+            let t = far_new_bytes(f, more * 24)
+            if t == 0 { return false }
+            if cap > 0 { kryos_mem_copy(t, list, cap * 24) }
+            far_free_bytes(f, list, cap * 24)
+            write_i64(u + FU_PEERS, t)
+            write_i64(u + FU_PEERCAP, more)
+        }
+    }
+    let p = read_i64(u + FU_PEERS) + at * 24
+    kryos_mem_copy(p, a, 16)
+    write_i64(p + 16, port)
+    write_i64(u + FU_HIT, at)
+    if at == n { write_i64(u + FU_PEERN, n + 1) }
+    return true
+}
+
+@capabilities(ffi)
+fn far_udp_send(f: i64, id: i64, a: i64, port: i64, p: i64, n: i64, now: i64) -> bool {
+    far_clock(f, now)
+    let u = far_flow(f, id)
+    let fam = far_family(a)
+    if u == 0 or fam == 0 or port < 1 or port > 65535 or n < 0 or n > 65507 { return false }
+    if read_i64(f + (if fam == 4 { FX_HAS4 } else { FX_HAS6 })) == 0 { return false }
+    if read_i64(f + FX_MADEB) + n > FAR_READY or far_spare(f) < n + 4096 { return false }
+    if not far_peer(f, u, a, port, true) { return false }
+    let h = if fam == 4 { 20 } else { 40 }
+    let mtu = far_path(f, a)
+    let whole = h + 8 + n <= mtu
+    // the datagram: in its packet, or by itself to be cut
+    let b = if whole { far_made(f, h + 8 + n) } else { far_new_bytes(f, h + 8 + n) }
+    if b == 0 { return false }
+    let t = b + h
+    far_put16(t, read_i64(u + FU_LPORT))
+    far_put16(t + 2, port)
+    far_put16(t + 4, 8 + n)
+    kryos_mem_copy(t + 8, p, n)
+    let sum = kryos_inet_sum(t, 8 + n, far_ip(f, b, fam, 17, a, 8 + n) + 25 + n) ^ 65535
+    far_put16(t + 6, if sum == 0 { 65535 } else { sum })
+    if whole { return true }
+    let ok = far_cut_up(f, fam, a, t, 8 + n, mtu)
+    far_free_bytes(f, b, h + 8 + n)
+    return ok
+}
+
+// A datagram that is larger than the path: in fragments.
+@capabilities(ffi)
+fn far_cut_up(f: i64, fam: i64, a: i64, t: i64, n: i64, mtu: i64) -> bool {
+    let h = if fam == 4 { 20 } else { 48 }
+    let most = (mtu - h) & 65528
+    let id = (read_i64(f + FX_IPID) + 1) & 65535
+    let mut off = 0
+    while off < n {
+        let k = min(most, n - off)
+        let more = off + k < n
+        let p = far_made(f, h + k)
+        if p == 0 { return false }
+        if fam == 4 {
+            far_ip(f, p, 4, 17, a, k)
+            far_put16(p + 4, id)
+            far_put16(p + 6, (off / 8) | (if more { 8192 } else { 0 }))
+            far_put16(p + 10, 0)
+            far_put16(p + 10, kryos_inet_sum(p, 20, 0) ^ 65535)
+        } else {
+            far_ip(f, p, 6, 44, a, 8 + k)
+            far_put16(p + 40, 4352)
+            far_put16(p + 42, off | (if more { 1 } else { 0 }))
+            far_put32(p + 44, (read_i64(f + FX_NOW) << 16 | id) & FAR_M32)
+        }
+        kryos_mem_copy(p + h, t + off, k)
+        off = off + k
+    }
+    write_i64(f + FX_IPID, id)
+    return true
+}
+
+// A waiting datagram: the next one, its length, 16.. address and port of the
+// sender, 40.. its bytes.
+@capabilities(ffi)
+fn far_udp_in(f: i64, fam: i64, src: i64, t: i64, n: i64) {
+    if n < 8 { return }
+    let len = far_get16(t + 4)
+    if len < 8 or len > n { return }
+    let i = read_i16(read_i64(f + FX_UPORTS) + far_get16(t + 2) * 2) & 65535
+    if i == 0 { return }
+    if fam == 6 or far_get16(t + 6) != 0 {
+        let ours = read_i64(f + (if fam == 4 { FX_SUM4 } else { FX_SUM6 }))
+        let sum = kryos_inet_sum(src, if fam == 4 { 4 } else { 16 }, ours + 17 + len)
+        if kryos_inet_sum(t, len, sum) != 65535 { return }
+    }
+    let u = read_i64(f + FX_FLOWS) + (i - 1) * FU_SIZE
+    let a = f + FX_TMP
+    let port = far_get16(t)
+    far_address(a, fam, src)
+    if not far_peer(f, u, a, port, false) { return }
+    let bytes = len - 8
+    if read_i64(u + FU_BYTES) + bytes + 512 > FAR_WAITING or far_spare(f) < bytes + 4096 {
+        far_add(f + FX_COUNT + 48, 1)
+        return
+    }
+    let b = far_new_bytes(f, 40 + bytes)
+    if b == 0 { return }
+    write_i64(b + 8, bytes)
+    kryos_mem_copy(b + 16, a, 16)
+    write_i64(b + 32, port)
+    kryos_mem_copy(b + 40, t + 8, bytes)
+    let last = read_i64(u + FU_LAST)
+    if last == 0 { write_i64(u + FU_FIRST, b) } else { write_i64(last, b) }
+    write_i64(u + FU_LAST, b)
+    far_add(u + FU_BYTES, bytes + 512)
+    if last == 0 { far_queue(f + FX_CQ, u + FU_FLAGS, FAR_INCQ, 0 - i) }
+}
+
+@capabilities(ffi)
+fn far_udp_next(f: i64, id: i64, at: i64, from: i64) -> i64 {
+    let u = far_flow(f, id)
+    if u == 0 { return -1 }
+    let b = read_i64(u + FU_FIRST)
+    if b == 0 { return -1 }
+    write_i64(at, b + 40)
+    kryos_mem_copy(from, b + 16, 24)
+    return read_i64(b + 8)
+}
+
+@capabilities(ffi)
+fn far_udp_take(f: i64, id: i64) {
+    let u = far_flow(f, id)
+    if u == 0 { return }
+    far_udp_drop(f, u)
+    if read_i64(u + FU_FIRST) != 0 { far_queue(f + FX_CQ, u + FU_FLAGS, FAR_INCQ, 0 - (id & 1023)) }
+}
+
+@capabilities(ffi)
+fn far_udp_drop(f: i64, u: i64) {
+    let b = read_i64(u + FU_FIRST)
+    if b == 0 { return }
+    let next = read_i64(b)
+    let bytes = read_i64(b + 8)
+    write_i64(u + FU_FIRST, next)
+    if next == 0 { write_i64(u + FU_LAST, 0) }
+    far_add(u + FU_BYTES, 0 - bytes - 512)
+    far_free_bytes(f, b, 40 + bytes)
+}
+
+@capabilities(ffi)
+fn far_udp_close(f: i64, id: i64) {
+    let u = far_flow(f, id)
+    if u == 0 { return }
+    while read_i64(u + FU_FIRST) != 0 { far_udp_drop(f, u) }
+    far_free_bytes(f, read_i64(u + FU_PEERS), read_i64(u + FU_PEERCAP) * 24)
+    write_i16(read_i64(f + FX_UPORTS) + read_i64(u + FU_LPORT) * 2, 0)
+    write_i64(u + FU_ID, 0)
+    far_add(f + FX_ULIVE, -1)
+}
+
+// --- packets that come in --------------------------------------------------------------------------------------
+
+@capabilities(ffi, crypto)
+fn far_input(f: i64, p: i64, n: i64, now0: i64) {
+    far_clock(f, now0)
+    let now = read_i64(f + FX_NOW)
+    if n < 20 { return }
+    let first = far_get8(p)
+    // a router's complaint does not prove that anything gets through
+    if (first >> 4) == 6 or far_get8(p + 9) != 1 {
+        let heard = read_i64(f + FX_HEARD)
+        write_i64(f + FX_HEARD, now)
+        if now - heard > 2000 and read_i64(f + FX_LIVE) > 0 { far_awake(f, now) }
+    }
+    if (first >> 4) == 4 {
+        let h = (first & 15) * 4
+        let len = far_get16(p + 2)
+        if h < 20 or len < h or len > n or read_i64(f + FX_HAS4) == 0 { return }
+        if kryos_inet_sum(p, h, 0) != 65535 { return }
+        if read_i32(p + 16) != read_i32(f + FX_V4 + 12) { return }
+        let from = far_get8(p + 12)
+        if from == 0 or from == 127 or from >= 224 { return }
+        let proto = far_get8(p + 9)
+        let part = far_get16(p + 6)
+        if (part & 16383) != 0 {
+            far_part(f, 4, proto, p + 12, far_get16(p + 4), (part & 8191) * 8, (part & 8192) != 0, p + h, len - h, now)
+            return
+        }
+        if proto == 6 {
+            far_tcp_in(f, 4, p + 12, p + h, len - h, now)
+        } elif proto == 17 {
+            far_udp_in(f, 4, p + 12, p + h, len - h)
+        } elif proto == 1 {
+            far_icmp4(f, p + h, len - h)
+        }
+        return
+    }
+    if (first >> 4) != 6 or n < 40 or read_i64(f + FX_HAS6) == 0 { return }
+    let len = far_get16(p + 4)
+    if 40 + len > n or not far_same(p + 24, f + FX_V6) or far_get8(p + 8) == 255 { return }
+    let mut kind = far_get8(p + 6)
+    let mut t = p + 40
+    let end = t + len
+    let mut i = 0
+    while i < 8 {
+        i = i + 1
+        if kind == 6 {
+            far_tcp_in(f, 6, p + 8, t, end - t, now)
+            return
+        }
+        if kind == 17 {
+            far_udp_in(f, 6, p + 8, t, end - t)
+            return
+        }
+        if kind == 58 {
+            far_icmp6(f, p + 8, t, end - t)
+            return
+        }
+        if end - t < 8 { return }
+        if kind == 44 {
+            let part = far_get16(t + 2)
+            far_part(f, 6, far_get8(t), p + 8, far_get32(t + 4), part & 65528, (part & 1) != 0, t + 8, end - t - 8, now)
+            return
+        }
+        // hop by hop, routing, destination options
+        if kind != 0 and kind != 43 and kind != 60 { return }
+        let size = far_get8(t + 1) * 8 + 8
+        if size > end - t { return }
+        kind = far_get8(t)
+        t = t + size
+    }
+}
+
+// --- fragments ----------------------------------------------------------------------------------------------------
+
+// Sixteen datagrams at once. Each: when it began (0: free), family, protocol,
+// number, the sender at 32, length at 48 (-1: not known), how many blocks of 8
+// bytes are there at 56, 64 unused, the buffer at 72: 64 KB and a bit per block.
+let FAR_FRAGS = 16
+let FAR_FRAG = 80
+let FAR_FRAG_ROOM = 66560
+
+@capabilities(ffi, crypto)
+fn far_part(f: i64, fam: i64, proto: i64, src: i64, id: i64, off: i64, more: bool, p: i64, n: i64, now: i64) {
+    if n < 1 or off + n > 65535 or (more and (n & 7) != 0) or (proto != 6 and proto != 17) { return }
+    let list = read_i64(f + FX_FRAGS)
+    let a = f + FX_TMP
+    far_address(a, fam, src)
+    let mut g = 0
+    let mut old = list
+    let mut i = 0
+    while i < FAR_FRAGS {
+        let e = list + i * FAR_FRAG
+        let began = read_i64(e)
+        if began != 0 and now - began > 15000 { write_i64(e, 0) }
+        if read_i64(e) != 0 and read_i64(e + 24) == id and read_i64(e + 16) == proto and read_i64(e + 8) == fam {
+            if far_same(e + 32, a) { g = e }
+        }
+        if read_i64(e) < read_i64(old) { old = e }
+        i = i + 1
+    }
+    if g == 0 {
+        // a new one, instead of the oldest
+        g = old
+        if read_i64(g + 72) == 0 { write_i64(g + 72, alloc(FAR_FRAG_ROOM)) }
+        if read_i64(g + 72) == 0 { return }
+        write_i64(g, max(1, now))
+        write_i64(g + 8, fam)
+        write_i64(g + 16, proto)
+        write_i64(g + 24, id)
+        kryos_mem_copy(g + 32, a, 16)
+        write_i64(g + 48, -1)
+        write_i64(g + 56, 0)
+        kryos_mem_zero(read_i64(g + 72) + 65536, 1024)
+    }
+    let buf = read_i64(g + 72)
+    let bits = buf + 65536
+    let from = off / 8
+    let to = (off + n + 7) / 8
+    let mut have = 0
+    i = from
+    while i < to {
+        if (far_get8(bits + (i >> 3)) & (1 << (i & 7))) != 0 { have = have + 1 }
+        i = i + 1
+    }
+    if have == to - from { return }
+    let total = read_i64(g + 48)
+    // Pieces that overlap are an attack (RFC 5722), a second end as well.
+    if have > 0 or (total >= 0 and (off + n > total or not more)) {
+        write_i64(g, 0)
+        return
+    }
+    kryos_mem_copy(buf + off, p, n)
+    i = from
+    while i < to {
+        let b = bits + (i >> 3)
+        write_i8(b, far_get8(b) | (1 << (i & 7)))
+        i = i + 1
+    }
+    let got = read_i64(g + 56) + to - from
+    write_i64(g + 56, got)
+    if not more { write_i64(g + 48, off + n) }
+    let size = read_i64(g + 48)
+    if size < 0 { return }
+    if got * 8 > size + 7 {
+        write_i64(g, 0)
+        return
+    }
+    if got * 8 < size { return }
+    write_i64(g, 0)
+    let from_a = if fam == 4 { g + 44 } else { g + 32 }
+    if proto == 6 { far_tcp_in(f, fam, from_a, buf, size, now) } else { far_udp_in(f, fam, from_a, buf, size) }
+}
+
+// --- ICMP -------------------------------------------------------------------------------------------------------------
+
+@capabilities(ffi)
+fn far_icmp4(f: i64, t: i64, n: i64) {
+    if n < 36 { return }
+    if kryos_inet_sum(t, n, 0) != 65535 { return }
+    let kind = far_get8(t)
+    let code = far_get8(t + 1)
+    if kind != 3 and kind != 11 { return }
+    // the packet of ours it is about
+    let q = t + 8
+    let h = (far_get8(q) & 15) * 4
+    if (far_get8(q) >> 4) != 4 or h < 20 or n < 8 + h + 8 { return }
+    if (far_get16(q + 6) & 8191) != 0 or read_i32(q + 12) != read_i32(f + FX_V4 + 12) { return }
+    let size = if kind == 3 and code == 4 { max(1, far_get16(t + 6)) } else { 0 }
+    far_told(f, 4, far_get8(q + 9), q + 16, q + h, size)
+}
+
+@capabilities(ffi)
+fn far_icmp6(f: i64, src: i64, t: i64, n: i64) {
+    if n < 56 { return }
+    if kryos_inet_sum(t, n, kryos_inet_sum(src, 16, read_i64(f + FX_SUM6) + 58 + n)) != 65535 { return }
+    let kind = far_get8(t)
+    if kind < 1 or kind > 4 { return }
+    // of the bad ones only "nobody here speaks this"
+    if kind == 4 and far_get8(t + 1) != 1 { return }
+    let q = t + 8
+    if (far_get8(q) >> 4) != 6 or not far_same(q + 8, f + FX_V6) { return }
+    let size = if kind == 2 { max(1, far_get32(t + 4)) } else { 0 }
+    far_told(f, 6, far_get8(q + 6), q + 24, q + 40, size)
+}
+
+// Somebody on the way says that a packet of ours did not get through. to: where
+// it went, t: its first 8 bytes behind the IP header, size: 0 there is no way,
+// else what would have fitted.
+@capabilities(ffi)
+fn far_told(f: i64, fam: i64, proto: i64, to: i64, t: i64, size: i64) {
+    let a = f + FX_TMP
+    far_address(a, fam, to)
+    if proto == 17 {
+        if size == 0 { return }
+        let i = read_i16(read_i64(f + FX_UPORTS) + far_get16(t) * 2) & 65535
+        if i == 0 { return }
+        if far_peer(f, read_i64(f + FX_FLOWS) + (i - 1) * FU_SIZE, a, far_get16(t + 2), false) {
+            let least = if fam == 4 { 576 } else { 1280 }
+            if size < far_path(f, a) { far_path_set(f, a, max(size, least), false) }
+        }
+        return
+    }
+    if proto != 6 { return }
+    let i = read_i16(read_i64(f + FX_PORTS) + far_get16(t) * 2) & 65535
+    if i == 0 { return }
+    let c = far_at(f, i)
+    if read_i64(c + FC_RPORT) != far_get16(t + 2) or read_i64(c + FC_FAM) != fam or not far_same(c + FC_RADDR, a) { return }
+    // Only about something that is under way: else anybody could say it (RFC 5927).
+    let una = read_i64(c + FC_UNA)
+    let off = una + far_ahead(far_get32(t + 4), far_seq(c, una))
+    let state = read_i64(c + FC_STATE)
+    if off < una or (off >= read_i64(c + FC_TOP) and off != -1) { return }
+    if size == 0 {
+        // An open connection may outlive this.
+        if state == FAR_CALLING or state == FAR_CROSSED {
+            far_break(f, c, 2)
+            far_when(f, c)
+        }
+        return
+    }
+    let now = read_i64(c + FC_MSS) + far_heads(c)
+    let mut fits = max(size, if fam == 4 { 552 } else { 1280 })
+    // an old router does not say what fits (RFC 1191, 7.1)
+    if fam == 4 and size < 68 { fits = if now > 1492 { 1492 } elif now > 1280 { 1280 } elif now > 1006 { 1006 } else { 552 } }
+    if fits >= now { return }
+    far_path_set(f, a, fits, false)
+    far_smaller(f, c, fits - far_heads(c))
+    far_when(f, c)
+}

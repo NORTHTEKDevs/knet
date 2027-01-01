@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Pieces used on more than one page (design/web/parts.js) and the icons (dom.js).
+use doc
+use store
+use v_model
+
+// --- small elements -------------------------------------------------------------------
+// An element with words only: p_t("h2", "Traffic").
+@capabilities(all)
+fn p_t(tag: str, text: str) -> i64 { return el(tag, [], [say(text)]) }
+
+// An element with kids and no attributes.
+@capabilities(all)
+fn p_e(tag: str, kids: [i64]) -> i64 { return el(tag, [], kids) }
+
+// An element with data-k.
+@capabilities(all)
+fn p_k(tag: str, key: str, kids: [i64]) -> i64 { return el(tag, ["data-k", key], kids) }
+
+// --- icons ----------------------------------------------------------------------------
+@capabilities(all)
+fn p_path(n: str) -> str {
+    if n == "home" { return "M4 11l8-7 8 7M6 10v10h12V10" }
+    if n == "list" { return "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" }
+    if n == "at" { return "M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM16 8v5a2.5 2.5 0 0 0 5 0v-1a9 9 0 1 0-4 7.5" }
+    if n == "server" { return "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01" }
+    if n == "rules" { return "M6 3v6a4 4 0 0 0 4 4h8M15 10l3 3-3 3M6 13v8" }
+    if n == "tools" { return "M15 4a5 5 0 0 0-5 7l-6 6 3 3 6-6a5 5 0 0 0 7-5l-3 3-3-1-1-3z" }
+    if n == "events" { return "M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z" }
+    if n == "gear" { return "M4 7h9M19 7h1M4 17h1M11 17h9M16 4.5v5M8 14.5v5" }
+    if n == "search" { return "M17 11a6 6 0 1 1-12 0 6 6 0 0 1 12 0zM20 20l-4.5-4.5" }
+    if n == "chev" { return "M7 10l5 5 5-5" }
+    if n == "laptop" { return "M5 6h14v10H5zM3 19h18" }
+    if n == "wifi" { return "M3 9a13 13 0 0 1 18 0M6 13a8 8 0 0 1 12 0M9.5 16.5a3.5 3.5 0 0 1 5 0M12 20h.01" }
+    if n == "globe" { return "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18" }
+    if n == "check" { return "M5 13l4 4L19 7" }
+    if n == "warn" { return "M12 4l9 16H3zM12 10v4M12 17h.01" }
+    if n == "x" { return "M6 6l12 12M18 6L6 18" }
+    if n == "clock" { return "M12 8v4l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z" }
+    if n == "dot" { return "M12 12h.01" }
+    if n == "apps" { return "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" }
+    if n == "renew" { return "M20 11a8 8 0 0 0-14.5-3.5L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 3.5L20 15M20 20v-5h-5" }
+    if n == "pause" { return "M9 6v12M15 6v12" }
+    if n == "eye" { return "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z" }
+    if n == "lock" { return "M6 11h12v9H6zM9 11V8a3 3 0 0 1 6 0v3" }
+    if n == "file" { return "M6 3h8l4 4v14H6zM14 3v4h4" }
+    if n == "heart" { return "M12 20c-4.6-3.1-8-6.3-8-10a4.4 4.4 0 0 1 8-2.5a4.4 4.4 0 0 1 8 2.5c0 3.7-3.4 6.9-8 10z" }
+    let shield = "M12 3l7.5 2.8v5.4c0 4.7-3 8.2-7.5 9.8-4.5-1.6-7.5-5.1-7.5-9.8V5.8z"
+    if n == "shield" { return shield }
+    if n == "shieldOn" { return shield + "M8.8 12l2.3 2.3 4.2-4.5" }
+    if n == "shieldWarn" { return shield + "M12 8v4.5M12 15.5h.01" }
+    if n == "shieldBad" { return shield + "M9.5 9.5l5 5M14.5 9.5l-5 5" }
+    if n == "shieldPause" { return shield + "M10.3 9.5v5M13.7 9.5v5" }
+    return ""
+}
+
+@capabilities(all)
+fn p_icon(name: str) -> i64 {
+    let d = p_path(name)
+    return el("svg.i.i-" + name, ["viewBox", "0 0 24 24", "aria-hidden", "true"], [el("path", ["d", opt(d != "", d)], [])])
+}
+
+// --- buttons ----------------------------------------------------------------------------
+// Every control names its action; act.kry does it. `cls` is "" or ".pri", ".flat.wide2".
+@capabilities(all)
+fn p_btn_kids(kids: [i64], act: str, arg: str, cls: str) -> i64 {
+    let tag = if starts_with(cls, ".") { "button.btn" + cls } else { "button.btn" }
+    return el(tag, ["type", "button", "data-act", act, "data-arg", arg, "data-k", "{act}:{arg}"], kids)
+}
+
+@capabilities(all)
+fn p_btn(label: str, act: str, arg: str, cls: str) -> i64 { return p_btn_kids([say(label)], act, arg, cls) }
+
+// A button that asks to be pressed twice.
+@capabilities(all)
+fn p_sure_btn(label: str, sure: str, act: str, arg: str, cls: str) -> i64 {
+    let id = "{act}:{arg}"
+    if us("sure") == id { return p_btn(sure, act, arg, ".danger") }
+    return put(p_btn(label, "sure", id, cls), "data-k", id)
+}
+
+@capabilities(all)
+fn p_sw(label: str, on: bool, act: str, arg: str) -> i64 {
+    return el("button.sw", ["type", "button", "role", "switch", "aria-checked", to_string(on), "aria-label", label, "data-act", act, "data-arg", arg, "data-k", "{act}:{arg}"], [])
+}
+
+// A list that has not arrived: still asking, or why it did not come.
+@capabilities(all)
+fn p_loading(name: str) -> i64 {
+    let err = us("err." + name)
+    if err != "" { return el("div.note.bad", ["data-k", "load", "role", "alert"], [p_t("p", err), p_btn("Try again", "retry", name, "")]) }
+    return el("p.note", ["data-k", "load"], [say("Loading")])
+}
+
+// --- addresses ----------------------------------------------------------------------------
+// The bytes of the character that starts at i.
+@capabilities(all)
+fn p_char_len(s: str, i: i64) -> i64 {
+    let mut k = i + 1
+    while k < len(s) and (m_at(s, k) & 192) == 128 { k = k + 1 }
+    return k - i
+}
+
+// An IPv6 address: the network half quiet, the made-up half bright. An IPv4 address is all
+// the server's, so all of it is bright. A character has its place and itself in data-k, so
+// only the ones that changed are new, and only they roll.
+@capabilities(all)
+fn p_address(ip: str, prefix_len: i64, key: str, cls: str, quiet_all: bool) -> i64 {
+    let (all, quiet) = m_groups(ip, prefix_len)
+    let four = not m_has(ip, ":")
+    let mut words: [i64] = []
+    let mut n = 0
+    for word in all {
+        let own = not quiet_all and n >= quiet
+        let mut chars: [i64] = []
+        let mut at = 0
+        let mut i = 0
+        while at < len(word) {
+            let size = p_char_len(word, at)
+            let ch = substr(word, at, at + size)
+            push(chars, el(if ch == "f" { "i.thin" } else { "i" }, ["data-k", "{i}{ch}", "data-roll", flag(own)], [say(ch)]))
+            at = at + size
+            i = i + 1
+        }
+        if n < len(all) - 1 { push(chars, el("i.colon", ["data-k", ":"], [say(if four { "." } else { ":" })])) }
+        push(words, el(if own { "b.own" } else { "b" }, ["data-k", "g{n}", "aria-hidden", "true"], chars))
+        n = n + 1
+    }
+    let tag = "span.v6" + (if four { ".v4" } else { "" }) + cls
+    return el(tag, ["data-k", key, "role", "img", "aria-label", ip], words)
+}
+
+// --- connections ------------------------------------------------------------------------------
+@capabilities(all)
+fn p_route_mark(via: str) -> i64 {
+    let known = m_via_word(via) != ""
+    let word = if via == "tunnel" { "Tunnel" } elif via == "direct" { "Direct" } elif via == "blocked" { "Blocked" } else { "" }
+    return el(if known { "span.via." + via } else { "span.via" }, [], [el("i", ["aria-hidden", "true"], []), say(word)])
+}
+
+@capabilities(all)
+fn p_used_address(c: i64) -> i64 {
+    let via = js(c, "via")
+    if via == "direct" { return el("span.dim", ["title", "Your home address"], [say("your home")]) }
+    if via == "blocked" { return p_t("span.dim", "none") }
+    let address = js(c, "address")
+    if address == "" {
+        let seen = js(m_st(), "seen.tunnel4.ip")
+        return p_t("span.dim", if seen != "" { seen } else { "the server's" })
+    }
+    return el("span.ip", ["title", address], [say(m_tail(address))])
+}
+
+@capabilities(all)
+fn p_program_name(c: i64) -> str {
+    let p = js(c, "program")
+    return if p != "" { p } else { "Unknown program" }
+}
+
+// "This connection: tunnel. Next time: direct."  `r` and `kind`: what m_changed(c) says,
+// asked once for the row.
+@capabilities(all)
+fn p_next_note(c: i64, r: i64, kind: str) -> i64 {
+    if r == 0 { return 0 }
+    let why = if kind == "program" { ", because " + p_program_name(c) + " has a rule" } else { "" }
+    let was = m_via_word(js(c, "via"))
+    let next = m_next_word(js(r, "action"))
+    return el("span.next", ["data-k", "next"], [say("This connection: {was}. Next time: {next}{why}.")])
+}
+
+@capabilities(all)
+fn p_route_says(c: i64) -> str {
+    let says = js(c, "says")
+    if says != "" { return says }
+    let via = js(c, "via")
+    let base = if via == "tunnel" { "Goes through the tunnel" } elif via == "direct" { "Goes straight from home" } elif via == "blocked" { "Blocked" } else { "" }
+    let why = js(c, "why")
+    return base + (if why != "" { ": " + why } else { "" })
+}
+
+// Close, then the two things that could happen next time. After a change made here, Undo.
+@capabilities(all)
+fn p_conn_actions(c: i64, next: i64, kind: str) -> [i64] {
+    let state = js(c, "state")
+    let open = state == "open" or state == "opening"
+    let undo = next != 0 and uhas("undo." + kind + "|" + js(next, "match"))
+    let coming = if next != 0 { m_next_word(js(next, "action")) } else { js(c, "via") }
+    // Always the same two places: the route on the left, stopping it on the right.
+    let offer = if coming == "tunnel" { ["direct", "block"] } elif coming == "direct" { ["tunnel", "block"] } else { ["direct", "tunnel"] }
+    let id = m_text(jg(c, "id"))
+    let host = js(c, "host")
+    let mut out: [i64] = []
+    push(out, if open { put(p_btn("Close", "close", id, ".flat"), "title", "Close it now (X)") } else { el("span.blank", ["data-k", "noclose"], []) })
+    if undo {
+        push(out, put(p_btn("Undo", "undo", m_text(jg(next, "id")), ".flat.wide2"), "title", "Put the rule back as it was"))
+        return out
+    }
+    for a in offer {
+        let says = if a == "direct" { "Next time this site skips the tunnel and sees your home address (D)" } elif a == "block" { "Next time this site will not load (B)" } else { "Next time it goes through the tunnel" }
+        let label = if a == "direct" { "Send {host} direct next time" } elif a == "block" { "Block {host} next time" } else { "Send {host} through the tunnel next time" }
+        let b = p_btn(m_action(a), "ruleSite", a + "|" + id, ".flat")
+        put(b, "title", says)
+        push(out, put(b, "aria-label", label))
+    }
+    return out
+}
+
+// What can be done about one program or one site.
+@capabilities(all)
+fn p_subject(kind: str, name: str) -> i64 {
+    let by = if kind == "program" { "program" } else { "host" }
+    let mut count = 0
+    let mut moved = 0
+    let mut changed = 0
+    let rules = m_rule_table()
+    let mut c = jfirst(jg(dj("conns"), "open"))
+    while c != 0 {
+        if jkind(jg(c, by)) == 5 and js(c, by) == name {
+            count = count + 1
+            moved = moved + ji(c, "down") + ji(c, "up")
+            let (r, rk) = m_changed_in(rules, c)
+            if r != 0 { changed = changed + 1 }
+        }
+        c = jnext(c)
+    }
+    let (rule, rk) = if kind == "program" { m_rule_for(name, "") } else { m_rule_for("", name) }
+    let label = if kind == "program" and name == "" { "Unknown program" } else { name }
+    let open = m_plural(count, "open connection")
+    let amount = m_bytes(moved as f64)
+    let mut what: [i64] = [el("b", ["title", label], [say(label)]), p_t("span.dim", "{open}, {amount} moved")]
+    if changed > 0 {
+        let many = m_plural(changed, "open connection")
+        let keeps = if changed == 1 { "keeps" } else { "keep" }
+        push(what, p_t("span.next", "{many} {keeps} the old route until closed."))
+    }
+    let mut seg = 0
+    if name != "" {
+        let now = if rule != 0 { js(rule, "action") } else { "" }
+        let mut choices: [i64] = []
+        for a in m_actions() {
+            let on = (if now != "" { now } else { "tunnel" }) == a
+            push(choices, el("button", ["type", "button", "data-act", "rule", "data-arg", "{kind}|{a}|{name}", "data-k", "rule:" + a, "aria-pressed", to_string(on)], [say(m_action(a))]))
+        }
+        seg = el("div.seg", ["role", "group", "aria-label", "What happens next time"], choices)
+    }
+    let close = if count > 0 { p_sure_btn("Close " + m_plural(count, "connection"), "Click again to close them", "closeOf", kind + "|" + name, "") } else { 0 }
+    return el("div.detail", ["data-k", "subject:" + kind + name, "role", "region", "aria-label", label], [
+        p_e("div.what", what), seg, close, p_btn("Done", "sel", "", ".flat")])
+}
+
+// The trial minute: the same card on every page.
+@capabilities(all)
+fn p_trial_card(secs: str) -> i64 {
+    let p = m_phase()
+    let gone = p == "gone"
+    let ask = if gone { "This page lost knet." } elif p == "on" { "Everything goes through knet now. Does your internet work?" } else { "knet is trying everything for a minute, but the tunnel is not up." }
+    let then = if gone { "A trial you did not keep goes back by itself." } else { "Without Keep it goes back by itself." }
+    let acts = if gone { 0 } else { p_k("div.acts", "acts", [p_btn("Go back now", "disconnect", "", ""), p_btn("Keep", "keep", "", ".pri")]) }
+    return el("section.trial", ["data-k", "trialcard", "role", "group", "aria-label", "Trial minute"], [
+        p_k("p.count", "count", [p_k("span.secs", "secs", [say(if gone { "" } else { secs })]), p_e("small", [say(if gone { "" } else { "seconds left" })])]),
+        p_k("div.q", "q", [p_t("b", ask), p_t("span", then)]),
+        acts])
+}

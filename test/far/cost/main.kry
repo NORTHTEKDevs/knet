@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// far.kry with the real runtime, as fast as it goes: a large download, a large
+// upload, thousands of small connections, then damaged packets. Everything that goes
+// in ends where memory ends, so one byte read behind it kills the program. The other
+// side is as simple as can be: it answers what it sees.
+use mem
+use far
+use std::ffi::{open, sym, call4, read_i64, write_i64, write_i8}
+
+// the block of the other side
+let S_END = 0        // end of the guarded page
+let S_OUT = 8        // packets of far.kry
+let S_AT = 16
+let S_ADDR = 32
+let S_BODY = 48      // 1,380 bytes
+let S_SUM = 56       // sum of a full data packet without its number
+let S_ASUM = 64      // and of an acknowledgement without its numbers
+let S_ME = 72        // port of far.kry
+let S_ISS = 80       // its first number
+let S_EDGE = 88      // what it allows us to send
+let S_IN = 96        // packets given to it
+let S_CAME = 104     // packets it gave
+let S_BAD = 112
+
+let SEG = 1380
+let OURS = 1000      // our own first number, everywhere
+
+@capabilities(ffi)
+fn guarded() -> i64 {
+    let k = open("kernel32.dll")
+    let base = call4(sym(k, "VirtualAlloc"), 0, 131072, 12288, 4)
+    let old = mem_new(8)
+    call4(sym(k, "VirtualProtect"), base + 65536, 65536, 1, old)
+    return base + 65536
+}
+
+fn fold(v: i64) -> i64 {
+    let a = (v & 65535) + (v >> 16)
+    return (a & 65535) + (a >> 16)
+}
+
+// The headers of a packet for port `me`, at p; its sum of everything but numbers.
+@capabilities(ffi)
+fn head(p: i64, me: i64, flags: i64, words: i64, n: i64) -> i64 {
+    mem_zero(p, 20 + words * 4)
+    far_put16(p, 17664)
+    far_put16(p + 2, 20 + words * 4 + n)
+    far_put16(p + 6, 16384)
+    far_put16(p + 8, 16390)
+    far_put32(p + 12, 1572395042)
+    far_put32(p + 16, 168230914)
+    far_put16(p + 10, kryos_inet_sum(p, 20, 0) ^ 65535)
+    let t = p + 20
+    far_put16(t, 80)
+    far_put16(t + 2, me)
+    far_put16(t + 12, (words << 12) | flags)
+    far_put16(t + 14, 65535)
+    return kryos_inet_sum(p + 12, 8, 6 + words * 4 + n)
+}
+
+// A packet of any kind: header, n bytes of the body, all sums.
+@capabilities(ffi, crypto)
+fn give(f: i64, s: i64, me: i64, flags: i64, seq: i64, ack: i64, n: i64, now: i64) {
+    let syn = (flags & 2) != 0
+    let words = if syn { 8 } else { 5 }
+    let p = read_i64(s + S_END) - 20 - words * 4 - n
+    let sum = head(p, me, flags, words, n)
+    let t = p + 20
+    far_put32(t + 4, seq & FAR_M32)
+    far_put32(t + 8, ack & FAR_M32)
+    if syn {
+        far_put32(t + 20, 33816576 | SEG)
+        far_put32(t + 24, 16974600)
+        far_put32(t + 28, 16843778)
+    }
+    if n > 0 { kryos_mem_copy(t + words * 4, read_i64(s + S_BODY), n) }
+    far_put16(t + 16, kryos_inet_sum(t, words * 4 + n, sum) ^ 65535)
+    far_add(s + S_IN, 1)
+    far_input(f, p, 20 + words * 4 + n, now)
+}
+
+@capabilities(ffi)
+fn bad(s: i64, what: string) {
+    println("FAILED " + what)
+    far_add(s + S_BAD, 1)
+}
+
+// Opens a connection and leaves it open.
+@capabilities(ffi, crypto)
+fn start(f: i64, s: i64, now: i64) -> i64 {
+    let c = far_tcp(f, s + S_ADDR, 80, now)
+    let out = read_i64(s + S_OUT)
+    let n = far_output(f, out, now)
+    if c < 1 or n != 52 { bad(s, "no SYN") }
+    write_i64(s + S_ME, far_get16(out + 20))
+    write_i64(s + S_ISS, far_get32(out + 24) + 1)
+    give(f, s, read_i64(s + S_ME), 18, OURS - 1, read_i64(s + S_ISS), 0, now)
+    if far_state(f, c) != 2 { bad(s, "not open") }
+    take_out(f, s, now)
+    return c
+}
+
+// Everything it has to send, for one connection without loss: how far we may send
+// and how far it has sent.
+@capabilities(ffi)
+fn take_out(f: i64, s: i64, now: i64) -> i64 {
+    let out = read_i64(s + S_OUT)
+    let mut high = 0
+    let mut count = 0
+    loop {
+        let n = far_output(f, out, now)
+        if n == 0 { break }
+        count = count + 1
+        let ack = far_ahead(far_get32(out + 28), OURS)
+        let edge = ack + (far_get16(out + 34) << 8)
+        if edge > read_i64(s + S_EDGE) { write_i64(s + S_EDGE, edge) }
+        let end = far_ahead(far_get32(out + 24), read_i64(s + S_ISS) & FAR_M32) + n - 40
+        if end > high { high = end }
+    }
+    far_add(s + S_CAME, count)
+    return high
+}
+
+@capabilities(ffi)
+fn speed(s: i64, name: string, bytes: i64, began: i64) -> i64 {
+    let ms = max(1, mem_ms() - began)
+    let packets = read_i64(s + S_IN) + read_i64(s + S_CAME)
+    let mbit = bytes / 125 / ms
+    println(name + " " + to_string(mbit) + " Mbit/s, " + to_string(ms * 1000000 / max(1, packets)) + " ns for a packet (" + to_string(read_i64(s + S_IN)) + " in, " + to_string(read_i64(s + S_CAME)) + " out)")
+    write_i64(s + S_IN, 0)
+    write_i64(s + S_CAME, 0)
+    return mbit
+}
+
+@capabilities(ffi, crypto)
+fn download(f: i64, s: i64, bytes: i64) -> i64 {
+    write_i64(s + S_EDGE, 0)
+    let c = start(f, s, 1000)
+    let p = read_i64(s + S_END) - 1420
+    let t = p + 20
+    let base = head(p, read_i64(s + S_ME), 16, 5, SEG)
+    far_put32(t + 8, read_i64(s + S_ISS))
+    kryos_mem_copy(t + 20, read_i64(s + S_BODY), SEG)
+    let sum = kryos_inet_sum(t, 20 + SEG, base)
+    let at = s + S_AT
+    let mut sent = 0
+    let mut got = 0
+    let mut idle = 0
+    let began = mem_ms()
+    while got < bytes and idle < 100000 {
+        let now = 1000 + sent / 125000
+        let mut k = 0
+        while k < 32 and sent < bytes and sent + SEG <= read_i64(s + S_EDGE) {
+            let seq = (OURS + sent) & FAR_M32
+            far_put32(t + 4, seq)
+            far_put16(t + 16, 0)
+            far_put16(t + 16, fold(sum + (seq >> 16) + (seq & 65535)) ^ 65535)
+            far_input(f, p, 1420, now)
+            sent = sent + SEG
+            k = k + 1
+        }
+        far_add(s + S_IN, k)
+        idle = if k == 0 { idle + 1 } else { 0 }
+        loop {
+            let n = far_ready(f, c, at)
+            if n == 0 { break }
+            got = got + n
+            far_take(f, c, n, now)
+        }
+        take_out(f, s, now + (if k == 0 { idle } else { 0 }))
+    }
+    if got < bytes { bad(s, "the download stopped after " + to_string(got)) }
+    let r = speed(s, "download", got, began)
+    far_close(f, c, 1000 + sent / 125000)
+    take_out(f, s, 1000 + sent / 125000)
+    return r
+}
+
+@capabilities(ffi, crypto)
+fn upload(f: i64, s: i64, bytes: i64) -> i64 {
+    let t0 = 100000000
+    let c = start(f, s, t0)
+    let p = read_i64(s + S_END) - 40
+    let t = p + 20
+    let at = s + S_AT
+    let mut put = 0
+    let mut there = 0
+    let mut now = t0
+    let mut idle = 0
+    let began = mem_ms()
+    while there < bytes and idle < 100000 {
+        loop {
+            if put >= bytes { break }
+            let n = far_room(f, c, at)
+            if n == 0 { break }
+            // the program would write here
+            far_put(f, c, n, now)
+            put = put + n
+        }
+        let high = take_out(f, s, now)
+        if high > there {
+            idle = 0
+            // one acknowledgement for every two segments
+            while there < high {
+                there = min(high, there + 2 * SEG)
+                let base = head(p, read_i64(s + S_ME), 16, 5, 0)
+                far_put32(t + 4, OURS)
+                far_put32(t + 8, (read_i64(s + S_ISS) + there) & FAR_M32)
+                far_put16(t + 16, kryos_inet_sum(t, 20, base) ^ 65535)
+                far_input(f, p, 40, now)
+                far_add(s + S_IN, 1)
+            }
+        } else { idle = idle + 1 }
+        now = now + 1
+    }
+    if there < bytes { bad(s, "the upload stopped after " + to_string(there)) }
+    let r = speed(s, "upload  ", there, began)
+    far_close(f, c, now)
+    take_out(f, s, now)
+    return r
+}
+
+// Many small ones: 300 bytes there, eight segments and the end back.
+@capabilities(ffi, crypto)
+fn small(f: i64, s: i64, rounds: i64, each: i64) {
+    let list = mem_new(each * 16)
+    let out = read_i64(s + S_OUT)
+    let at = s + S_AT
+    let mut now = 200000000
+    let mut r = 0
+    let mut done = 0
+    let began = mem_ms()
+    while r < rounds {
+        let mut i = 0
+        while i < each {
+            let c = far_tcp(f, s + S_ADDR, 80, now)
+            if c < 1 { bad(s, "no place for connection " + to_string(i)) }
+            write_i64(list + i * 16, c)
+            write_i64(list + i * 16 + 8, 0)
+            if far_room(f, c, at) < 300 { bad(s, "no room") }
+            far_put(f, c, 300, now)
+            far_finish(f, c, now)
+            i = i + 1
+        }
+        let mut left = each
+        let mut turns = 0
+        while left > 0 and turns < 1000 {
+            loop {
+                let n = far_output(f, out, now)
+                if n == 0 { break }
+                far_add(s + S_CAME, 1)
+                let me = far_get16(out + 20)
+                let seq = far_get32(out + 24)
+                let fl = far_get8(out + 33)
+                if (fl & 2) != 0 {
+                    give(f, s, me, 18, OURS - 1, seq + 1, 0, now)
+                } elif n > 40 {
+                    let ack = seq + n - 40 + (fl & 1)
+                    i = 0
+                    while i < 8 {
+                        give(f, s, me, if i == 7 { 17 } else { 16 }, OURS + i * SEG, ack, SEG, now)
+                        i = i + 1
+                    }
+                }
+            }
+            i = 0
+            while i < each {
+                let c = read_i64(list + i * 16)
+                if c != 0 {
+                    loop {
+                        let n = far_ready(f, c, at)
+                        if n == 0 { break }
+                        far_add(list + i * 16 + 8, n)
+                        far_take(f, c, n, now)
+                    }
+                    if far_state(f, c) == 4 {
+                        if read_i64(list + i * 16 + 8) != 8 * SEG { bad(s, "only " + to_string(read_i64(list + i * 16 + 8)) + " bytes of a small one") }
+                        far_close(f, c, now)
+                        write_i64(list + i * 16, 0)
+                        left = left - 1
+                        done = done + 1
+                    }
+                }
+                i = i + 1
+            }
+            now = now + 1
+            turns = turns + 1
+        }
+        if left > 0 { bad(s, to_string(left) + " small ones never ended") }
+        r = r + 1
+    }
+    let ms = max(1, mem_ms() - began)
+    println("small    " + to_string(done) + " connections, " + to_string(each) + " at once, " + to_string(ms * 1000 / max(1, done)) + " us for each")
+    // the resting ones go by themselves
+    let mut k = 0
+    while k < 40 {
+        now = now + 1000
+        take_out(f, s, now)
+        k = k + 1
+    }
+    if far_count(f, 0) != 0 or far_count(f, 2) != 0 { bad(s, to_string(far_count(f, 0)) + " connections left, " + to_string(far_count(f, 2)) + " bytes") }
+    free_bytes(list, each * 16)
+    write_i64(s + S_IN, 0)
+    write_i64(s + S_CAME, 0)
+}
+
+// Damaged packets of every length into open connections, at the end of memory.
+@capabilities(ffi, crypto)
+fn damaged(f: i64, s: i64, count: i64) {
+    let r = mem_new(32)
+    let mut now = 400000000
+    let mut c = 0
+    let mut i = 0
+    let end = read_i64(s + S_END)
+    while i < count {
+        if i % 500 == 0 {
+            if c != 0 {
+                far_close(f, c, now)
+                take_out(f, s, now)
+            }
+            c = start(f, s, now)
+        }
+        kryos_random_bytes(r, 32)
+        let v = read_i64(r) & 9007199254740991
+        let n = if (v & 7) == 0 { (v >> 8) % 1420 } else { [0, 1, 7, 8, 100, 1380][(v >> 8) % 6] }
+        let whole = 40 + n
+        let p = end - whole
+        let base = head(p, read_i64(s + S_ME), 16, 5, n)
+        let t = p + 20
+        far_put32(t + 4, OURS + ((v >> 20) & 65535) - 100)
+        far_put32(t + 8, read_i64(s + S_ISS) & FAR_M32)
+        if n > 0 { kryos_mem_copy(t + 20, read_i64(s + S_BODY), n) }
+        let hurt = (v >> 40) & 3
+        let mut k = 0
+        while k < hurt {
+            let w = read_i64(r + 8 + k * 8)
+            write_i8(p + (w & 65535) % min(whole, 60), (w >> 20) & 255)
+            k = k + 1
+        }
+        if (v & 64) != 0 { far_put16(p + 10, 0)  far_put16(p + 10, kryos_inet_sum(p, 20, 0) ^ 65535) }
+        if (v & 128) != 0 { far_put16(t + 16, 0)  far_put16(t + 16, kryos_inet_sum(t, 20 + n, base) ^ 65535) }
+        // the front part only, moved so that it still ends at the guard
+        if (v & 48) == 0 {
+            let short = (v >> 24) % (whole + 1)
+            kryos_mem_copy(end - short, p, short)
+            far_input(f, end - short, short, now)
+        } else { far_input(f, p, whole, now) }
+        if (v & 1024) != 0 { now = now + 1 }
+        if (i & 15) == 0 { take_out(f, s, now) }
+        i = i + 1
+    }
+    if c != 0 { far_close(f, c, now) }
+    i = 0
+    while i < 60 {
+        now = now + 1000
+        take_out(f, s, now)
+        i = i + 1
+    }
+    if far_count(f, 0) != 0 or far_count(f, 2) != 0 { bad(s, "after damaged packets " + to_string(far_count(f, 0)) + " connections are left") }
+    println("damaged  " + to_string(count) + " packets at the end of memory")
+    free_bytes(r, 32)
+}
+
+@capabilities(ffi, crypto)
+fn main() {
+    let s = mem_new(256)
+    write_i64(s + S_END, guarded())
+    write_i64(s + S_OUT, mem_new(1420))
+    write_i64(s + S_BODY, mem_new(SEG))
+    far_put32(s + S_ADDR + 8, 65535)
+    far_put32(s + S_ADDR + 12, 1572395042)
+    let ours = mem_new(16)
+    far_put32(ours + 8, 65535)
+    far_put32(ours + 12, 168230914)
+    let f = far_new()
+    far_net(f, ours, 0, 1420)
+    let down = download(f, s, 500000000)
+    let up = upload(f, s, 500000000)
+    small(f, s, 5, 1000)
+    damaged(f, s, 300000)
+    far_free(f)
+    if down < 300 or up < 300 { bad(s, "too slow") }
+    if read_i64(s + S_BAD) > 0 { exit(1) }
+    println("download " + to_string(down) + " and upload " + to_string(up) + " Mbit/s on one thread, 5000 small connections, 300000 damaged packets")
+}

@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Test program for service.kry: one question per run. The test copies the
+// modules beside this file first.
+use mem
+use win
+use netcfg
+use wintun
+use helper
+use service
+use std::ffi::{read_i64}
+
+@capabilities(all)
+fn main() {
+    let w = args()
+    let cmd = if len(w) > 1 { w[1] } else { "" }
+    if cmd == "facts" {
+        println("sddl " + service_sddl(w[2]))
+        println("line " + service_binpath(w[3], w[2]))
+        println("privileges " + service_privileges().join(" "))
+        println("sid " + service_own_sid())
+    } elif cmd == "sidgood" {
+        println(to_string(service_sid_good(w[2])))
+    } elif cmd == "whoami" {
+        let (sid, level, boxed) = service_identity(-1)
+        println(sid + " " + to_string(level) + " " + to_string(boxed))
+    } elif cmd == "program" {
+        // program <pid> <owner sid> <reference>
+        println("=" + service_program_why(parse_int(w[2]), w[3], w[4]))
+    } elif cmd == "query" {
+        // what Windows says about a service that exists, to compare with sc.exe
+        let (scm, svc) = service_handles(w[2], 5)
+        if svc == 0 {
+            println("none")
+        } else {
+            let (line, start, account) = service_config(svc)
+            let (state, pid) = service_status(svc)
+            println("line " + line)
+            println("start " + to_string(start))
+            println("account " + account)
+            println("state " + to_string(state))
+            println("pid " + to_string(pid))
+            service_shut(scm, svc)
+        }
+    } elif cmd == "ours" {
+        net_dry_start(0)
+        helper_reset()
+        println(to_string(service_pid()) + " " + to_string(service_is_peer(parse_int(w[2]))))
+    } elif cmd == "call" {
+        println(to_string(service_call(w[2], parse_int(w[3]), w[4])))
+    } elif cmd == "called" {
+        println("=" + service_called(w[2], w[3]))
+    } elif cmd == "uncall" {
+        service_uncall(w[2])
+    } elif cmd == "multi" {
+        let b = mem_new(1024)
+        service_multi(service_privileges(), b)
+        println(hex_of(b, 160))
+    } elif cmd == "register" {
+        net_dry_start(0)
+        helper_reset()
+        println("code " + to_string(service_register("knet", w[2])))
+    } elif cmd == "sleep" {
+        println("ready")
+        sleep(30000)
+    }
+}

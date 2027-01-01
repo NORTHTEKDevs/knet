@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// The window as Windows knows it: it opens where it was the last time, dark, and runs until it is
+// closed. What is in it comes from pane.kry.
+use mem
+use win
+use config
+use store
+use gfx
+use ask
+use act
+use draw
+use edit
+use pane
+use std::ffi::{call0, call1, call2, call4, read_i32, write_i32, write_i64}
+
+extern {
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, buf_len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_win_open(title: i64, len: i64, w: i64, h: i64, min_w: i64, min_h: i64) -> i64
+    fn kryos_win_close() -> i64
+}
+
+// All bytes of a file (at most 8 MB): address and length go to `out`. The memory is the caller's.
+@capabilities(all)
+fn wd_file(path: str, out: i64) -> bool {
+    let fd = kryos_file_open(win_ptr(path), len(path), 0)
+    if fd < 0 { return false }
+    let room = 8388608
+    let buf = alloc(room)
+    let mut n = 0
+    while n < room {
+        let got = kryos_file_read(fd, buf + n, room - n)
+        if got <= 0 { break }
+        n = n + got
+    }
+    kryos_file_close(fd)
+    let good = n > 0 and n < room
+    if good {
+        let p = alloc(n)
+        kryos_mem_copy(p, buf, n)
+        write_i64(out, p)
+        write_i64(out + 8, n)
+    }
+    free_bytes(buf, room)
+    return good
+}
+
+// Is it on a desktop nobody looks at now? A window manager hides windows like that.
+@capabilities(all)
+fn wd_hidden(window: i64) -> bool {
+    let v = mem_new(8)
+    let r = win_u32(call4(win_fn(150, "dwmapi.dll", "DwmGetWindowAttribute"), window, 14, v, 4))
+    let hidden = r == 0 and read_i32(v) != 0
+    free_bytes(v, 8)
+    return hidden
+}
+
+// A number of Windows' settings, -1: it does not say.
+@capabilities(all)
+fn wd_setting(which: i64) -> i64 {
+    let v = mem_new(8)
+    let good = win_u32(call4(win_user(151, "SystemParametersInfoW"), which, 0, v, 0)) != 0
+    let n = win_u32(read_i32(v))
+    free_bytes(v, 8)
+    return if good { n } else { -1 }
+}
+
+// What the user has set in Windows for mouse, caret and motion.
+@capabilities(all)
+fn wd_settings() {
+    let calm = if wd_setting(4162) == 0 { 1 } else { 0 }
+    if calm != pn(PN_CALM) {
+        pn_put(PN_CALM, calm)
+        pn_put(PN_LAID, 0)
+        pn_put(PN_DIRTY, 1)
+    }
+    let lines = wd_setting(104)
+    pn_put(PN_NOTCH, if lines == 4294967295 { -1 } elif lines < 0 { 100 } else { lines * 100 / 3 })
+    let twice = win_u32(call0(win_user(152, "GetDoubleClickTime")))
+    pn_put(PN_TWICE, if twice > 0 { twice } else { 500 })
+    // a caret that does not blink has no time for it
+    let blink = win_u32(call0(win_user(153, "GetCaretBlinkTime")))
+    pn_put(PN_BLINKS, if blink > 0 and blink < 100000 { blink } else { 1000000000 })
+}
+
+@capabilities(all)
+fn wd_paint_bar(window: i64) {
+    let v = mem_new(8)
+    let set = win_fn(154, "dwmapi.dll", "DwmSetWindowAttribute")
+    write_i32(v, 1)
+    call4(set, window, 20, v, 4)
+    // Windows 11: the bar in the colour of the page
+    write_i32(v, 855309)
+    call4(set, window, 35, v, 4)
+    free_bytes(v, 8)
+}
+
+// --- where it was the last time ---------------------------------------------------------------------
+@capabilities(all)
+fn wd_place_file() -> str { return cfg_dir() + "\\window.txt" }
+
+@capabilities(all)
+fn wd_dpi(window: i64) -> i64 {
+    let d = win_u32(call1(win_user(155, "GetDpiForWindow"), window))
+    return if d >= 48 and d <= 960 { d } else { 96 }
+}
+
+// Puts it back there. True: it filled the display.
+@capabilities(all)
+fn wd_place_back(window: i64) -> bool {
+    let words = split(trim(cfg_read_file(wd_place_file())), " ")
+    if len(words) != 6 { return false }
+    let mut v: [i64] = []
+    for w in words {
+        let n = act_whole(if starts_with(w, "-") { substr(w, 1, len(w)) } else { w })
+        push(v, if starts_with(w, "-") { 0 - n } else { n })
+    }
+    let dpi = v[5]
+    if dpi < 48 or dpi > 960 or v[3] - v[1] < 100 or v[4] - v[2] < 100 or v[3] - v[1] > 30000 or v[4] - v[2] > 30000 { return false }
+    let p = mem_new(48)
+    write_i32(p, 44)
+    // twice: on a display with another scale the first time changes its size
+    for i in 0..2 {
+        let scale = wd_dpi(window)
+        write_i32(p + 8, 0)
+        write_i32(p + 28, v[1])
+        write_i32(p + 32, v[2])
+        write_i32(p + 36, v[1] + (v[3] - v[1]) * scale / dpi)
+        write_i32(p + 40, v[2] + (v[4] - v[2]) * scale / dpi)
+        call2(win_user(156, "SetWindowPlacement"), window, p)
+    }
+    free_bytes(p, 48)
+    wd_fit(window)
+    return v[0] == 1
+}
+
+// Not larger than its display has room for: it may come from a larger one.
+@capabilities(all)
+fn wd_fit(window: i64) {
+    let r = mem_new(56)
+    let on = r + 16     // MONITORINFO: size, all of it, the part for windows, marks
+    write_i32(on, 40)
+    call2(win_user(160, "GetWindowRect"), window, r)
+    let display = call2(win_user(161, "MonitorFromWindow"), window, 2)
+    if win_u32(call2(win_user(162, "GetMonitorInfoW"), display, on)) != 0 {
+        let left = read_i32(on + 20)
+        let top = read_i32(on + 24)
+        let wide = read_i32(on + 28) - left
+        let high = read_i32(on + 32) - top
+        let w = read_i32(r + 8) - read_i32(r)
+        let h = read_i32(r + 12) - read_i32(r + 4)
+        // a window has an edge nobody sees at three sides
+        let edge = 8 * wd_dpi(window) / 96 + 1
+        if w > wide + 2 * edge or h > high + edge {
+            let x = max(left, min(left + wide - min(w, wide), read_i32(r)))
+            let y = max(top, min(top + high - min(h, high), read_i32(r + 4)))
+            win_calln(win_user(163, "SetWindowPos"), [window, 0, x, y, min(w, wide), min(h, high), 20])
+        }
+    }
+    free_bytes(r, 56)
+}
+
+@capabilities(all)
+fn wd_place_keep(window: i64) {
+    let p = mem_new(48)
+    write_i32(p, 44)
+    if win_u32(call2(win_user(157, "GetWindowPlacement"), window, p)) != 0 {
+        // minimized: as it was before
+        let show = win_u32(read_i32(p + 8))
+        let full = show == 3 or (show == 2 and win_u32(read_i32(p + 4)) & 2 != 0)
+        let mut line = if full { "1" } else { "0" }
+        for i in 0..4 { line = line + " " + to_string(read_i32(p + 28 + i * 4)) }
+        line = line + " " + to_string(wd_dpi(window))
+        if cfg_read_file(wd_place_file()) != line { cfg_write_file(wd_place_file(), line) }
+    }
+    free_bytes(p, 48)
+}
+
+// Size and scale of the inside, now.
+@capabilities(all)
+fn wd_inside(window: i64) {
+    let r = mem_new(16)
+    call2(win_user(158, "GetClientRect"), window, r)
+    pn_resize(read_i32(r + 8), read_i32(r + 12), wd_dpi(window))
+    free_bytes(r, 16)
+}
+
+@capabilities(all)
+fn wd_nothing(e: i64) -> i64 { return 0 }
+
+// Opens the window and runs it. `port` and the one-time `code` are knet's.
+// 0: it was closed. 2: its files are damaged. 3: Windows did not open it.
+@capabilities(all)
+fn wd_run(port: i64, code: str) -> i64 {
+    if not pn_begin(cfg_program() + "\\ui") { return 2 }
+    ak_open(port, code)
+    let title = "knet"
+    let window = kryos_win_open(win_ptr(title), len(title), 1180, 780, 720, 380)
+    if window == 0 { return 3 }
+    pn_put(PN_HWND, window)
+    write_i64(AK + AK_OWNER, window)
+    wd_paint_bar(window)
+    let full = wd_place_back(window)
+    wd_settings()
+    wd_inside(window)
+    gx_into(window)
+    act_start()
+    // there is something in it when it shows
+    pn_show()
+    call2(win_user(159, "ShowWindow"), window, if full { 3 } else { 1 })
+    call1(win_user(39, "SetForegroundWindow"), window)
+    pn_loop(wd_nothing)
+    wd_place_keep(window)
+    kryos_win_close()
+    return 0
+}

@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Test stand-in. Slot 398: 1 the adapter carries everything. Slot 395 counts
+// the questions asked the way the PC's programs do.
+use mem
+
+@capabilities(ffi)
+fn link_state() -> (str, str) { return (if g_get(398) == 1 { "up" } else { "off" }, "") }
+
+// Answers any question with the one record 203.0.113.5 (as text or address).
+@capabilities(ffi)
+fn link_dns(msg: i64, n: i64, out: i64, room: i64) -> i64 {
+    g_add(395, 1)
+    let mut end = 12
+    while get8(msg + end) != 0 { end = end + get8(msg + end) + 1 }
+    end = end + 5
+    mem_copy(out, msg, end)
+    put8(out + 2, 129)
+    put8(out + 3, 128)
+    put16(out + 6, 1)
+    put16(out + 8, 0)
+    put16(out + 10, 0)
+    let kind = get16(msg + end - 4)
+    let r = out + end
+    put16(r, 49164)
+    put16(r + 2, kind)
+    put16(r + 4, 1)
+    put32(r + 6, 0)
+    let data = r + 12
+    if kind == 16 {
+        put16(r + 10, 12)
+        put8(data, 11)
+        mem_copy(data + 1, str_to_ptr("203.0.113.5"), 11)
+        return end + 24
+    }
+    put16(r + 10, 4)
+    put32(data, 3405803781)
+    return end + 16
+}

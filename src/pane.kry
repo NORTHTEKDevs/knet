@@ -1,0 +1,1534 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// knet's own window: everything a browser would do by itself. What the page shows comes from
+// v_app.kry, what a click or a key does is in act.kry. Here: the tree on the screen and what
+// lasts from one drawing to the next, pointer, keyboard, fields, lists, scrolling, painting.
+//
+// Places: px are pixels of the screen, u is 1/64 CSS pixel (layout), v is 1/64 px (painting).
+// A node belongs to one tree. Whatever can make a new one is followed by looking again, by key.
+use mem
+use win
+use json
+use doc
+use store
+use gfx
+use look
+use lay
+use draw
+use ask
+use act
+use edit
+use frame
+use v_model
+use v_app
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_win_open(title: i64, len: i64, w: i64, h: i64, min_w: i64, min_h: i64) -> i64
+    fn kryos_win_next(out: i64, ms: i64) -> i64
+    fn kryos_win_cursor(kind: i64) -> i64
+    fn kryos_win_caret(x: i64, y: i64, h: i64) -> i64
+    fn kryos_win_drawn() -> i64
+    fn kryos_win_text(out: i64, room: i64) -> i64
+    fn kryos_win_close() -> i64
+    fn kryos_win_same(a: i64, b: i64, n: i64) -> i64
+}
+
+let PN_ROOT = 0          // the tree, 0: none yet
+let PN_STALE = 1         // 1: what the page shows has changed, the tree is old
+let PN_LAID = 2          // 1: its boxes have their places
+let PN_DIRTY = 3         // 1: paint
+let PN_W = 4             // the inside, px
+let PN_H = 5
+let PN_DPI = 6
+let PN_HWND = 7          // 0: there is no window, as in the tests
+let PN_SMALL = 8         // 1: minimized
+let PN_CALM = 9          // 1: Windows was asked for less motion
+let PN_TURN = 10         // counts the trees
+let PN_X = 11            // the pointer, px
+let PN_Y = 12
+let PN_HERE = 13         // 1: it is over the window
+let PN_OVER = 14         // what is under it: key, node
+let PN_OVER_N = 15
+let PN_BAR = 16          // 1: its scrollbar
+let PN_DOWN = 17         // what the left button went down on (key), 0: it is up
+let PN_HELD = 18         // the button Space is held on
+let PN_TIMES = 19        // clicks in a row, when and where the last one was
+let PN_TIMES_AT = 20
+let PN_TIMES_X = 21
+let PN_TIMES_Y = 22
+let PN_WHO = 23          // who has the keyboard: key, node. 0: nobody
+let PN_WHO_N = 24
+let PN_RING = 25         // 1: and it shows
+let PN_KEYED = 26        // 1: a key came later than the last press of the mouse
+let PN_MOUSED = 27       // 1: the mouse gave it
+let PN_ACTIVE = 28       // 1: the window itself has the keyboard
+let PN_TRAIL = 30        // keys from who has it up to the top, then 0
+let PN_RECS = 31         // records by key
+let PN_DRAG = 32         // 0 nothing, 1 a scrollbar, 2 the text of a field, 3 words
+let PN_DRAG_KEY = 33
+let PN_DRAG_AT = 34      // where the scrollbar was taken, v from its top
+let PN_FROM = 35         // selected words: where it began (key of the words, byte) and where it is now
+let PN_FROM_AT = 36
+let PN_TO = 37
+let PN_TO_AT = 38
+let PN_TIP = 39          // what has a hint (key), and when it comes, ms, 0: not
+let PN_TIP_AT = 40
+let PN_LIST = 41         // 0 none, 1 the choices of a select, 2 the menu of the right button
+let PN_LIST_KEY = 42     // whose
+let PN_LIST_AT = 43      // the marked line, how many there are
+let PN_LIST_N = 44
+let PN_GLIDE = 45        // what is scrolling by itself (key): from, to, since
+let PN_GLIDE_FROM = 46
+let PN_GLIDE_TO = 47
+let PN_GLIDE_AT = 48
+let PN_BLINK = 49        // when the caret began to blink
+let PN_LIT = 50          // 1: it was painted
+let PN_EATEN = 51        // 1: the key that is down has done its work, so its letter is none
+let PN_DRAWN = 52        // how many pictures were painted
+let PN_ROOM = 53         // u for an open menu
+let PN_NOTCH = 54        // CSS px a notch of the wheel moves
+let PN_FRAME = 55        // when the next picture of a movement is due, 0: nothing moves
+let PN_BLINKS = 56       // ms the caret is on, and off
+let PN_TWICE = 57        // ms for a double click
+let PN_END = 58          // 1: the window was asked to close
+let PN_SHAPE = 59        // of the pointer: 0 arrow, 1 hand, 2 text
+let PN_PLACED = 60       // when the window's new place is written down, ms, 0: it is
+let PN_UP = 61           // 1: the open menu lies above its button. Whose menu, and how high the window was then
+let PN_UP_OF = 62
+let PN_UP_HIGH = 63
+let PN_SLOTS = 72
+
+let PN: i64 = pn_new()
+
+@capabilities(all)
+fn pn_new() -> i64 {
+    let p = mem_new(PN_SLOTS * 8)
+    ptr_write_i64(p, PN_DPI, 96)
+    ptr_write_i64(p, PN_ACTIVE, 1)
+    ptr_write_i64(p, PN_TRAIL, mem_new(65 * 8))
+    ptr_write_i64(p, PN_RECS, mem_new(1024 * 8))
+    ptr_write_i64(p, PN_NOTCH, 100)
+    ptr_write_i64(p, PN_BLINKS, 530)
+    ptr_write_i64(p, PN_TWICE, 500)
+    return p
+}
+
+@capabilities(ffi)
+fn pn(slot: i64) -> i64 { return ptr_read_i64(PN, slot) }
+@capabilities(ffi)
+fn pn_put(slot: i64, v: i64) { ptr_write_i64(PN, slot, v) }
+
+@capabilities(ffi)
+fn pn_key(n: i64) -> i64 { return if n == 0 { 0 } else { ptr_read_i64(n + N_KEY, 0) } }
+// The window's inside and lengths in it, in u.
+@capabilities(ffi)
+fn pn_u(px: i64) -> i64 { return px * 6144 / pn(PN_DPI) }
+@capabilities(ffi)
+fn pn_wide() -> i64 { return pn_u(pn(PN_W)) }
+@capabilities(ffi)
+fn pn_high() -> i64 { return pn_u(pn(PN_H)) }
+// u as CSS writes it.
+@capabilities(all)
+fn pn_css(u: i64) -> str {
+    let v = max(0, u)
+    let part = v % 64 * 15625
+    return to_string(v / 64) + "." + substr(to_string(1000000 + part), 1, 7) + "px"
+}
+
+// The sooner of two times; 0 is never.
+fn pn_sooner(a: i64, b: i64) -> i64 { return if a == 0 { b } elif b == 0 { a } else { min(a, b) } }
+
+// --- what lasts ------------------------------------------------------------------------------------
+// The record of this key (R_ in draw.kry), 0 when there is none and none is wanted.
+@capabilities(all)
+fn pn_rec(key: i64, make: bool) -> i64 {
+    let at = pn(PN_RECS) + (key & 1023) * 8
+    let mut r = read_i64(at)
+    while r != 0 and read_i64(r + R_KEY) != key { r = read_i64(r) }
+    if r == 0 and make {
+        r = mem_new(R_SIZE)
+        write_i64(r, read_i64(at))
+        write_i64(r + R_KEY, key)
+        write_i64(r + R_BORN, mem_ms())
+        write_i64(r + R_ROLL, -1)
+        write_i64(at, r)
+    }
+    return r
+}
+
+// Forgets what is no longer on the page.
+@capabilities(all)
+fn pn_sweep() {
+    let turn = pn(PN_TURN)
+    for i in 0..1024 {
+        let mut at = pn(PN_RECS) + i * 8
+        while read_i64(at) != 0 {
+            let r = read_i64(at)
+            if read_i64(r + R_SEEN) >= turn { at = r }
+            else {
+                write_i64(at, read_i64(r))
+                if read_i64(r + R_TEXT) != 0 { free_bytes(read_i64(r + R_TEXT), read_i64(r + R_ROOM)) }
+                ed_forget(r + R_BEFORE)
+                ed_forget(r + R_AGAIN)
+                free_bytes(r, R_SIZE)
+            }
+        }
+    }
+}
+
+// The node with this key in the tree of now, 0: gone.
+@capabilities(all)
+fn pn_node(key: i64) -> i64 {
+    let root = pn_tree()
+    if key == 0 { return 0 }
+    if key == pn(PN_WHO) { return pn(PN_WHO_N) }
+    if key == pn(PN_OVER) { return pn(PN_OVER_N) }
+    let mut n = root
+    while n != 0 and ptr_read_i64(n + N_KEY, 0) != key { n = d_after(n, root) }
+    return n
+}
+
+// --- the tree -----------------------------------------------------------------------------------------
+// What the page shows has changed. The tree is made when somebody asks for it.
+@capabilities(all)
+fn pn_render() { pn_put(PN_STALE, 1) }
+
+@capabilities(all)
+fn pn_tree() -> i64 {
+    if pn(PN_STALE) == 1 or pn(PN_ROOT) == 0 { pn_build() }
+    return pn(PN_ROOT)
+}
+
+@capabilities(all)
+fn pn_build() {
+    pn_put(PN_STALE, 0)
+    uturn("wide", pn_wide() >= 92160 and pn_high() >= 51200)
+    let old = pn(PN_ROOT)
+    let row = if pn(PN_WHO_N) == 0 { 0 } else { d_near(pn(PN_WHO_N), "data-row") }
+    let row_id = d_get(row, "data-row")
+    doc_begin()
+    let root = va_root()
+    pn_extras(root)
+    if pn(PN_ROOM) > 0 { css(root, "--room", pn_css(pn(PN_ROOM))) }
+    if pn(PN_UP) == 1 {
+        css(root, "--mtop", "auto")
+        css(root, "--mbottom", "calc(100% + 4px)")
+    }
+    d_identify(root, 0)
+    pn_rolls(root)
+    let same = old != 0 and pn_same(old, root)
+    if same { doc_back() }
+    else {
+        pn_put(PN_ROOT, root)
+        pn_put(PN_LAID, 0)
+        pn_put(PN_DIRTY, 1)
+        pn_put(PN_TURN, pn(PN_TURN) + 1)
+    }
+    pn_visit(pn(PN_ROOT), same)
+    if same { return }
+    // Who had the keyboard is gone: stay at the same place in the list.
+    if row != 0 and pn(PN_WHO) == 0 {
+        let rows = pn_rows(root)
+        let mut to = 0
+        for r in rows { if to == 0 and d_get(r, "data-row") == row_id { to = r } }
+        if to == 0 and len(rows) > 0 { to = rows[max(0, min(act_index(pn_rows(old), row), len(rows) - 1))] }
+        if to != 0 { pn_focus(to, 0, false) }
+    }
+    act_drawn()
+}
+
+@capabilities(all)
+fn pn_rows(root: i64) -> [i64] {
+    let mut out: [i64] = []
+    let name = d_id("data-row")
+    let main = d_find(root, "id", "main", 0)
+    let mut n = main
+    while n != 0 {
+        if read_i64(n) == 1 and d_attr_find(n, name) != 0 { push(out, n) }
+        n = d_after(n, main)
+    }
+    return out
+}
+
+// Would the two trees look the same?
+@capabilities(all)
+fn pn_same(a: i64, b: i64) -> bool {
+    let kind = ptr_read_i64(a, 0)
+    if kind != ptr_read_i64(b, 0) or ptr_read_i64(a + N_KEY, 0) != ptr_read_i64(b + N_KEY, 0) { return false }
+    if kind == 2 {
+        let n = ptr_read_i64(a + N_TEXT_N, 0)
+        return n == ptr_read_i64(b + N_TEXT_N, 0) and kryos_win_same(ptr_read_i64(a + N_TEXT, 0), ptr_read_i64(b + N_TEXT, 0), n) == 1
+    }
+    if ptr_read_i64(a + N_TAG, 0) != ptr_read_i64(b + N_TAG, 0) { return false }
+    let x = ptr_read_i64(a + N_CLASSES, 0)
+    let y = ptr_read_i64(b + N_CLASSES, 0)
+    if (x == 0) != (y == 0) { return false }
+    if x != 0 and (read_i64(x) != read_i64(y) or kryos_win_same(x, y, (read_i64(x) + 1) * 8) != 1) { return false }
+    if not pn_same_list(ptr_read_i64(a + N_ATTRS, 0), ptr_read_i64(b + N_ATTRS, 0)) { return false }
+    if not pn_same_list(ptr_read_i64(a + N_INLINE, 0), ptr_read_i64(b + N_INLINE, 0)) { return false }
+    let mut c = ptr_read_i64(a + N_FIRST, 0)
+    let mut d = ptr_read_i64(b + N_FIRST, 0)
+    while c != 0 and d != 0 {
+        if not pn_same(c, d) { return false }
+        c = ptr_read_i64(c + N_NEXT, 0)
+        d = ptr_read_i64(d + N_NEXT, 0)
+    }
+    return c == d
+}
+
+@capabilities(all)
+fn pn_same_list(from: i64, other: i64) -> bool {
+    let mut a = from
+    let mut b = other
+    while a != 0 and b != 0 {
+        if ptr_read_i64(a, 1) != ptr_read_i64(b, 1) or ptr_read_i64(a, 3) != ptr_read_i64(b, 3) { return false }
+        if kryos_win_same(ptr_read_i64(a, 2), ptr_read_i64(b, 2), ptr_read_i64(a, 3)) != 1 { return false }
+        a = ptr_read_i64(a, 0)
+        b = ptr_read_i64(b, 0)
+    }
+    return a == b
+}
+
+// A character of an address that is new rolls in; those of the first drawing do not.
+@capabilities(all)
+fn pn_rolls(root: i64) {
+    let tag = d_id("i")
+    let name = d_id("data-roll")
+    let turn = pn(PN_TURN) + 1
+    let mut around = 0
+    let mut had = false
+    let mut count = 0
+    let mut n = root
+    while n != 0 {
+        if ptr_read_i64(n + N_TAG, 0) == tag and ptr_read_i64(n, 0) == 1 and d_attr_find(n, name) != 0 {
+            if read_i64(n + N_PARENT) != around {
+                around = read_i64(n + N_PARENT)
+                count = 0
+                had = pn_rec(pn_key(around), false) != 0
+                write_i64(pn_rec(pn_key(around), true) + R_SEEN, turn)
+            }
+            let mut r = pn_rec(pn_key(n), false)
+            if r == 0 {
+                r = pn_rec(pn_key(n), true)
+                if had {
+                    write_i64(r + R_ROLL, count * 14)
+                    count = count + 1
+                }
+            }
+            write_i64(r + R_SEEN, turn)
+            if read_i64(r + R_ROLL) >= 0 {
+                put(n, "class", "roll")
+                css(n, "animation-delay", to_string(read_i64(r + R_ROLL)) + "ms")
+            }
+        }
+        n = d_after(n, root)
+    }
+}
+
+// Goes through a new tree once: fields take what the page gives them, and those that had the
+// keyboard, the pointer or the button are found again. `same`: the tree stayed, only the fields.
+@capabilities(all)
+fn pn_visit(root: i64, same: bool) {
+    let input = dr_id(I_INPUT)
+    let picks = dr_id(I_SELECT)
+    let who = pn(PN_WHO)
+    let over = pn(PN_OVER)
+    let mut who_n = 0
+    let mut over_n = 0
+    let mut n = root
+    while n != 0 {
+        if ptr_read_i64(n, 0) == 1 {
+            let tag = ptr_read_i64(n + N_TAG, 0)
+            if tag == input or tag == picks { pn_follow(n) }
+            let key = ptr_read_i64(n + N_KEY, 0)
+            if key == who { who_n = n }
+            if key == over { over_n = n }
+        }
+        n = d_after(n, root)
+    }
+    if same { return }
+    if who == 0 or who_n == 0 or d_there(who_n, "disabled") {
+        pn_put(PN_WHO, 0)
+        who_n = 0
+    }
+    pn_put(PN_WHO_N, who_n)
+    pn_put(PN_OVER_N, if over == 0 { 0 } else { over_n })
+    pn_chain(if over == 0 { 0 } else { over_n }, 1, true)
+    if who_n != 0 {
+        pn_chain(who_n, 8, true)
+        write_i64(who_n + N_FLAGS, read_i64(who_n + N_FLAGS) | 4 | (pn(PN_RING) * 2))
+        pn_trail(who_n)
+    }
+}
+
+// Where Tab goes on when who has the keyboard is no longer there.
+@capabilities(all)
+fn pn_trail(n: i64) {
+    let mut at = n
+    let mut i = 0
+    while at != 0 and i < 64 {
+        write_i64(pn(PN_TRAIL) + i * 8, pn_key(at))
+        at = read_i64(at + N_PARENT)
+        i = i + 1
+    }
+    write_i64(pn(PN_TRAIL) + i * 8, 0)
+}
+
+// --- styles that follow pointer and keyboard ---------------------------------------------------------------
+@capabilities(all)
+fn pn_chain(n: i64, bit: i64, on: bool) {
+    let mut at = n
+    while at != 0 {
+        let f = read_i64(at + N_FLAGS)
+        write_i64(at + N_FLAGS, if on { f | bit } else { f - (f & bit) })
+        at = read_i64(at + N_PARENT)
+    }
+}
+
+// The outermost around n that is not around m as well, 0: there is none.
+@capabilities(all)
+fn pn_outer(n: i64, m: i64) -> i64 {
+    let mut at = n
+    let mut top = 0
+    while at != 0 and not d_inside(m, at) {
+        if read_i64(at + N_PARENT) != 0 { top = at }
+        at = read_i64(at + N_PARENT)
+    }
+    return top
+}
+
+// The state `bit` leaves a and what is around it and comes to b.
+@capabilities(all)
+fn pn_shift(a: i64, b: i64, bit: i64) {
+    pn_chain(a, bit, false)
+    pn_chain(b, bit, true)
+    pn_again(a, b)
+}
+
+@capabilities(all)
+fn pn_again(a: i64, b: i64) {
+    if pn(PN_LAID) == 0 { return }
+    let x = pn_outer(a, b)
+    let y = pn_outer(b, a)
+    if x != 0 { pn_restyle(x) }
+    if y != 0 { pn_restyle(y) }
+}
+
+// Styles of n and all that is in it again. What pointer and keyboard change in app.css moves
+// nothing, so the boxes stay.
+@capabilities(all)
+fn pn_restyle(n: i64) {
+    let mut box = read_i64(n + N_PARENT)
+    while box != 0 and read_i64(read_i64(box + N_STYLE) + S_CONTAINER) != 1 { box = read_i64(box + N_PARENT) }
+    let had = read_i64(LK + LK_CQW)
+    if box != 0 { write_i64(LK + LK_CQW, pn_content(box)) }
+    lk_walk(n, lk_above(n))
+    write_i64(LK + LK_CQW, had)
+    let mut c = n
+    while c != 0 {
+        if read_i64(c) == 1 {
+            if read_i64(read_i64(c + N_STYLE) + S_CONTAINER) == 1 { lk_container(c, pn_content(c)) }
+            if read_i64(c + L_BEFORE) != 0 and read_i64(c + N_BEFORE) != 0 { write_i64(read_i64(c + L_BEFORE) + N_STYLE, read_i64(c + N_BEFORE)) }
+            if read_i64(c + L_AFTER) != 0 and read_i64(c + N_AFTER) != 0 { write_i64(read_i64(c + L_AFTER) + N_STYLE, read_i64(c + N_AFTER)) }
+        }
+        c = d_after(c, n)
+    }
+    pn_settle(n)
+    pn_put(PN_DIRTY, 1)
+}
+
+// Of n alone.
+@capabilities(all)
+fn pn_own(n: i64) {
+    if pn(PN_LAID) == 0 { return }
+    let mut box = read_i64(n + N_PARENT)
+    while box != 0 and read_i64(read_i64(box + N_STYLE) + S_CONTAINER) != 1 { box = read_i64(box + N_PARENT) }
+    let had = read_i64(LK + LK_CQW)
+    if box != 0 { write_i64(LK + LK_CQW, pn_content(box)) }
+    let s = lk_style(n)
+    write_i64(LK + LK_CQW, had)
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 2 { write_i64(c + N_STYLE, s) }
+        c = read_i64(c + N_NEXT)
+    }
+    write_i64(DR + DR_NOW, mem_ms())
+    pn_one(n, pn_key(n), mem_ms())
+    pn_put(PN_DIRTY, 1)
+}
+
+@capabilities(all)
+fn pn_content(n: i64) -> i64 {
+    let s = read_i64(n + N_STYLE)
+    let w = read_i64(n + L_W)
+    return w - read_i64(s + S_BL) - read_i64(s + S_BR) - ln(read_i64(s + S_PL), w) - ln(read_i64(s + S_PR), w)
+}
+
+// --- places --------------------------------------------------------------------------------------------------
+// Tree and boxes are those of now.
+@capabilities(all)
+fn pn_fresh() {
+    pn_tree()
+    if pn(PN_LAID) == 1 { return }
+    pn_lay()
+    // some of the page depends on the room it has
+    if pn_measure() {
+        pn_render()
+        pn_tree()
+        if pn(PN_LAID) == 0 { pn_lay() }
+    }
+}
+
+@capabilities(all)
+fn pn_lay() {
+    let root = pn(PN_ROOT)
+    lk_view(pn_wide(), pn_high(), pn(PN_CALM) == 1)
+    gt_tick()
+    ly_page(root, pn_wide(), pn_high())
+    pn_put(PN_LAID, 1)
+    pn_put(PN_DIRTY, 1)
+    pn_settle(root)
+    pn_sweep()
+}
+
+// The chart takes what is left of the window, the list beside it as many rows as fit, and an
+// open menu ends where the window does. One that does not fit under its button opens upwards
+// when there is more room above, up to where the page begins, and stays up until it is shut.
+// True: one of these is different now.
+@capabilities(all)
+fn pn_measure() -> bool {
+    let root = pn(PN_ROOT)
+    let mut again = false
+    let plot = d_find_class(root, "plot", 0)
+    if plot != 0 {
+        let w = (read_i64(plot + L_CW) + 32) / 64
+        let h = (read_i64(plot + L_CH) + 32) / 64
+        if w > 0 and (w != un("chartW", 0) or h != un("chartH", 84)) {
+            uset_n("chartW", w)
+            uset_n("chartH", h)
+            again = true
+        }
+    }
+    let list = d_find_class(root, "lrows", 0)
+    let first = if list == 0 { 0 } else { read_i64(list + N_FIRST) }
+    if first != 0 and (read_i64(first + L_H) + 32) / 64 > 0 {
+        let fit = max(3, (read_i64(list + L_CH) + 32) / 64 / ((read_i64(first + L_H) + 32) / 64))
+        if fit != un("liveRows", 4) {
+            uset_n("liveRows", fit)
+            again = true
+        }
+    }
+    let mut n = d_find(root, "aria-expanded", "true", 0)
+    while n != 0 and not d_has(read_i64(n + N_PARENT), "picker") { n = d_find(root, "aria-expanded", "true", n) }
+    let was = pn(PN_UP)
+    if n == 0 {
+        pn_put(PN_UP, 0)
+        pn_put(PN_UP_OF, 0)
+        return again
+    }
+    let r = pn_place(n)
+    let below = pn_high() - r.1 - r.3 - 896
+    let above = r.1 - pn_place(d_find(root, "id", "main", 0)).1 - 896
+    if pn(PN_UP_OF) != pn_key(n) or pn(PN_UP_HIGH) != pn_high() {
+        pn_put(PN_UP_OF, pn_key(n))
+        pn_put(PN_UP_HIGH, pn_high())
+        pn_put(PN_UP, 0)
+    }
+    let menu = d_find_class(read_i64(n + N_PARENT), "menu", 0)
+    if menu != 0 and above > below and read_i64(menu + L_H) + pn_hidden(menu) + pn_hidden(d_find_class(menu, "scroll", 0)) > below { pn_put(PN_UP, 1) }
+    let room = max(7040, if pn(PN_UP) == 1 { above } else { below })
+    if room != pn(PN_ROOM) or was != pn(PN_UP) {
+        pn_put(PN_ROOM, room)
+        again = true
+    }
+    return again
+}
+
+// How much of n's content is out of sight.
+@capabilities(all)
+fn pn_hidden(n: i64) -> i64 { return if n == 0 { 0 } else { max(0, read_i64(n + L_SH) - read_i64(n + L_CH)) } }
+
+// n in the tree of now, laid out. A tree that was only just made has neither styles nor boxes
+// yet: whoever measures something asks for this first. 0: it is not there any more.
+@capabilities(all)
+fn pn_laid(n: i64) -> i64 {
+    let key = pn_key(n)
+    pn_fresh()
+    return pn_node(key)
+}
+
+// Everything that moves, scrolls or is typed in gets its record, and what has changed sets out.
+@capabilities(all)
+fn pn_settle(top: i64) {
+    let now = mem_ms()
+    write_i64(DR + DR_NOW, now)
+    let mut n = top
+    while n != 0 {
+        if ptr_read_i64(n, 0) == 1 {
+            if ptr_read_i64(n + L_SKIP, 0) == 1 {
+                pn_seen(n)
+                n = d_past(n, top)
+                continue
+            }
+            let key = ptr_read_i64(n + N_KEY, 0)
+            pn_one(n, key, now)
+            if ptr_read_i64(n + L_BEFORE, 0) != 0 { pn_one(ptr_read_i64(n + L_BEFORE, 0), d_mix(key, 1), now) }
+            if ptr_read_i64(n + L_AFTER, 0) != 0 { pn_one(ptr_read_i64(n + L_AFTER, 0), d_mix(key, 2), now) }
+        }
+        n = d_after(n, top)
+    }
+}
+
+// Hidden, but not gone: what lasts of it stays.
+@capabilities(all)
+fn pn_seen(top: i64) {
+    let mut n = top
+    while n != 0 {
+        let r = if read_i64(n) == 1 { pn_rec(pn_key(n), false) } else { 0 }
+        if r != 0 { write_i64(r + R_SEEN, max(read_i64(r + R_SEEN), pn(PN_TURN))) }
+        n = d_after(n, top)
+    }
+}
+
+@capabilities(all)
+fn pn_one(n: i64, key: i64, now: i64) {
+    let s = ptr_read_i64(n + N_STYLE, 0)
+    if s == 0 { return }
+    let anim = ptr_read_i64(s + S_ANIM, 0)
+    let scrolls = ptr_read_i64(s + S_OVER_Y, 0) == 2
+    let bar = ptr_read_i64(n + N_TAG, 0) == dr_id(I_PROGRESS)
+    let moves = ptr_read_i64(s + S_TRANS_BACK, 0) + ptr_read_i64(s + S_TRANS_COLOR, 0) + ptr_read_i64(s + S_TRANS_MOVE, 0)
+    let mut r = ptr_read_i64(n + N_NOW, 0)
+    if r == 0 {
+        // one that has just stopped moving still has its record
+        r = pn_rec(key, moves != 0 or anim != 0 or scrolls or bar)
+        if r == 0 { return }
+        write_i64(n + N_NOW, r)
+    }
+    write_i64(r + R_SEEN, max(read_i64(r + R_SEEN), pn(PN_TURN)))
+    let old = read_i64(r + R_READY) == 1
+    write_i64(r + R_READY, 1)
+    if anim != read_i64(r + R_ANIM) {
+        write_i64(r + R_ANIM, anim)
+        write_i64(r + R_BORN, now)
+    }
+    pn_turns(r, R_BACK, ptr_read_i64(s + S_BACK, 0), ptr_read_i64(s + S_TRANS_BACK, 0), old, now)
+    pn_turns(r, R_INK, ptr_read_i64(s + S_COLOR, 0), ptr_read_i64(s + S_TRANS_COLOR, 0), old, now)
+    pn_turns(r, R_MOVE, ln(ptr_read_i64(s + S_MOVE_X, 0), ptr_read_i64(n + L_W, 0)), ptr_read_i64(s + S_TRANS_MOVE, 0), old, now)
+    if bar {
+        let most = dr_num(n, I_MAX)
+        pn_turns(r, R_PART, if most > 0 { min(1000, dr_num(n, I_VALUE) * 1000 / most) } else { 0 }, if pn(PN_CALM) == 1 { 0 } else { 200 }, old, now)
+    }
+    if scrolls { write_i64(r + R_Y, max(0, min(read_i64(r + R_Y), pn_most(n)))) }
+}
+
+// One thing that changes over `ms`: it sets out from where it is now.
+@capabilities(all)
+fn pn_turns(r: i64, what: i64, to: i64, ms: i64, old: bool, now: i64) {
+    let had = read_i64(r + what + 8)
+    if old and had == to { return }
+    let mut at = to
+    let mut since = 0
+    if old and ms > 0 {
+        since = now
+        at = had
+        if read_i64(r + what + 16) != 0 {
+            if what == R_BACK or what == R_INK { at = dr_color_now(r, what, had, ms) }
+            else { at = dr_between(read_i64(r + what), had, dr_part(read_i64(r + what + 16), ms, if what == R_MOVE { E_OUT } else { E_EASE })) }
+        }
+    }
+    write_i64(r + what, at)
+    write_i64(r + what + 8, to)
+    write_i64(r + what + 16, since)
+}
+
+// The box of n (left, top, width, height) in the window, u, as the tree it belongs to was laid out.
+@capabilities(all)
+fn pn_place(n: i64) -> (i64, i64, i64, i64) {
+    let mut x = read_i64(n + L_X)
+    let mut y = read_i64(n + L_Y)
+    let mut at = n
+    while read_i64(at + N_PARENT) != 0 {
+        at = read_i64(at + N_PARENT)
+        let r = read_i64(at + N_NOW)
+        x = x + read_i64(at + L_X) - (if r == 0 { 0 } else { read_i64(r + R_X) })
+        y = y + read_i64(at + L_Y) - (if r == 0 { 0 } else { read_i64(r + R_Y) })
+    }
+    return (x, y, read_i64(n + L_W), read_i64(n + L_H))
+}
+
+@capabilities(all)
+fn pn_rect(n: i64) -> (i64, i64, i64, i64) {
+    if pn(PN_LAID) == 1 or n == 0 { return if n == 0 { (0, 0, 0, 0) } else { pn_place(n) } }
+    let key = pn_key(n)
+    pn_fresh()
+    let m = pn_node(key)
+    return if m == 0 { (0, 0, 0, 0) } else { pn_place(m) }
+}
+
+// --- scrolling -----------------------------------------------------------------------------------------------------
+@capabilities(all)
+fn pn_most(n: i64) -> i64 {
+    let much = read_i64(n + L_SH) - read_i64(n + L_CH)
+    return if much > 63 { much } else { 0 }
+}
+
+@capabilities(all)
+fn pn_scrolls(n: i64) -> bool {
+    let s = read_i64(n + N_STYLE)
+    return read_i64(n) == 1 and s != 0 and read_i64(s + S_OVER_Y) == 2 and read_i64(n + N_NOW) != 0
+}
+
+@capabilities(all)
+fn pn_scroll(n: i64, y: i64) {
+    if n == 0 { return }
+    let r = pn_rec(pn_key(n), true)
+    if pn(PN_GLIDE) == pn_key(n) { pn_put(PN_GLIDE, 0) }
+    write_i64(r + R_SEEN, max(read_i64(r + R_SEEN), pn(PN_TURN)))
+    if read_i64(r + R_Y) != y {
+        write_i64(r + R_Y, y)
+        pn_put(PN_DIRTY, 1)
+    }
+}
+
+// n comes into view in everything that scrolls around it: not at all when it is there, in the
+// middle when it was out of sight, else (or `nearest`) just as far as needed.
+@capabilities(all)
+fn pn_into_view(n: i64, nearest: bool) {
+    if n == 0 { return }
+    let key = pn_key(n)
+    pn_fresh()
+    let m = pn_node(key)
+    if m == 0 { return }
+    let high = read_i64(m + L_H)
+    let mut y = read_i64(m + L_Y)
+    let mut at = read_i64(m + N_PARENT)
+    while at != 0 {
+        if pn_scrolls(at) and pn_most(at) > 0 {
+            let r = read_i64(at + N_NOW)
+            let view = read_i64(at + L_CH)
+            let top = y - read_i64(at + L_CY)
+            let had = read_i64(r + R_Y)
+            let mut to = had
+            // one that is cut on both sides stays as it is
+            if (top < had) != (top + high > had + view) {
+                let out = top + high <= had or top >= had + view
+                if out and not nearest { to = top - (view - high) / 2 }
+                elif (top < had) == (high <= view) { to = top }
+                else { to = top + high - view }
+            }
+            to = max(0, min(to, pn_most(at)))
+            if to != had { pn_scroll(at, to) }
+            y = y - to
+        }
+        let s = read_i64(at + N_STYLE)
+        if s != 0 and read_i64(s + S_POSITION) == 3 { break }
+        y = y + read_i64(at + L_Y)
+        at = read_i64(at + N_PARENT)
+    }
+}
+
+// What scrolls around n and still can in this direction.
+@capabilities(all)
+fn pn_scroller(n: i64, down: bool) -> i64 {
+    let mut at = n
+    while at != 0 {
+        if pn_scrolls(at) {
+            let y = if pn(PN_GLIDE) == pn_key(at) { pn(PN_GLIDE_TO) } else { read_i64(read_i64(at + N_NOW) + R_Y) }
+            if (down and y < pn_most(at)) or (not down and y > 0) { return at }
+        }
+        at = read_i64(at + N_PARENT)
+    }
+    return 0
+}
+
+// By `much` (u) from where it is or is going; `slow`: gliding.
+@capabilities(all)
+fn pn_scroll_by(n: i64, much: i64, slow: bool) {
+    if n == 0 { return }
+    let key = pn_key(n)
+    let had = read_i64(read_i64(n + N_NOW) + R_Y)
+    let to = max(0, min(pn_most(n), (if pn(PN_GLIDE) == key { pn(PN_GLIDE_TO) } else { had }) + much))
+    if not slow or pn(PN_CALM) == 1 {
+        pn_scroll(n, to)
+        return
+    }
+    pn_put(PN_GLIDE, key)
+    pn_put(PN_GLIDE_FROM, had)
+    pn_put(PN_GLIDE_TO, to)
+    pn_put(PN_GLIDE_AT, mem_ms())
+    pn_put(PN_DIRTY, 1)
+}
+
+// The next step of what glides.
+@capabilities(all)
+fn pn_glide(now: i64) {
+    let key = pn(PN_GLIDE)
+    if key == 0 { return }
+    let n = pn_node(key)
+    let r = if n == 0 { 0 } else { read_i64(n + N_NOW) }
+    let p = (now - pn(PN_GLIDE_AT)) * 65536 / 130
+    if r != 0 { write_i64(r + R_Y, max(0, min(pn_most(n), dr_between(pn(PN_GLIDE_FROM), pn(PN_GLIDE_TO), dr_ease(E_OUT, min(65536, p)))))) }
+    if r == 0 or p >= 65536 { pn_put(PN_GLIDE, 0) }
+}
+
+// --- painting ----------------------------------------------------------------------------------------------------------
+// Paints what is new, and then looks what lies under the pointer.
+@capabilities(all)
+fn pn_show() {
+    pn_fresh()
+    if pn(PN_DIRTY) == 0 { return }
+    let now = mem_ms()
+    pn_glide(now)
+    let who = pn(PN_WHO_N)
+    let types = who != 0 and pn(PN_ACTIVE) == 1 and pn_types(who)
+    if who != 0 and pn_types(who) { ed_slide(who) }
+    pn_put(PN_LIT, if types and (now - pn(PN_BLINK)) / pn(PN_BLINKS) % 2 == 0 { 1 } else { 0 })
+    write_i64(DR + DR_FIELD, if who != 0 and pn_types(who) { who } else { 0 })
+    write_i64(DR + DR_CARET, pn(PN_LIT))
+    pn_marks()
+    let mut done = dr_page(pn(PN_ROOT), pn(PN_W), pn(PN_H), pn(PN_DPI), now)
+    if done < 0 { done = dr_page(pn(PN_ROOT), pn(PN_W), pn(PN_H), pn(PN_DPI), now) }
+    if done < 0 {
+        pn_put(PN_FRAME, now + 200)
+        return
+    }
+    pn_put(PN_DIRTY, 0)
+    pn_put(PN_DRAWN, pn(PN_DRAWN) + 1)
+    pn_put(PN_FRAME, if pn(PN_GLIDE) != 0 or done == 2 { now + 15 } elif done == 1 { now + 50 } else { 0 })
+    if pn(PN_HWND) != 0 {
+        // until something of it was seen the inside stays dark
+        if not gx_lost() { kryos_win_drawn() }
+        if types and read_i64(DR + DR_CARET_X) >= 0 { kryos_win_caret(read_i64(DR + DR_CARET_X) / 64, read_i64(DR + DR_CARET_Y) / 64, read_i64(DR + DR_CARET_H) / 64) }
+    }
+    pn_point(false)
+}
+
+// Does what time asks for, and paints. When to look again, ms; 0: when something happens.
+@capabilities(all)
+fn pn_due() -> i64 {
+    let mut now = mem_ms()
+    let mut next = 0
+    if pn(PN_TIP_AT) != 0 {
+        if now >= pn(PN_TIP_AT) { pn_hint() } else { next = pn(PN_TIP_AT) }
+    }
+    if pn(PN_PLACED) != 0 {
+        if now >= pn(PN_PLACED) {
+            pn_put(PN_PLACED, 0)
+            wd_place_keep(pn(PN_HWND))
+        }
+        else { next = pn_sooner(next, pn(PN_PLACED)) }
+    }
+    if pn(PN_SMALL) == 1 or pn(PN_W) <= 0 or pn(PN_H) <= 0 { return next }
+    let who = pn(PN_WHO_N)
+    let types = who != 0 and pn(PN_ACTIVE) == 1 and pn_types(who)
+    if types and ((now - pn(PN_BLINK)) / pn(PN_BLINKS) % 2 == 0) != (pn(PN_LIT) == 1) { pn_put(PN_DIRTY, 1) }
+    if pn(PN_FRAME) != 0 and now >= pn(PN_FRAME) { pn_put(PN_DIRTY, 1) }
+    // what nobody saw is drawn again as soon as the display is on
+    if gx_lost() and gx_shows(GX) { pn_put(PN_DIRTY, 1) }
+    if pn(PN_STALE) == 1 or pn(PN_DIRTY) == 1 or pn(PN_LAID) == 0 {
+        // on another desktop of the window manager: nobody sees it
+        if pn(PN_HWND) != 0 and wd_hidden(pn(PN_HWND)) { return pn_sooner(next, now + 500) }
+        pn_show()
+        now = mem_ms()
+        if pn(PN_DIRTY) == 1 or pn(PN_STALE) == 1 { return pn_sooner(next, max(now + 1, pn(PN_FRAME))) }
+    }
+    next = pn_sooner(next, pn(PN_FRAME))
+    if gx_lost() { next = pn_sooner(next, now + 300) }
+    if types { next = pn_sooner(next, now + pn(PN_BLINKS) - (now - pn(PN_BLINK)) % pn(PN_BLINKS)) }
+    return next
+}
+
+// --- the pointer ----------------------------------------------------------------------------------------------------------
+@capabilities(all)
+fn pn_over() -> i64 {
+    pn_tree()
+    return pn(PN_OVER_N)
+}
+
+// Looks what is under the pointer in the picture on the screen, and tells the page. `moved`: a hand
+// moved it, not the page under it.
+@capabilities(all)
+fn pn_point(moved: bool) {
+    let hit = if pn(PN_HERE) == 1 { dr_hit(pn(PN_X) * 64 + 32, pn(PN_Y) * 64 + 32) } else { 0 }
+    let bar = hit & 1
+    let n = hit - bar
+    let key = pn_key(n)
+    let other = key != pn(PN_OVER)
+    pn_put(PN_BAR, bar)
+    if other {
+        let was = pn(PN_OVER_N)
+        pn_put(PN_OVER, key)
+        pn_put(PN_OVER_N, if key == 0 { 0 } else { n })
+        pn_shift(was, pn(PN_OVER_N), 1)
+    }
+    pn_shape(n, bar == 1)
+    if pn(PN_LIST) != 0 {
+        let line = if n == 0 { 0 } else { d_near(n, "data-line") }
+        if moved and line != 0 and act_whole(d_get(line, "data-line")) != pn(PN_LIST_AT) {
+            pn_put(PN_LIST_AT, act_whole(d_get(line, "data-line")))
+            pn_render()
+        }
+        return
+    }
+    if other or moved { pn_hint_for(n, moved) }
+    if (other or moved) and pn(PN_HERE) == 1 { act_over(pn(PN_OVER_N), pn_u(pn(PN_X))) }
+}
+
+@capabilities(all)
+fn pn_shape(n: i64, bar: bool) {
+    let s = if n == 0 { 0 } else { read_i64(n + N_STYLE) }
+    let c = if s == 0 or bar { 1 } else { read_i64(s + S_CURSOR) }
+    let mut shape = if c == 2 { 1 } elif c == 3 { 2 } else { 0 }
+    if c == 0 {
+        if pn_types(n) { shape = 2 }
+        elif not pn_presses(n) and read_i64(s + S_SELECT) != 1 {
+            let at = ed_words_at(n, pn_u(pn(PN_X)), pn_u(pn(PN_Y)), true)
+            if at.0 != 0 { shape = 2 }
+        }
+    }
+    pn_put(PN_SHAPE, shape)
+    if pn(PN_HWND) != 0 { kryos_win_cursor(shape) }
+}
+
+// Is n in something that is pressed rather than read?
+@capabilities(all)
+fn pn_presses(n: i64) -> bool {
+    let mut at = n
+    while at != 0 {
+        if d_is(at, "button") or d_is(at, "a") or d_is(at, "select") or d_is(at, "input") { return true }
+        at = read_i64(at + N_PARENT)
+    }
+    return false
+}
+
+@capabilities(all)
+fn pn_move(x: i64, y: i64) {
+    let moved = x != pn(PN_X) or y != pn(PN_Y) or pn(PN_HERE) == 0
+    pn_put(PN_X, x)
+    pn_put(PN_Y, y)
+    pn_put(PN_HERE, 1)
+    pn_show()
+    let drag = pn(PN_DRAG)
+    if drag != 0 { pn_fresh() }
+    if drag == 1 {
+        let n = pn_node(pn(PN_DRAG_KEY))
+        if n != 0 { pn_thumb_to(n, y * 64 - pn(PN_DRAG_AT)) }
+        return
+    }
+    if drag == 2 {
+        let n = pn_node(pn(PN_DRAG_KEY))
+        if n != 0 { ed_caret_at(n, pn_u(x), true) }
+        return
+    }
+    pn_point(moved)
+    if drag == 3 {
+        pn_fresh()
+        ed_words_to(pn(PN_OVER_N), pn_u(x), pn_u(y))
+    }
+}
+
+// The thumb of n's scrollbar with its top at `top`, v.
+@capabilities(all)
+fn pn_thumb_to(n: i64, top: i64) {
+    let out = mem_new(24)
+    let r = read_i64(n + N_NOW)
+    let place = pn_place(n)
+    let had = read_i64(r + R_Y)
+    write_i64(r + R_Y, 0)
+    let some = dr_thumb(n, r, place.1, out)
+    write_i64(r + R_Y, had)
+    if some and read_i64(out + 16) > 0 { pn_scroll(n, max(0, min(pn_most(n), (top - read_i64(out)) * pn_most(n) / read_i64(out + 16)))) }
+    free_bytes(out, 24)
+}
+
+// The scrollbar of n was pressed: on the thumb it is taken along, beside it the view goes a page further.
+@capabilities(all)
+fn pn_bar_down(n: i64, y: i64) {
+    let out = mem_new(24)
+    let place = pn_place(n)
+    if dr_thumb(n, read_i64(n + N_NOW), place.1, out) {
+        if y < read_i64(out) or y >= read_i64(out + 8) { pn_scroll_by(n, (if y < read_i64(out) { -7 } else { 7 }) * read_i64(n + L_CH) / 8, true) }
+        else {
+            pn_put(PN_DRAG, 1)
+            pn_put(PN_DRAG_KEY, pn_key(n))
+            pn_put(PN_DRAG_AT, y - read_i64(out))
+        }
+    }
+    free_bytes(out, 24)
+}
+
+@capabilities(all)
+fn pn_down(x: i64, y: i64, which: i64, marks: i64, when: i64) {
+    pn_put(PN_X, x)
+    pn_put(PN_Y, y)
+    pn_put(PN_HERE, 1)
+    pn_show()
+    pn_point(false)
+    pn_hint_off()
+    pn_fresh()
+    let n = pn(PN_OVER_N)
+    if which == 2 { return }
+    if pn(PN_LIST) != 0 {
+        if n == 0 or d_near(n, "data-line") == 0 { ed_list_end() }
+        return
+    }
+    pn_put(PN_KEYED, 0)
+    if pn(PN_BAR) == 1 {
+        if which == 0 and n != 0 { pn_bar_down(n, y * 64 + 32) }
+        return
+    }
+    if which == 0 {
+        // how many in a row, by when they were made: there may have been no time for them until now
+        let near = abs(x - pn(PN_TIMES_X)) * 96 <= 4 * pn(PN_DPI) and abs(y - pn(PN_TIMES_Y)) * 96 <= 4 * pn(PN_DPI)
+        pn_put(PN_TIMES, if near and pn(PN_TIMES) > 0 and win_u32(when - pn(PN_TIMES_AT)) <= pn(PN_TWICE) { pn(PN_TIMES) + 1 } else { 1 })
+        pn_put(PN_TIMES_AT, when)
+        pn_put(PN_TIMES_X, x)
+        pn_put(PN_TIMES_Y, y)
+        pn_put(PN_DOWN, pn_key(n))
+    }
+    let key = pn_key(n)
+    // the nearest one around that takes the keyboard gets it, else nobody has it
+    let mut to = n
+    while to != 0 and not pn_takes(to) { to = read_i64(to + N_PARENT) }
+    if to == 0 { pn_blur() } else { pn_focus(to, 1, false) }
+    // what was left may have changed the page
+    pn_fresh()
+    let m = pn_node(key)
+    if m == 0 { return }
+    let field = pn_types(m)
+    if which == 1 {
+        if field and not ed_in_selection(m, pn_u(x)) { ed_caret_at(m, pn_u(x), false) }
+        return
+    }
+    if d_is(m, "select") {
+        if not d_there(m, "disabled") { ed_list_of(m) }
+        pn_let_go()
+        return
+    }
+    if field {
+        ed_none()
+        let times = pn(PN_TIMES)
+        ed_caret_at(m, pn_u(x), marks & 4 != 0)
+        if times == 2 { ed_word_here(m) } elif times > 2 { ed_all(m) }
+        pn_put(PN_DRAG, if times == 1 { 2 } else { 0 })
+        pn_put(PN_DRAG_KEY, key)
+        return
+    }
+    if not pn_presses(m) and ed_words_from(m, pn_u(x), pn_u(y), pn(PN_TIMES), marks & 4 != 0) { pn_put(PN_DRAG, 3) }
+    elif pn_presses(m) { ed_none() }
+}
+
+// The button is up, or was taken away.
+@capabilities(all)
+fn pn_let_go() {
+    pn_put(PN_DOWN, 0)
+    pn_put(PN_DRAG, 0)
+}
+
+@capabilities(all)
+fn pn_up(x: i64, y: i64, which: i64, marks: i64) {
+    pn_put(PN_X, x)
+    pn_put(PN_Y, y)
+    pn_show()
+    pn_point(false)
+    pn_fresh()
+    let over = pn(PN_OVER_N)
+    if which == 1 {
+        if pn(PN_LIST) == 0 and pn(PN_BAR) == 0 { ed_menu_for(over, pn_u(x), pn_u(y)) }
+        return
+    }
+    if which != 0 { return }
+    if pn(PN_LIST) != 0 {
+        let line = if over == 0 { 0 } else { d_near(over, "data-line") }
+        if line != 0 { ed_list_take(act_whole(d_get(line, "data-line"))) }
+        return
+    }
+    let down = pn_node(pn(PN_DOWN))
+    let drag = pn(PN_DRAG)
+    let times = pn(PN_TIMES)
+    pn_let_go()
+    if drag == 1 or down == 0 or pn(PN_OVER_N) == 0 or pn(PN_BAR) == 1 { return }
+    // pressed here and let go there is a click on what is around both
+    let mut at = pn(PN_OVER_N)
+    while at != 0 and not d_inside(down, at) { at = read_i64(at + N_PARENT) }
+    if at != 0 { pn_click(at, times) }
+}
+
+// A click on n, by the mouse (which one in a row) or by a key (0): the page hears of it first,
+// then what it is does what it does by itself.
+@capabilities(all)
+fn pn_click(n: i64, times: i64) {
+    let mut b = n
+    while b != 0 and not (d_is(b, "button") or d_is(b, "a") or d_is(b, "input") or d_is(b, "label")) { b = read_i64(b + N_PARENT) }
+    if b != 0 and d_there(b, "disabled") { return }
+    let key = pn_key(b)
+    act_click(n, times)
+    let m = if key == 0 { 0 } else { pn_node(key) }
+    if m == 0 or d_there(m, "disabled") { return }
+    if d_is(m, "a") { ak_link(d_get(m, "href")) }
+    elif d_is(m, "button") and d_get(m, "type") != "button" { pn_send_off(m) }
+    elif pn_picks_files(m) { fl_go("choose", "") }
+    elif d_is(m, "label") {
+        let mut f = d_after(m, m)
+        while f != 0 and not (d_is(f, "input") or d_is(f, "select")) { f = d_after(f, m) }
+        if f != 0 { pn_focus(f, 1, false) }
+    }
+}
+
+@capabilities(all)
+fn pn_picks_files(n: i64) -> bool {
+    let f = if d_is(n, "label") { d_find(n, "type", "file", 0) } else { n }
+    return d_is(f, "input") and d_get(f, "type") == "file" and not d_there(f, "disabled")
+}
+
+// The form around n is sent off.
+@capabilities(all)
+fn pn_send_off(n: i64) {
+    let mut at = n
+    while at != 0 and not d_is(at, "form") { at = read_i64(at + N_PARENT) }
+    if at != 0 { act_submit(at) }
+}
+
+@capabilities(all)
+fn pn_wheel(x: i64, y: i64, turn: i64, marks: i64) {
+    if marks & 8 != 0 or turn == 0 { return }
+    pn_put(PN_X, x)
+    pn_put(PN_Y, y)
+    pn_put(PN_HERE, 1)
+    pn_show()
+    pn_point(false)
+    pn_hint_off()
+    pn_fresh()
+    let n = pn_scroller(pn(PN_OVER_N), turn < 0)
+    if n == 0 { return }
+    if pn(PN_LIST) != 0 and d_near_class(n, "drop") == 0 { return }
+    let much = if pn(PN_NOTCH) < 0 { read_i64(n + L_CH) * 7 / 8 } else { pn(PN_NOTCH) * 64 }
+    pn_scroll_by(n, 0 - turn * much / 120, turn % 120 == 0)
+}
+
+@capabilities(all)
+fn pn_leave_window() {
+    pn_put(PN_HERE, 0)
+    pn_hint_off()
+    if pn(PN_DRAG) == 0 {
+        pn_show()
+        pn_point(false)
+        act_left()
+    }
+}
+
+// --- hints -------------------------------------------------------------------------------------------------------------------
+@capabilities(all)
+fn pn_hint_for(n: i64, moved: bool) {
+    let from = if n == 0 or pn(PN_DOWN) != 0 { 0 } else { d_near(n, "title") }
+    let key = pn_key(from)
+    if key != pn(PN_TIP) {
+        pn_hint_off()
+        pn_put(PN_TIP, key)
+        if key != 0 { pn_put(PN_TIP_AT, mem_ms() + 600) }
+    }
+    elif moved and pn(PN_TIP_AT) != 0 { pn_put(PN_TIP_AT, mem_ms() + 600) }
+}
+
+@capabilities(all)
+fn pn_hint() {
+    pn_put(PN_TIP_AT, 0)
+    let text = d_get(pn_node(pn(PN_TIP)), "title")
+    if text == "" { return }
+    uset("pn.hint", text)
+    uset_n("pn.hintx", pn_u(pn(PN_X)))
+    uset_n("pn.hinty", pn_u(pn(PN_Y)))
+    pn_render()
+}
+
+@capabilities(all)
+fn pn_hint_off() {
+    pn_put(PN_TIP_AT, 0)
+    if uhas("pn.hint") {
+        udel_all("pn.hint")
+        pn_render()
+    }
+}
+
+// What the window itself adds to the page: a hint, the choices of a select, the menu of the right button.
+@capabilities(all)
+fn pn_extras(root: i64) {
+    if uhas("pn.hint") {
+        let x = un("pn.hintx", 0)
+        let y = un("pn.hinty", 0)
+        let n = el("div.balloon", ["role", "tooltip"], [say(us("pn.hint"))])
+        if x * 2 > pn_wide() { css(n, "right", pn_css(max(256, pn_wide() - x - 256))) } else { css(n, "left", pn_css(x)) }
+        if y + 5120 > pn_high() { css(n, "bottom", pn_css(pn_high() - y + 512)) } else { css(n, "top", pn_css(y + 1280)) }
+        d_add(root, n)
+    }
+    if pn(PN_LIST) != 0 { d_add(root, ed_list()) }
+}
+
+// --- the keyboard ------------------------------------------------------------------------------------------------------------------
+@capabilities(all)
+fn pn_focused() -> i64 {
+    pn_tree()
+    return pn(PN_WHO_N)
+}
+
+@capabilities(all)
+fn pn_who() -> i64 { return pn(PN_WHO) }
+
+// Is n a field to type in?
+@capabilities(all)
+fn pn_types(n: i64) -> bool {
+    if n == 0 or read_i64(n) != 1 or read_i64(n + N_TAG) != dr_id(I_INPUT) { return false }
+    return not dr_type_is(n, "file")
+}
+
+// Can n have the keyboard? By a click also what Tab passes by.
+@capabilities(all)
+fn pn_takes(n: i64) -> bool {
+    if n == 0 or read_i64(n) != 1 or d_there(n, "disabled") { return false }
+    return d_is(n, "button") or d_is(n, "input") or d_is(n, "select") or (d_is(n, "a") and d_there(n, "href")) or d_there(n, "tabindex")
+}
+
+// Does Tab stop at n?
+@capabilities(all)
+fn pn_stops(n: i64) -> bool {
+    if not pn_takes(n) or d_get(n, "tabindex") == "-1" { return false }
+    let s = read_i64(n + N_STYLE)
+    return s != 0 and read_i64(s + S_VISIBLE) == 1
+}
+
+// n gets the keyboard. how: 0 the page gives it, 1 the mouse, 2 Tab. scroll: and comes into view.
+@capabilities(all)
+fn pn_focus(n: i64, how: i64, scroll: bool) {
+    let key = pn_key(n)
+    if key == 0 or not pn_takes(n) { return }
+    if key == pn(PN_WHO) {
+        if how == 1 { pn_put(PN_MOUSED, 1) }
+        return
+    }
+    let was = pn_leave()
+    let m = pn_node(key)
+    if not pn_takes(m) { return }
+    let old = pn(PN_WHO_N)
+    let ring = pn_types(m) or pn(PN_KEYED) == 1 or (how != 1 and pn(PN_MOUSED) == 0)
+    pn_put(PN_MOUSED, if how == 1 { 1 } else { 0 })
+    pn_put(PN_WHO, key)
+    pn_put(PN_WHO_N, m)
+    pn_put(PN_RING, if ring { 1 } else { 0 })
+    pn_put(PN_BLINK, mem_ms())
+    if old != 0 {
+        pn_chain(old, 8, false)
+        write_i64(old + N_FLAGS, read_i64(old + N_FLAGS) & 25)
+    }
+    pn_chain(m, 8, true)
+    write_i64(m + N_FLAGS, read_i64(m + N_FLAGS) | 4 | (if ring { 2 } else { 0 }))
+    pn_again(old, m)
+    // one inside the other: the outer one changes itself, not what is in it
+    if old != 0 and d_inside(m, old) { pn_own(old) }
+    elif old != 0 and d_inside(old, m) { pn_own(m) }
+    pn_trail(m)
+    pn_put(PN_DIRTY, 1)
+    if pn_types(m) { ed_begin(m, how == 2) }
+    if scroll { pn_into_view(m, false) }
+    act_focused(pn_focused(), was)
+}
+
+// Whoever has the keyboard is about to lose it: a field says what was typed. Its name.
+@capabilities(all)
+fn pn_leave() -> str {
+    let n = pn_focused()
+    let name = d_get(n, "data-k")
+    if pn_types(n) { ed_said(n) }
+    pn_put(PN_HELD, 0)
+    return name
+}
+
+@capabilities(all)
+fn pn_blur() {
+    if pn(PN_WHO) == 0 { return }
+    let was = pn_leave()
+    let old = pn_focused()
+    pn_put(PN_WHO, 0)
+    pn_put(PN_WHO_N, 0)
+    if old != 0 {
+        pn_chain(old, 8, false)
+        write_i64(old + N_FLAGS, read_i64(old + N_FLAGS) & 25)
+        pn_again(old, 0)
+    }
+    act_focused(0, was)
+}
+
+// Gives the keyboard back to who had it before a card opened, if that is still there.
+@capabilities(all)
+fn pn_focus_back(key: i64) {
+    let n = pn_node(key)
+    if n != 0 { pn_focus(n, 0, true) }
+}
+
+// Tab: the next one in the order of the page, round at the end.
+@capabilities(all)
+fn pn_tab(back: bool) {
+    pn_fresh()
+    let root = pn(PN_ROOT)
+    let mut from = pn(PN_WHO_N)
+    let mut i = 0
+    while from == 0 and read_i64(pn(PN_TRAIL) + i * 8) != 0 {
+        from = pn_node(read_i64(pn(PN_TRAIL) + i * 8))
+        i = i + 1
+    }
+    let mut first = 0
+    let mut last = 0
+    let mut before = 0
+    let mut behind = 0
+    let mut passed = from == 0
+    let mut n = root
+    while n != 0 {
+        if ptr_read_i64(n, 0) == 1 {
+            if ptr_read_i64(n + L_SKIP, 0) == 1 {
+                if n == from or (from != 0 and d_inside(from, n)) { passed = true }
+                n = d_past(n, root)
+                continue
+            }
+            let here = n == from
+            if here { passed = true }
+            if not here and pn_stops(n) {
+                if first == 0 { first = n }
+                last = n
+                if not passed { before = n } elif behind == 0 { behind = n }
+            }
+        }
+        n = d_after(n, root)
+    }
+    let to = if back { if before != 0 { before } else { last } } elif behind != 0 { behind } else { first }
+    if to != 0 { pn_focus(to, 2, true) }
+}
+
+@capabilities(all)
+fn pn_key_down(code: i64, marks: i64, repeated: bool) {
+    // Shift, Ctrl, Alt, the Windows keys, the locks
+    let alone = (code >= 16 and code <= 20) or code == 91 or code == 92 or code == 144 or code == 145
+    pn_put(PN_EATEN, 0)
+    if alone { return }
+    pn_put(PN_KEYED, 1)
+    pn_hint_off()
+    if pn(PN_LIST) != 0 {
+        ed_list_key(code, marks)
+        pn_put(PN_EATEN, 1)
+        return
+    }
+    if act_key(code, marks, repeated) {
+        pn_put(PN_EATEN, 1)
+        return
+    }
+    let n = pn_focused()
+    let shift = marks & 4 != 0
+    let alt = marks & 16 != 0
+    // both at once is AltGr, which types letters
+    let ctrl = marks & 8 != 0 and not alt
+    if code == 9 {
+        if not ctrl and not alt { pn_tab(shift) }
+        return
+    }
+    if (code == 93 or (code == 121 and shift)) and n != 0 {
+        let r = pn_rect(n)
+        ed_menu_for(pn_focused(), r.0 + 512, r.1 + r.3)
+        return
+    }
+    if pn_types(n) {
+        if code == 13 {
+            ed_said(n)
+            pn_enter(pn_focused())
+        }
+        // where a letter begins and ends is measured
+        elif ed_key(if code == 37 or code == 39 or code == 8 or code == 46 { pn_laid(n) } else { n }, code, marks) { pn_put(PN_EATEN, 1) }
+        return
+    }
+    if d_is(n, "select") {
+        if ed_select_key(n, code, marks) { return }
+    }
+    if ctrl and code == 67 {
+        let text = ed_words()
+        if text != "" { pn_copy(text) }
+        return
+    }
+    if ctrl and code == 65 {
+        pn_fresh()
+        ed_everything(act_main())
+        return
+    }
+    if code == 13 and pn_takes(n) and not ctrl {
+        if not repeated and (d_is(n, "button") or d_is(n, "a") or pn_picks_files(n)) { pn_click(n, 0) }
+        return
+    }
+    if code == 32 and (d_is(n, "button") or pn_picks_files(n)) {
+        if not repeated { pn_put(PN_HELD, pn_key(n)) }
+        return
+    }
+    if alt { return }
+    pn_page_key(n, code, ctrl, shift)
+}
+
+// Enter in a field sends its form off, as its button would.
+@capabilities(all)
+fn pn_enter(n: i64) {
+    let mut form = n
+    while form != 0 and not d_is(form, "form") { form = read_i64(form + N_PARENT) }
+    if form == 0 { return }
+    let mut b = d_after(form, form)
+    while b != 0 and not (d_is(b, "button") and d_get(b, "type") != "button") { b = d_after(b, form) }
+    if b != 0 and not d_there(b, "disabled") { act_submit(form) }
+}
+
+// The keys that move the page.
+@capabilities(all)
+fn pn_page_key(n: i64, code: i64, ctrl: bool, shift: bool) {
+    let page = code == 33 or code == 34 or code == 32
+    let line = code == 38 or code == 40
+    let end = code == 35 or code == 36
+    if not page and not line and not end { return }
+    let down = code == 34 or code == 40 or code == 35 or (code == 32 and not shift)
+    pn_fresh()
+    let from = if pn(PN_WHO_N) != 0 { pn(PN_WHO_N) } else { act_main() }
+    let box = pn_scroller(from, down)
+    if box == 0 { return }
+    let view = read_i64(box + L_CH)
+    let much = if page { view * 7 / 8 } elif line { 2560 } else { read_i64(box + L_SH) }
+    pn_scroll_by(box, if down { much } else { 0 - much }, true)
+}
+
+@capabilities(all)
+fn pn_key_up(code: i64) {
+    // a letter that comes without a key (dictation, the panel of small pictures) is a letter
+    pn_put(PN_EATEN, 0)
+    if code != 32 or pn(PN_HELD) == 0 { return }
+    let n = pn_node(pn(PN_HELD))
+    pn_put(PN_HELD, 0)
+    if n != 0 and pn_key(n) == pn(PN_WHO) { pn_click(n, 0) }
+}
+
+@capabilities(all)
+fn pn_letter(c: i64, repeated: bool) {
+    if pn(PN_EATEN) == 1 or c < 32 or c == 127 or pn(PN_LIST) != 0 { return }
+    if act_letter(c, repeated) { return }
+    let n = pn_focused()
+    if pn_types(n) { ed_type(n, char_from(c)) }
+    elif d_is(n, "select") { ed_select_letter(n, c) }
+}
+
+// --- the loop -------------------------------------------------------------------------------------------------------------------------
+@capabilities(all)
+fn pn_resize(w: i64, h: i64, dpi: i64) {
+    if w == pn(PN_W) and h == pn(PN_H) and dpi == pn(PN_DPI) { return }
+    pn_put(PN_W, w)
+    pn_put(PN_H, h)
+    pn_put(PN_DPI, dpi)
+    pn_put(PN_LAID, 0)
+    ed_list_end()
+    pn_hint_off()
+    act_resized()
+}
+
+// One thing that happened (runtime/src/window.rs says what the numbers are). `other` gets what
+// a program has pushed that is not from here.
+@capabilities(all)
+fn pn_event(e: i64, other: fn(i64) -> i64) {
+    let a = read_i64(e + 8)
+    let b = read_i64(e + 16)
+    let c = read_i64(e + 24)
+    let d = read_i64(e + 32)
+    let kind = read_i64(e)
+    if kind == 1 { pn_move(a, b) }
+    elif kind == 2 { pn_down(a, b, c, d, read_i64(e + 40)) }
+    elif kind == 3 { pn_up(a, b, c, d) }
+    elif kind == 4 { pn_wheel(a, b, c, d) }
+    elif kind == 5 { pn_leave_window() }
+    elif kind == 6 { pn_key_down(a, c, b == 1) }
+    elif kind == 7 { pn_key_up(a) }
+    elif kind == 8 { pn_letter(a, b == 1) }
+    elif kind == 9 { pn_sized(a, b, c == 1) }
+    elif kind == 10 { pn_resize(pn(PN_W), pn(PN_H), a) }
+    elif kind == 11 { pn_active(a) }
+    elif kind == 12 { pn_put(PN_END, 1) }
+    elif kind == 13 { pn_files_came() }
+    elif kind == 14 { if a == 1 { ak_done(b) } else { other(e) } }
+    elif kind == 15 { pn_put(PN_DIRTY, 1) }
+    elif kind == 16 { wd_settings() }
+    elif kind == 17 { pn_let_go() }
+    elif kind == 18 { pn_put(PN_PLACED, mem_ms() + 1000) }
+}
+
+@capabilities(all)
+fn pn_sized(w: i64, h: i64, small: bool) {
+    if pn(PN_HWND) != 0 { pn_put(PN_PLACED, mem_ms() + 1000) }
+    if small != (pn(PN_SMALL) == 1) {
+        pn_put(PN_SMALL, if small { 1 } else { 0 })
+        act_seen(small)
+    }
+    if small { return }
+    pn_put(PN_DIRTY, 1)
+    pn_resize(w, h, pn(PN_DPI))
+}
+
+// The window itself has the keyboard (1) or not.
+@capabilities(all)
+fn pn_active(a: i64) {
+    pn_put(PN_ACTIVE, a)
+    pn_put(PN_BLINK, mem_ms())
+    pn_put(PN_DIRTY, 1)
+    if a == 1 { return }
+    ed_list_end()
+    pn_hint_off()
+    pn_let_go()
+    pn_put(PN_HELD, 0)
+}
+
+@capabilities(all)
+fn pn_files_came() {
+    let room = kryos_win_text(0, 0)
+    let p = alloc(room + 1)
+    kryos_win_text(p, room)
+    let paths = buf_to_str(p, room)
+    free_bytes(p, room + 1)
+    pn_dropped(paths)
+}
+
+// Files were dropped on the window, one path a line.
+@capabilities(all)
+fn pn_dropped(paths: str) { if m_st() != 0 and us("closed") == "" and paths != "" { fl_go("files", paths) } }
+
+// Runs until the window is closed.
+@capabilities(all)
+fn pn_loop(other: fn(i64) -> i64) {
+    let e = mem_new(48)
+    while pn(PN_END) == 0 {
+        let mut next = fl_run()
+        next = pn_sooner(next, act_tick())
+        // said by one of those just now: nothing else may come for a long time
+        if read_i64(AC + AC_OVER) == 1 { break }
+        next = pn_sooner(next, pn_due())
+        let mut got = kryos_win_next(e, if next == 0 { 60000 } else { max(0, min(60000, next - mem_ms())) })
+        // everything that has come before the next picture
+        let mut n = 0
+        while got == 1 {
+            pn_event(e, other)
+            n = n + 1
+            if n >= 200 or pn(PN_END) == 1 { break }
+            got = kryos_win_next(e, 0)
+        }
+        if got < 0 { break }
+    }
+    free_bytes(e, 48)
+}
+
+// Reads the look and the letters from the folder `ui`. False: one of them is not as it was made.
+@capabilities(all)
+fn pn_begin(folder: str) -> bool {
+    let out = mem_new(16)
+    if not wd_file(folder + "\\app.css", out) { return false }
+    let good = lk_load(buf_to_str(read_i64(out), read_i64(out + 8))) == 0
+    free_bytes(read_i64(out), read_i64(out + 8))
+    // the letters are read from this memory for as long as the window is there
+    if not wd_file(folder + "\\fonts\\inter.woff2", out) { return false }
+    return gt_open(read_i64(out), read_i64(out + 8)) and good
+}

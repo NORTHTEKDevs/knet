@@ -1,0 +1,1128 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// What the numbers from knet mean, in words (design/web/model.js). No drawing here.
+// Where the page had null for "no text", these give "".
+use mem
+use win
+use store
+use free
+use std::ffi::{open, sym, call2, call3, call6, read_i16, read_i64, write_i64}
+
+// --- the answers ------------------------------------------------------------------
+@capabilities(all)
+fn m_st() -> i64 { return dj("state") }
+
+// A value as JavaScript writes it in a sentence: String(v).
+@capabilities(all)
+fn m_text(j: i64) -> str {
+    let k = jkind(j)
+    if k == 5 { return js(j, "") }
+    if k == 4 { return m_num_text(j) }
+    return if k == 3 { "true" } elif k == 2 { "false" } elif k == 1 { "null" } else { "undefined" }
+}
+
+@capabilities(all)
+fn m_num_text(j: i64) -> str {
+    let whole = read_i64(j + J_A)
+    let rest = read_i64(j + J_B)
+    if rest == 0 { return to_string(whole) }
+    let sign = if whole < 0 or rest < 0 { "-" } else { "" }
+    let w = if whole < 0 { 0 - whole } else { whole }
+    let mut r = if rest < 0 { 0 - rest } else { rest }
+    let mut digits = 9
+    while r % 10 == 0 {
+        r = r / 10
+        digits = digits - 1
+    }
+    let mut part = to_string(r)
+    while len(part) < digits { part = "0" + part }
+    return sign + to_string(w) + "." + part
+}
+
+// "" when there is nothing (undefined or null), else the value as text.
+@capabilities(all)
+fn m_opt(j: i64, path: str) -> str {
+    let v = jg(j, path)
+    return if jkind(v) < 2 { "" } else { m_text(v) }
+}
+
+// --- text from outside, which may be no UTF-8 ----------------------------------------
+@capabilities(all)
+fn m_at(s: str, i: i64) -> i64 { return ptr_byte_at(str_to_ptr(s), i) & 255 }
+
+// The place of needle in hay at or after `from`, -1 when it is not there.
+@capabilities(all)
+fn m_index(hay: str, needle: str, from: i64) -> i64 {
+    let n = len(hay)
+    let m = len(needle)
+    if m == 0 { return from }
+    let h = str_to_ptr(hay)
+    let p = str_to_ptr(needle)
+    let first = ptr_byte_at(p, 0)
+    let mut i = from
+    while i + m <= n {
+        if ptr_byte_at(h, i) == first {
+            let mut k = 1
+            while k < m and ptr_byte_at(h, i + k) == ptr_byte_at(p, k) { k = k + 1 }
+            if k == m { return i }
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+@capabilities(all)
+fn m_has(hay: str, needle: str) -> bool { return m_index(hay, needle, 0) >= 0 }
+
+@capabilities(all)
+fn m_split(s: str, sep: str) -> [str] {
+    let mut out: [str] = []
+    let mut from = 0
+    loop {
+        let at = m_index(s, sep, from)
+        if at < 0 { break }
+        push(out, substr(s, from, at))
+        from = at + len(sep)
+    }
+    push(out, substr(s, from, len(s)))
+    return out
+}
+
+// Small letters for A to Z (up 0), capitals for a to z (up 1); the rest stays.
+@capabilities(all)
+fn m_case(s: str, up: i64) -> str {
+    let n = len(s)
+    if n == 0 { return "" }
+    let p = str_to_ptr(s)
+    let out = alloc(n)
+    let first = if up == 1 { 97 } else { 65 }
+    let step = if up == 1 { 0 - 32 } else { 32 }
+    let mut i = 0
+    while i < n {
+        let c = ptr_byte_at(p, i) & 255
+        ptr_set_byte(out, i, if c >= first and c < first + 26 { c + step } else { c })
+        i = i + 1
+    }
+    let t = buf_to_str(out, n)
+    free_bytes(out, n)
+    return t
+}
+
+@capabilities(all)
+fn m_low(s: str) -> str { return m_case(s, 0) }
+
+@capabilities(all)
+fn m_space(c: i64) -> bool { return c == 32 or (c >= 9 and c <= 13) }
+
+@capabilities(all)
+fn m_trim(s: str) -> str {
+    let mut a = 0
+    let mut b = len(s)
+    while a < b and m_space(m_at(s, a)) { a = a + 1 }
+    while b > a and m_space(m_at(s, b - 1)) { b = b - 1 }
+    return substr(s, a, b)
+}
+
+// For finding a country: small letters without their accents (the Latin ones of
+// U+00C0 to U+00FF, and the marks U+0300 to U+036F are left out).
+@capabilities(all)
+fn m_plain(s: str) -> str {
+    let n = len(s)
+    if n == 0 { return "" }
+    let p = str_to_ptr(s)
+    let bare = "aaaaaa.ceeeeiiii.nooooo..uuuuy..aaaaaa.ceeeeiiii.nooooo..uuuuy.y"
+    let out = alloc(n)
+    let mut i = 0
+    let mut o = 0
+    while i < n {
+        let c = ptr_byte_at(p, i) & 255
+        let d = if i + 1 < n { ptr_byte_at(p, i + 1) & 255 } else { 0 }
+        if (c == 204 and d >= 128 and d < 192) or (c == 205 and d >= 128 and d < 176) {
+            i = i + 2
+            continue
+        }
+        if c == 195 and d >= 128 and d < 192 {
+            let b = m_at(bare, d - 128)
+            if b != 46 {
+                ptr_set_byte(out, o, b)
+                o = o + 1
+            } else {
+                ptr_set_byte(out, o, c)
+                ptr_set_byte(out, o + 1, if d < 159 and d != 151 { d + 32 } else { d })
+                o = o + 2
+            }
+            i = i + 2
+            continue
+        }
+        ptr_set_byte(out, o, if c >= 65 and c <= 90 { c + 32 } else { c })
+        o = o + 1
+        i = i + 1
+    }
+    let t = buf_to_str(out, o)
+    free_bytes(out, n)
+    return t
+}
+
+// --- the tables ----------------------------------------------------------------------
+// name, short name, what it means
+@capabilities(all)
+fn m_modes() -> [str] { return ["apps", "browsers", "everything"] }
+
+@capabilities(all)
+fn m_mode(k: str) -> [str] {
+    if k == "apps" { return ["Chosen programs", "Chosen programs", "Only programs you point at knet. Everything else goes out from home."] }
+    if k == "browsers" { return ["Browsers and most apps", "Browsers and apps", "Everything that follows the Windows setting. Some games, apps and video calls ignore it."] }
+    if k == "everything" { return ["Everything on this PC", "Everything", "All traffic."] }
+    return ["", "", ""]
+}
+
+@capabilities(all)
+fn m_choices() -> [str] { return ["site", "connection", "timer", "fixed", "server"] }
+
+@capabilities(all)
+fn m_choice(k: str) -> [str] {
+    if k == "site" { return ["A new one per site", "Per site", "Each site keeps its own address."] }
+    if k == "connection" { return ["A new one per connection", "Per connection", "Every connection looks new. Some sites sign you out."] }
+    if k == "timer" { return ["A new one on a timer", "On a timer", "One address for all sites, replaced on a timer."] }
+    if k == "fixed" { return ["Stay the same", "When I ask", "One made-up address until you press New address."] }
+    if k == "server" { return ["The server's own", "Never", "Always the server's own address."] }
+    return ["", "", ""]
+}
+
+// How often a free server makes room for another one in the same country.
+@capabilities(all)
+fn m_moves_list() -> [str] { return ["0", "10", "30", "60"] }
+
+@capabilities(all)
+fn m_move(k: str) -> str {
+    return if k == "0" { "When I ask" } elif k == "10" { "Every 10 minutes" } elif k == "30" { "Every 30 minutes" } elif k == "60" { "Every hour" } else { "" }
+}
+
+@capabilities(all)
+fn m_pauses() -> [str] { return ["5", "15", "60"] }
+
+@capabilities(all)
+fn m_pause(k: str) -> str {
+    return if k == "5" { "For 5 minutes" } elif k == "15" { "For 15 minutes" } else { "For an hour" }
+}
+
+@capabilities(all)
+fn m_actions() -> [str] { return ["tunnel", "direct", "block"] }
+
+@capabilities(all)
+fn m_action(k: str) -> str {
+    return if k == "tunnel" { "Tunnel" } elif k == "direct" { "Direct" } elif k == "block" { "Block" } else { "" }
+}
+
+@capabilities(all)
+fn m_via_word(k: str) -> str {
+    return if k == "tunnel" or k == "direct" or k == "blocked" { k } else { "" }
+}
+
+@capabilities(all)
+fn m_next_word(k: str) -> str {
+    return if k == "tunnel" or k == "direct" { k } elif k == "block" { "blocked" } else { "" }
+}
+
+// --- numbers -----------------------------------------------------------------------------
+@capabilities(all)
+fn m_floor(x: f64) -> i64 {
+    let t = x as i64
+    return if (t as f64) > x { t - 1 } else { t }
+}
+
+// Math.round: half goes up.
+@capabilities(all)
+fn m_round(x: f64) -> i64 {
+    let f = m_floor(x)
+    return if x - (f as f64) >= 0.5 { f + 1 } else { f }
+}
+
+// Number.toFixed with 0 to 2 digits, exact: a double is n / 2^k.
+@capabilities(all)
+fn m_fixed(x: f64, digits: i64) -> str {
+    if x < 0.0 { return "-" + m_fixed(0.0 - x, digits) }
+    if x >= 1000000000000000.0 { return to_string(x as i64) }
+    let scale = if digits == 0 { 1 } elif digits == 1 { 10 } else { 100 }
+    let mut y = x
+    let mut k = 0
+    while k < 62 and ((y as i64) as f64) != y {
+        y = y * 2.0
+        k = k + 1
+    }
+    let n = y as i64
+    let q = if k == 0 { n * scale } elif ((y as i64) as f64) != y { 0 } else { (n * scale + (1 << (k - 1))) >> k }
+    if digits == 0 { return to_string(q) }
+    let mut part = to_string(q % scale)
+    while len(part) < digits { part = "0" + part }
+    return to_string(q / scale) + "." + part
+}
+
+@capabilities(all)
+fn m_bytes(n: f64) -> str {
+    let u = if n >= 1000000000000000.0 { 1000000000000000.0 } elif n >= 1000000000000.0 { 1000000000000.0 } elif n >= 1000000000.0 { 1000000000.0 } elif n >= 1000000.0 { 1000000.0 } else { 0.0 }
+    if u > 0.0 {
+        let name = if u == 1000000000000000.0 { " PB" } elif u == 1000000000000.0 { " TB" } elif u == 1000000000.0 { " GB" } else { " MB" }
+        return m_fixed(n / u, if n < 100.0 * u { 1 } else { 0 }) + name
+    }
+    return if n >= 1000.0 { to_string(m_round(n / 1000.0)) + " KB" } else { to_string(m_round(n)) + " B" }
+}
+
+@capabilities(all)
+fn m_rate(n: f64) -> str { return m_bytes(n) + "/s" }
+
+@capabilities(all)
+fn m_two(n: i64) -> str { return if n < 10 { "0" + to_string(n) } else { to_string(n) } }
+
+@capabilities(all)
+fn m_left(sec: f64) -> str {
+    let s = max(0, m_round(sec))
+    return to_string(s / 60) + ":" + m_two(s % 60)
+}
+
+@capabilities(all)
+fn m_age(sec: i64) -> str {
+    let s = max(0, sec)
+    return if s < 60 { to_string(s) + " s" } elif s < 3600 { to_string(s / 60) + " min" } else { to_string(s / 3600) + " h" }
+}
+
+@capabilities(all)
+fn m_lasted(sec: i64) -> str {
+    return if sec < 3600 { "{sec / 60} min" } elif sec < 86400 { "{sec / 3600} h {(sec / 60) % 60} min" } else { m_plural(sec / 86400, "day") }
+}
+
+@capabilities(all)
+fn m_plural(n: i64, word: str) -> str { return "{n} {word}" + (if n == 1 { "" } else { "s" }) }
+
+// How far a server is, as the time a question and its answer take.
+@capabilities(all)
+fn m_secs(ms: f64) -> str {
+    if ms < 50.0 { return "under 0.1" }
+    let k = m_round(ms / 100.0)
+    return if k % 10 == 0 { to_string(k / 10) } else { "{k / 10}.{k % 10}" }
+}
+
+@capabilities(all)
+fn m_away(ms: f64) -> str { return m_secs(ms) + " second" + (if ms >= 950.0 and ms < 1050.0 { "" } else { "s" }) + " away" }
+
+// --- times ---------------------------------------------------------------------------------
+@capabilities(all)
+fn m_time_new() -> i64 {
+    let t = mem_new(32)
+    let k = open("kernel32.dll")
+    write_i64(t, sym(k, "FileTimeToSystemTime"))
+    write_i64(t + 8, sym(k, "SystemTimeToTzSpecificLocalTime"))
+    write_i64(t + 16, sym(k, "GetTimeFormatEx"))
+    return t
+}
+
+let M_TIME: i64 = m_time_new()
+
+// Seconds since 1970; the state's "now" instead of the clock in tests.
+@capabilities(all)
+fn m_now() -> i64 { return un("now", time_now()) }
+
+// The local SYSTEMTIME of a moment, 16 bytes to be freed by the caller.
+@capabilities(all)
+fn m_local(at: i64) -> i64 {
+    let t = M_TIME
+    let ft = mem_new(8)
+    let utc = mem_new(16)
+    let here = mem_new(16)
+    write_i64(ft, (min(max(at, 0), 250000000000) + 11644473600) * 10000000)
+    call2(read_i64(t), ft, utc)
+    call3(read_i64(t + 8), 0, utc, here)
+    free_bytes(ft, 8)
+    free_bytes(utc, 16)
+    return here
+}
+
+// The time of day as Windows is set, without seconds.
+@capabilities(all)
+fn m_clock(at: i64) -> str {
+    let here = m_local(at)
+    let buf = mem_new(160)
+    let name = if uhas("locale") { win_wide(us("locale")) } else { 0 }
+    let n = call6(read_i64(M_TIME + 16), name, 2, here, 0, buf, 79) & 4294967295
+    let out = if n > 0 { win_narrow(buf, 79) } else { "" }
+    win_wfree(name)
+    free_bytes(buf, 160)
+    free_bytes(here, 16)
+    return out
+}
+
+@capabilities(all)
+fn m_month(m: i64) -> str {
+    let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    return if m >= 1 and m <= 12 { names[m - 1] } else { "" }
+}
+
+// The local day a moment falls on: how many days since a fixed one, its day and month.
+@capabilities(all)
+fn m_date(at: i64) -> (i64, i64, i64) {
+    let here = m_local(at)
+    let y = read_i16(here) & 65535
+    let m = read_i16(here + 2) & 65535
+    let d = read_i16(here + 6) & 65535
+    free_bytes(here, 16)
+    let yy = if m <= 2 { y - 1 } else { y }
+    let mm = if m <= 2 { m + 9 } else { m - 3 }
+    let days = 365 * yy + yy / 4 - yy / 100 + yy / 400 + (153 * mm + 2) / 5 + d
+    return (days, d, m)
+}
+
+// "today at 14:05", "yesterday", "26 December"
+@capabilities(all)
+fn m_day(at: i64, now: i64) -> str {
+    let (days, d, m) = m_date(at)
+    let (today, td, tm) = m_date(now)
+    let ago = today - days
+    return if ago < 1 { "today at " + m_clock(at) } elif ago < 2 { "yesterday" } else { "{d} " + m_month(m) }
+}
+
+// --- the server ------------------------------------------------------------------------------
+@capabilities(all)
+fn m_practice() -> bool { return js(m_st(), "server.kind") == "practice" }
+// A server of another VPN service, added from its file.
+@capabilities(all)
+fn m_way() -> bool { return js(m_st(), "server.kind") == "way" }
+
+// How many of the servers are such files.
+@capabilities(all)
+fn m_ways() -> i64 {
+    let mut n = 0
+    let mut v = jfirst(dj("servers"))
+    while v != 0 {
+        if js(v, "kind") == "way" { n = n + 1 }
+        v = jnext(v)
+    }
+    return n
+}
+
+// The free servers are one entry in the list of servers, with a country of their own.
+@capabilities(all)
+fn m_free() -> bool { return js(m_st(), "server.kind") == "free" }
+// Where the name of the server says where you are.
+@capabilities(all)
+fn m_place() -> bool { return m_free() or m_way() }
+// On, but an own server lets knet in and passes nothing on.
+@capabilities(all)
+fn m_mute() -> bool { return not m_free() and js(m_st(), "status") == "on" and jok(m_st(), "why") }
+
+// The English name of a country by its two letters, "" when there is none.
+@capabilities(all)
+fn m_country(code: str) -> str {
+    let up = m_case(code, 1)
+    let c = free_code(if up == "UK" { "GB" } else { up })
+    return if c == 0 { "" } else { free_name(c) }
+}
+
+// The country of the free list with this code, 0 when it is not in it.
+@capabilities(all)
+fn m_land(code: str) -> i64 {
+    let mut c = jfirst(jg(dj("free"), "countries"))
+    while c != 0 {
+        if js(c, "code") == code { return c }
+        c = jnext(c)
+    }
+    return 0
+}
+
+// knet's own names first.
+@capabilities(all)
+fn m_land_name(code: str) -> str {
+    let own = js(m_land(code), "name")
+    if own != "" { return own }
+    let st = m_st()
+    if js(st, "server.country") == code and js(st, "server.name") != "" { return js(st, "server.name") }
+    let c = m_country(code)
+    return if c != "" { c } else { code }
+}
+
+// "the Netherlands", in the middle of a sentence.
+@capabilities(all)
+fn m_the(name: str) -> str {
+    let starts = ["Netherlands", "United ", "Philippines", "Maldives", "Seychelles", "Comoros", "Bahamas", "Gambia", "Isle of ", "DR "]
+    let ends = [" Islands", " Republic", " Territory", " Territories"]
+    let mut yes = false
+    for s in starts {
+        if starts_with(name, s) { yes = true }
+    }
+    for e in ends {
+        if ends_with(name, e) { yes = true }
+    }
+    return (if yes { "the " } else { "" }) + name
+}
+
+@capabilities(all)
+fn m_chosen() -> str { return js(m_st(), "server.chosen_country") }
+@capabilities(all)
+fn m_of_strangers(code: str) -> bool { return js(m_land(code), "by") == "volunteer" }
+
+// The chosen country has no server in the list any more: its name.
+@capabilities(all)
+fn m_lacking() -> str {
+    let ch = m_chosen()
+    return if m_free() and ch != "" and jn(jg(dj("free"), "countries")) > 0 and m_land(ch) == 0 { m_land_name(ch) } else { "" }
+}
+
+let M_FASTEST: str = "Fastest free server"
+
+// Which one that is: never one in the country the user is in already.
+@capabilities(all)
+fn m_fastest() -> str {
+    let home = js(dj("free"), "home_name")
+    return if home != "" { "The quickest one outside " + m_the(home) } else { "The one of Riseup that answers quickest" }
+}
+
+// What another address costs, and whether the country stays.
+@capabilities(all)
+fn m_moves() -> str { return if m_chosen() != "" { "another free server in the same country" } else { "another free server, sometimes in another country" } }
+
+@capabilities(all)
+fn m_choice_name() -> str {
+    if not m_free() {
+        let name = js(m_st(), "server.name")
+        return if name != "" { name } else { "None yet" }
+    }
+    let ch = m_chosen()
+    return if ch != "" { m_land_name(ch) } else { M_FASTEST }
+}
+
+// Where you are now, or would be.
+@capabilities(all)
+fn m_here() -> str {
+    let st = m_st()
+    return if m_free() and js(st, "status") == "on" and jok(st, "server.country") { m_land_name(js(st, "server.country")) } else { m_choice_name() }
+}
+
+// Who runs the server in use, or the one that would be: "riseup", "university", "volunteer".
+@capabilities(all)
+fn m_runs() -> str {
+    let st = m_st()
+    if js(st, "status") == "on" and js(st, "server.by") != "" { return js(st, "server.by") }
+    return if m_of_strangers(m_chosen()) { "volunteer" } else { "riseup" }
+}
+
+// On in another country than the chosen one, because none there answered: the chosen one's name.
+@capabilities(all)
+fn m_elsewhere() -> str {
+    let st = m_st()
+    let ch = m_chosen()
+    let c = js(st, "server.country")
+    return if m_free() and js(st, "status") == "on" and ch != "" and c != "" and c != ch { m_land_name(ch) } else { "" }
+}
+
+// --- the name of a file of another service ------------------------------------------------------
+@capabilities(all)
+fn m_upper(c: i64) -> bool { return c >= 65 and c <= 90 }
+@capabilities(all)
+fn m_lower(c: i64) -> bool { return c >= 97 and c <= 122 }
+@capabilities(all)
+fn m_digit(c: i64) -> bool { return c >= 48 and c <= 57 }
+@capabilities(all)
+fn m_byte(s: str, i: i64) -> i64 { return if i >= 0 and i < len(s) { m_at(s, i) } else { 0 } }
+
+// "CH" of a comment line "# CH-FREE#4" that starts at i, else "".
+@capabilities(all)
+fn m_way_mark(text: str, i: i64) -> str {
+    let mut k = i
+    while m_space(m_byte(text, k)) { k = k + 1 }
+    if m_byte(text, k) != 35 { return "" }
+    k = k + 1
+    while m_space(m_byte(text, k)) { k = k + 1 }
+    if not (m_upper(m_byte(text, k)) and m_upper(m_byte(text, k + 1))) { return "" }
+    let code = substr(text, k, k + 2)
+    k = k + 2
+    while m_byte(text, k) == 45 and m_upper(m_byte(text, k + 1)) {
+        k = k + 2
+        while m_upper(m_byte(text, k)) { k = k + 1 }
+    }
+    return if m_byte(text, k) == 35 and m_digit(m_byte(text, k + 1)) { code } else { "" }
+}
+
+// The country's name from "# CH-FREE#4" in the file, "wg-CH-FREE-4.conf" or
+// "ch-free-4.protonvpn.udp.ovpn" as its name; "" when none of them says one.
+@capabilities(all)
+fn m_way_country(plain: str, text: str) -> str {
+    let mut line = 0
+    while line >= 0 and line < len(text) {
+        let name = m_country(m_way_mark(text, line))
+        if name != "" { return name }
+        let at = m_index(text, "\n", line)
+        line = if at < 0 { 0 - 1 } else { at + 1 }
+    }
+    let n = len(plain)
+    let mut i = 0
+    while i + 2 <= n {
+        let before = m_byte(plain, i - 1)
+        let after = m_byte(plain, i + 2)
+        if m_upper(m_byte(plain, i)) and m_upper(m_byte(plain, i + 1)) and not m_upper(before) and not m_lower(before) and not m_upper(after) and not m_lower(after) {
+            let name = m_country(substr(plain, i, i + 2))
+            if name != "" { return name }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i + 2 <= n {
+        if (i == 0 or m_byte(plain, i - 1) == 95) and m_lower(m_byte(plain, i)) and m_lower(m_byte(plain, i + 1)) {
+            let a = m_byte(plain, i + 2)
+            let b = m_byte(plain, i + 3)
+            let three = m_lower(b) and m_lower(m_byte(plain, i + 4)) and m_lower(m_byte(plain, i + 5))
+            let follows = m_digit(a) or (a == 45 and (m_stands(plain, i + 3, "free") or m_digit(b) or (three and m_byte(plain, i + 6) == 46))) or (a == 95 and three and i + 6 == n)
+            let name = if follows { m_country(substr(plain, i, i + 2)) } else { "" }
+            if name != "" { return name }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+@capabilities(all)
+fn m_stands(s: str, i: i64, word: str) -> bool { return i + len(word) <= len(s) and substr(s, i, i + len(word)) == word }
+
+// The first n characters.
+@capabilities(all)
+fn m_cut(s: str, n: i64) -> str {
+    let mut i = 0
+    let mut left = n
+    while i < len(s) {
+        if (m_at(s, i) & 192) != 128 {
+            if left == 0 { break }
+            left = left - 1
+        }
+        i = i + 1
+    }
+    return substr(s, 0, i)
+}
+
+// The name a new file gets; `taken` are the names there are.
+@capabilities(all)
+fn m_way_name(file: str, text: str, taken: [str]) -> str {
+    let low = m_low(file)
+    let cut = if ends_with(low, ".conf") or ends_with(low, ".ovpn") { 5 } else { 0 }
+    let plain = substr(file, 0, len(file) - cut)
+    let mut base = m_way_country(plain, text)
+    if base == "" { base = m_cut(m_trim(plain), 60) }
+    if base == "" { base = "VPN server" }
+    let mut name = base
+    let mut n = 2
+    loop {
+        let mut used = false
+        for t in taken {
+            if t == name { used = true }
+        }
+        if not used { break }
+        name = "{base} {n}"
+        n = n + 1
+    }
+    return name
+}
+
+@capabilities(all)
+fn m_server_name() -> str {
+    if m_practice() { return "the practice server" }
+    let name = js(m_st(), "server.name")
+    return if name != "" { name } else { "your server" }
+}
+
+// Never on yet: nothing went through, and the free servers never answered.
+@capabilities(all)
+fn m_first_start() -> bool {
+    let st = m_st()
+    if not (js(st, "status") == "off" and not jok(st, "wanted") and not jok(st, "why") and m_free() and not jok(st, "traffic.total") and dj("servers") != 0) { return false }
+    return not jok(jwith(dj("servers"), "kind", "free"), "last_ok")
+}
+
+// --- where things stand ----------------------------------------------------------------------
+// Decided here once from what knet says. Every sentence, colour, button and the
+// big switch follow from this word; nothing else looks at status.
+@capabilities(all)
+fn m_phase() -> str {
+    if uon("gone") { return "gone" }
+    let st = m_st()
+    if jok(st, "protection.leftover") { return "leftover" }
+    if jok(st, "pause") { return "break" }
+    let status = js(st, "status")
+    // Asked for and not started yet counts as connecting.
+    if status == "connecting" or (status == "off" and jok(st, "wanted")) {
+        return if js(st, "protection.helper") == "asking" { "asking" } elif jok(st, "protection.holding") { "switching" } else { "connecting" }
+    }
+    if status == "problem" {
+        return if jok(st, "protection.holding") { "down" } elif js(st, "protection.helper") == "refused" { "refused" } elif jok(st, "retrying") { "trying" } else { "failed" }
+    }
+    return status // on, blocked, off
+}
+
+@capabilities(all)
+fn m_word(p: str) -> str {
+    let w = ["break", "Paused", "gone", "Unknown", "leftover", "Blocked", "asking", "Waiting", "switching", "Switching", "connecting", "Connecting",
+        "blocked", "Blocked", "down", "Tunnel down", "refused", "Off", "trying", "Trying", "failed", "Off", "on", "On", "off", "Off"]
+    let mut i = 0
+    while i < len(w) {
+        if w[i] == p { return w[i + 1] }
+        i = i + 2
+    }
+    return ""
+}
+
+@capabilities(all)
+fn m_switch_word() -> str {
+    let p = m_phase()
+    return if p == "failed" and jok(m_st(), "wanted") { "Not working" } else { m_word(p) }
+}
+
+// The switch is what was asked for. Its colour says how that is going.
+@capabilities(all)
+fn m_wanted() -> bool {
+    if uhas("turning") { return us("turning") == "1" }
+    return jok(m_st(), "wanted") and not jok(m_st(), "pause")
+}
+
+// Without the one approval Windows asks each time everything is switched on.
+@capabilities(all)
+fn m_asks_each_time() -> bool {
+    let s = js(m_st(), "service")
+    return s == "none" or s == "old"
+}
+// What cannot be done without it: carrying the whole PC.
+@capabilities(all)
+fn m_needs_windows() -> bool { return js(m_st(), "mode") == "everything" }
+
+@capabilities(all)
+fn m_in_use(server: i64) -> bool { return m_wanted() and jkind(jg(m_st(), "server.id")) > 1 and m_text(jg(m_st(), "server.id")) == m_text(jg(server, "id")) }
+
+@capabilities(all)
+fn m_power_class() -> str {
+    let p = m_phase()
+    if p == "leftover" { return "held" } // red, but not switched on
+    if not m_wanted() { return "" }
+    if p == "on" { return "on" }
+    if p == "connecting" or p == "asking" or p == "switching" { return "wait" }
+    if p == "trying" { return "seek" }
+    if p == "blocked" { return "stop" }
+    if p == "down" or p == "failed" { return "alarm" }
+    return if us("turning") == "1" { "wait" } else { "" }
+}
+
+// The note about the protected part, wherever Windows is about to ask.
+@capabilities(all)
+fn m_part_note() -> str {
+    let st = m_st()
+    if js(st, "service") == "ready" and js(st, "protection.helper") != "asking" { return "" }
+    let part = js(st, "protection.part")
+    if part == "missing" { return "Windows asks once; knet then puts its protected part in Program Files." }
+    if part == "other" { return "knet's protected part is from another version. Windows asks before it is replaced. If you did not update knet, choose No." }
+    return ""
+}
+
+let M_COOKIES: str = "Cookies and sign-ins still tell sites who you are."
+
+// When two sites do not get two addresses; "" when each gets its own.
+@capabilities(all)
+fn m_shared() -> str {
+    if not m_generates() { return "" }
+    if m_practice() { return "Sites share the spare addresses on this PC, so two sites can get the same one." }
+    return if js(m_st(), "mode") == "everything" { "Sites behind the same network address may share one." } else { "" }
+}
+
+// What a way of changing addresses means, here and now.
+@capabilities(all)
+fn m_choice_says(k: str) -> str {
+    if k != "site" { return m_choice(k)[2] }
+    let s = m_shared()
+    return (if s != "" { s } else { m_choice(k)[2] }) + " " + M_COOKIES
+}
+
+// What a mode means, here and now. The part note is added by whoever shows it.
+@capabilities(all)
+fn m_mode_says(mode: str) -> str {
+    if mode != "everything" { return m_mode(mode)[2] }
+    let st = m_st()
+    if m_practice() {
+        let made = if jok(st, "address.can_generate") { "made-up IPv6 addresses" } else { "made-up IPv6 addresses once you give it spare ones" }
+        return "Every program goes through knet: live list, rules, tracker blocking and {made}. It does not hide your home address."
+    }
+    let quiet = m_part_note() != "" or js(st, "service") == "ready" or js(st, "protection.helper") == "on"
+    return "All traffic of every program." + (if quiet { "" } else { " Windows asks for your approval." })
+}
+
+// How many rules send something direct.
+@capabilities(all)
+fn m_direct_rules(list: i64) -> i64 {
+    let mut n = 0
+    let mut r = jfirst(list)
+    while r != 0 {
+        if js(r, "action") == "direct" { n = n + 1 }
+        r = jnext(r)
+    }
+    return n
+}
+
+// What goes past the tunnel although it is up to knet, in every mode.
+@capabilities(all)
+fn m_around() -> [str] {
+    let mut out: [str] = []
+    if js(dj("settings"), "lan") == "direct" { push(out, "your home network") }
+    let rules = dj("rules")
+    if rules == 0 { push(out, "anything you send direct") }
+    else {
+        let n = m_direct_rules(jg(rules, "programs")) + m_direct_rules(jg(rules, "sites"))
+        if n > 0 { push(out, m_plural(n, "thing") + " you send direct") }
+    }
+    return out
+}
+
+@capabilities(all)
+fn m_goes(mode: str) -> str {
+    return if mode == "apps" { "Only programs you set up go" } elif mode == "browsers" { "Browsers and most apps go" } elif mode == "everything" { "Everything on this PC goes" } else { "" }
+}
+
+let M_HELD: str = "Nothing that went through knet goes around it meanwhile."
+
+// Kind, the large word, and the sentence.
+@capabilities(all)
+fn m_sentence() -> [str] {
+    let st = m_st()
+    let name = m_server_name()
+    let mode = js(st, "mode")
+    let out = m_around()
+    let list = join(out, " and ")
+    let held = jok(st, "protection.holding")
+    let but = if len(out) > 0 { ", except {list}." } else { "." }
+    let why = js(st, "why")
+    let p = m_phase()
+    if p == "gone" { return ["warn", "knet is not answering", "This page cannot tell whether you are protected."] }
+    if p == "leftover" { return ["bad", "Internet blocked", "knet was ended while it was protecting this PC, so the internet is blocked."] }
+    if p == "break" { return ["warn", "Paused", "Back on by itself in " + m_left(jf(st, "pause.left")) + ". Until then sites see your home address."] }
+    if p == "asking" { return ["warn", "Waiting for Windows", "Windows is asking for your approval. " + (if held { "What knet already holds stays held." } else { "You are not protected yet." })] }
+    // What knet is doing changes from second to second; what stays true stands under it.
+    if p == "switching" { return ["", "Switching", if why != "" { why } else { M_HELD }] }
+    if p == "connecting" {
+        let mut say_it = "Reaching {name}. You are not protected yet."
+        if m_free() {
+            say_it = if why != "" { why } elif m_chosen() != "" { "Looking for a free server in " + m_the(m_choice_name()) + "." } else { "Looking for the fastest free server." }
+        }
+        return ["", "Connecting", say_it]
+    }
+    if p == "blocked" {
+        let who = if jok(st, "protection.kill_switch") { "The kill switch lets" } else { "knet lets" }
+        return ["bad", "Internet blocked", if jok(st, "local") { "{who} nothing leave until knet can connect again." } else { "{who} nothing leave until the tunnel is back" + but }]
+    }
+    if p == "down" {
+        let says = if mode == "browsers" { "Browsers cannot load pages. Other programs go direct." }
+            elif mode == "apps" { "Programs that use knet cannot connect. Other programs go direct." } else { "What goes through knet cannot connect." }
+        return ["bad", "Tunnel down", says]
+    }
+    if p == "refused" { return ["warn", "Off", if why != "" { why } else { "You did not approve the Windows question, so nothing changed." }] }
+    if p == "trying" { return ["warn", "Not connected yet", if why != "" { why } else { "The server does not answer yet." }] }
+    if p == "failed" { return ["warn", if jok(st, "wanted") { "Not working" } else { "Off" }, if why != "" { why } else { "The server did not answer. Check that it is running." }] }
+    if p == "off" {
+        if why != "" { return ["warn", "Off", why] }
+        if m_free() {
+            let to = if m_chosen() != "" { m_the(m_choice_name()) } else { "another country" }
+            if m_lacking() != "" {
+                let next = if jkind(jg(dj("settings"), "auto_next")) == 2 { "Choose another country." } else { "Turn on, and knet takes the fastest one." }
+                return ["", "Off", "There is no free server in {to} right now. {next}"]
+            }
+            return ["", "Off", if m_first_start() { "Press the switch, and a few seconds later sites see {to} instead of your home." } else { "Sites see your home address. Turn on, and they see {to} instead." }]
+        }
+        return ["", "Off", "Sites and your provider see your home connection."]
+    }
+    if jok(st, "local") { return ["warn", "On, not hidden", "Every program goes through knet. Sites still see your home connection."] }
+    if m_practice() { return ["warn", "On for practice", "This hides nothing from your provider."] }
+    if m_mute() { return ["warn", "Nothing gets through", why + " Choose another server, or wait: knet keeps looking."] }
+    // A place says more than "protected". Green is for whom you have no reason to doubt.
+    if m_place() {
+        let other = m_elsewhere()
+        let took = if other != "" { "No server in " + m_the(other) + " answered, so knet took " + m_the(m_here()) + ". " } else { "" }
+        let rest = if mode == "everything" { but } else { ". Everything else goes straight from home." }
+        return [if m_runs() == "riseup" { "good" } else { "on" }, m_here(), took + m_goes(mode) + " out from there" + rest]
+    }
+    if mode == "everything" { return ["good", "Protected", "Everything goes through {name}" + but] }
+    if mode == "browsers" { return ["good", "Browsers protected", "Browsers and most apps go through {name}" + but] }
+    return ["good", "Chosen programs protected", "Only programs you set up go through {name}" + but]
+}
+
+// The line under the name of a place: the city or whose computer it is, and how far away.
+@capabilities(all)
+fn m_where() -> str {
+    let st = m_st()
+    if m_phase() != "on" or not m_place() or m_mute() { return "" }
+    let by = js(st, "server.by")
+    let at = if by == "volunteer" { "A volunteer's computer" } elif by == "university" { "A computer of the University of Tsukuba" } else { js(st, "server.city") }
+    let far = if jkind(jg(st, "latency_ms")) == 4 { m_away(jf(st, "latency_ms")) } else { "" }
+    let line = if at != "" and far != "" { at + ", " + far } else { at + far }
+    if line == "" { return "" }
+    return m_case(substr(line, 0, 1), 1) + substr(line, 1, len(line))
+}
+
+// What knet says beyond the sentence that already stands there.
+@capabilities(all)
+fn m_more(why: str, said: str) -> str {
+    return if starts_with(why, said) { m_trim(substr(why, len(said), len(why))) } else { why }
+}
+
+// The second line under the sentence: knet's own reason, or the note before Windows asks.
+@capabilities(all)
+fn m_detail_says() -> str {
+    let st = m_st()
+    let p = m_phase()
+    let why = js(st, "why")
+    if p == "asking" { return m_part_note() }
+    // Both buttons of this screen bring up a Windows question.
+    if p == "leftover" {
+        if js(st, "protection.helper") == "asking" {
+            let note = m_part_note()
+            return "Windows is asking for your approval." + (if note != "" { " " + note } else { "" })
+        }
+        let more = m_more(why, m_sentence()[2])
+        return if more != "" { more } else { m_part_note() }
+    }
+    if p == "switching" { return if why != "" { M_HELD } else { "" } }
+    if p == "trying" {
+        if m_has(why, "not on a network") { return "" }
+        return (if m_has(why, "keeps trying") { "" } else { "Still trying. " }) + "Until then this PC uses its normal connection."
+    }
+    return if p == "blocked" or p == "down" { why } else { "" }
+}
+
+// What goes around knet, for the amber line: kind and words.
+@capabilities(all)
+fn m_bypass() -> [str] {
+    let st = m_st()
+    let mode = js(st, "mode")
+    let held = jok(st, "protection.holding")
+    let out = m_around()
+    let list = join(out, " and ")
+    let p = m_phase()
+    if p == "gone" { return ["unknown", "Not known right now"] }
+    if p == "leftover" { return ["none", "Blocked by what the ended knet left behind"] }
+    if p == "switching" { return ["dim", "knet is switching"] }
+    if p == "blocked" {
+        if jok(st, "local") { return ["none", "knet holds everything until it can connect"] }
+        return if len(out) > 0 { ["on", "Only {list} can still leave"] } else { ["none", "Nothing goes around: knet stops it"] }
+    }
+    if p == "break" or p == "off" or p == "failed" or p == "refused" or p == "trying" or p == "connecting" or p == "asking" {
+        return if held { ["dim", "What knet already holds stays held"] } else { ["on", "Everything goes straight from home"] }
+    }
+    let down = p == "down"
+    if m_practice() and not down { return ["on", "Everything still leaves from your home connection"] }
+    let also = if len(out) > 0 { ", and what you set to direct," } else { "" }
+    if mode == "apps" { return ["on", "Other programs{also} go straight from home"] }
+    if mode == "browsers" { return ["on", "Some games, apps and video calls{also} go straight from home"] }
+    if len(out) > 0 {
+        let cap = m_case(substr(list, 0, 1), 1) + substr(list, 1, len(list))
+        let verb = if list == "your home network" { "goes" } else { "go" }
+        return ["on", "{cap} {verb} straight from home"]
+    }
+    if down { return ["dim", "What knet was carrying stays held"] }
+    return if held { ["none", "Nothing goes around knet"] } else { ["dim", "Not known right now"] }
+}
+
+// --- addresses ------------------------------------------------------------------------------------
+@capabilities(all)
+fn m_home_ip() -> str {
+    let six = jg(m_st(), "seen.home6")
+    return js(if jkind(six) > 1 { six } else { jg(m_st(), "seen.home4") }, "ip")
+}
+
+// All zeros is knet's way of saying it has not made one.
+@capabilities(all)
+fn m_made(ip: str) -> str { return if ip != "::" { ip } else { "" } }
+
+@capabilities(all)
+fn m_generates() -> bool { return jok(m_st(), "address.can_generate") and js(m_st(), "address.choice") != "server" }
+
+@capabilities(all)
+fn m_runs_name(by: str) -> str { return if by == "riseup" { "Riseup" } elif by == "university" { "University of Tsukuba" } elif by == "volunteer" { "A volunteer" } else { "" } }
+
+// The four parties on the path and, in one line each, what they can see now:
+// id, name, words, for each of the four.
+@capabilities(all)
+fn m_parties() -> [str] {
+    let st = m_st()
+    let p = m_phase()
+    let mode = js(st, "mode")
+    let pr = m_practice()
+    let on = p == "on"
+    let out = len(m_around())
+    let it = if m_place() { "a VPN" } else { "your server" }
+    let held = jok(st, "protection.holding")
+    let local = jok(st, "local")
+    let unknown = if p == "gone" or p == "leftover" { "Not known" } elif p == "switching" { "Not known while switching" } else { "" }
+    let mut provider = "Sees which sites you visit"
+    let mut server = "Not in use"
+    let mut site = "See your home address"
+    if on {
+        provider = if pr { "Sees the same as without knet" } elif mode != "everything" or out > 0 { "Sees {it}, and direct sites" } else { "Sees {it}, not the sites" }
+        server = if pr { "Runs on this PC" } elif m_free() and m_runs() != "riseup" { "Sees the sites, keeps records" } else { "Sees which sites go through" }
+        site = if pr { "See an address from your home" } elif m_generates() { "See your made-up address" } elif m_free() { "See " + m_the(m_here()) } else { "See the server's address" }
+    } else {
+        if unknown != "" { provider = unknown }
+        elif p == "blocked" { provider = if out > 0 and not local { "Sees only what goes direct" } else { "Sees nothing new" } }
+        elif p == "down" { provider = "Sees sites reached directly" }
+        elif p == "asking" and held { provider = "Not known yet" }
+
+        if unknown != "" { server = unknown }
+        elif p == "blocked" or p == "down" or p == "failed" or p == "trying" { server = "Out of reach" }
+        elif p == "connecting" { server = "Being reached" }
+        elif p == "asking" { server = "Not reached yet" }
+
+        if p == "leftover" { site = "See nothing from here" }
+        elif unknown != "" { site = unknown }
+        elif p == "blocked" { site = if out > 0 and not local { "Direct traffic shows your home" } else { "See nothing" } }
+        elif p == "down" { site = "Direct traffic shows your home" }
+        elif p == "asking" and held { site = "Not known yet" }
+    }
+    let mut third = "Practice server"
+    if not pr {
+        if m_free() { third = if m_lacking() != "" and not on { "Free server" } else { m_runs_name(m_runs()) } }
+        else {
+            let name = js(st, "server.name")
+            third = if name != "" { name } else { "Server" }
+        }
+    }
+    return ["laptop", "This PC", "Sees everything, as always", "provider", "Your provider", provider, "server", third, server, "site", "Sites", site]
+}
+
+// The three stretches between them: class and word for each.
+@capabilities(all)
+fn m_links() -> [str] {
+    let p = m_phase()
+    let pr = m_practice()
+    let sleeve = if p == "on" { "enc" } elif p == "blocked" or p == "down" or p == "leftover" { "cut" }
+        elif p == "connecting" or p == "asking" or p == "switching" or p == "trying" { "wait" } else { "idle" }
+    let word = if sleeve == "enc" { if pr { "Encrypted, inside this PC" } else { "Encrypted" } }
+        elif sleeve == "cut" { "Broken" } elif sleeve == "wait" { "Not up yet" } else { "Not in use" }
+    let first = if sleeve == "cut" { "enc-off" } else { sleeve }
+    let on = p == "on"
+    return [first, word, sleeve, word, if on { "plain" } else { "idle" }, if on { "Normal web" } else { "Not in use" }]
+}
+
+// --- rules ------------------------------------------------------------------------------------------
+// The text under a name, in the answer itself: no copy is made, which counts with
+// hundreds of connections against hundreds of rules. Address and length.
+@capabilities(all)
+fn m_bytes_of(j: i64, name: str) -> (i64, i64) {
+    let v = jg(j, name)
+    if jkind(v) != 5 { return (0, 0) }
+    return (read_i64(v + J_A), read_i64(v + J_B))
+}
+
+// n bytes are the same; A to Z count as a to z.
+@capabilities(all)
+fn m_alike(a: i64, b: i64, n: i64) -> bool {
+    let mut i = 0
+    while i < n {
+        let x = ptr_byte_at(a, i) & 255
+        let y = ptr_byte_at(b, i) & 255
+        if x != y and ((x | 32) != (y | 32) or (x | 32) < 97 or (x | 32) > 122) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The length of a program's name without ".exe".
+@capabilities(all)
+fn m_stem(p: i64, n: i64) -> i64 {
+    let tail = ".exe"
+    return if n >= 4 and m_alike(p + n - 4, str_to_ptr(tail), 4) { n - 4 } else { n }
+}
+
+// The rules laid out for asking many times in one drawing: how many are of programs,
+// then for each rule where its match lies, its length and the rule.
+@capabilities(all)
+fn m_rule_table() -> [i64] {
+    let mut out: [i64] = [0]
+    let rules = dj("rules")
+    let mut r = jfirst(jg(rules, "programs"))
+    while r != 0 {
+        let (m, n) = m_bytes_of(r, "match")
+        push(out, m)
+        push(out, m_stem(m, n))
+        push(out, r)
+        out[0] = out[0] + 1
+        r = jnext(r)
+    }
+    r = jfirst(jg(rules, "sites"))
+    while r != 0 {
+        let (m, n) = m_bytes_of(r, "match")
+        push(out, m)
+        push(out, n)
+        push(out, r)
+        r = jnext(r)
+    }
+    return out
+}
+
+// What knet will do next time, from the same order as knet uses: program rules first,
+// then the longest site rule. The rule (0: none) and its kind.
+@capabilities(all)
+fn m_rule_in(table: [i64], program: str, host: str) -> (i64, str) {
+    let p = str_to_ptr(program)
+    let pn = m_stem(p, len(program))
+    let sites = 1 + table[0] * 3
+    let mut i = 1
+    if pn > 0 {
+        while i < sites {
+            if table[i + 1] == pn and m_alike(table[i], p, pn) { return (table[i + 2], "program") }
+            i = i + 3
+        }
+    }
+    let site = str_to_ptr(host)
+    let sn = len(host)
+    let mut hit = 0
+    let mut long = 0 - 1
+    i = sites
+    let end = len(table)
+    while i < end {
+        let n = table[i + 1]
+        if n > long and (n == sn or (n < sn and ptr_byte_at(site, sn - n - 1) == 46)) and m_alike(site + sn - n, table[i], n) {
+            hit = table[i + 2]
+            long = n
+        }
+        i = i + 3
+    }
+    return (hit, if hit != 0 { "site" } else { "" })
+}
+
+@capabilities(all)
+fn m_rule_for(program: str, host: str) -> (i64, str) { return m_rule_in(m_rule_table(), program, host) }
+
+// The rule a connection would get next time, only when it differs from what it has now.
+@capabilities(all)
+fn m_changed_in(table: [i64], c: i64) -> (i64, str) {
+    let (r, kind) = m_rule_in(table, js(c, "program"), js(c, "host"))
+    if r == 0 or m_next_word(js(r, "action")) == js(c, "via") { return (0, "") }
+    return (r, kind)
+}
+
+@capabilities(all)
+fn m_changed(c: i64) -> (i64, str) { return m_changed_in(m_rule_table(), c) }
+
+// An address as groups; the first `quiet` groups are the network and stay.
+@capabilities(all)
+fn m_groups(ip: str, prefix_len: i64) -> ([str], i64) {
+    if not m_has(ip, ":") { return (m_split(ip, "."), 0) }
+    let parts = m_split(ip, "::")
+    let mut all: [str] = []
+    if parts[0] != "" { all = m_split(parts[0], ":") }
+    if len(parts) > 1 {
+        let mut after: [str] = []
+        if parts[1] != "" { after = m_split(parts[1], ":") }
+        let zeros = 8 - len(all) - len(after)
+        for i in 0..max(0, zeros) { push(all, "0") }
+        for word in after { push(all, word) }
+    }
+    let quiet = min(7, max(1, (if prefix_len != 0 { prefix_len } else { 64 }) / 16))
+    return (all, quiet)
+}
+
+@capabilities(all)
+fn m_tail(ip: str) -> str {
+    if not m_has(ip, ":") { return ip }
+    let g = m_split(ip, ":")
+    let n = len(g)
+    return char_from(8230) + ":" + g[n - 2] + ":" + g[n - 1]
+}

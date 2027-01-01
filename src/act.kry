@@ -1,0 +1,1933 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// What each control does, what the keys do, and asking knet what is new: app.js as far
+// as it acts, with the command list of palette.js and the question of free.js. (The page the
+// window was measured by is in design/web.)
+//
+// Names are those of the page: act_do("land", "FR") is ACT.land('FR'). Everything that
+// waits runs in a flow (ask.kry), so it reads from top to bottom.
+use mem
+use json
+use win
+use config
+use doc
+use store
+use ask
+use pane
+use edit
+use v_model
+use v_free
+use v_pages
+use v_app
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, buf_len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+}
+
+let AC_RUN = 0           // the flow of the round that is under way, 0: none
+let AC_AGAIN = 8         // 1: one more right after it
+let AC_ROUND = 16        // counts the rounds
+let AC_FAILS = 24
+let AC_EVENT = 32        // the last event that was fetched
+let AC_CHANGES = 40      // knet's count of changes to rules, servers and settings
+let AC_WAS_ON = 48       // 0 nobody knows, 1 on, 2 not
+let AC_LEFT = 56         // lists this round still waits for
+let AC_STALE_RULES = 64
+let AC_STALE_SERVERS = 72
+let AC_STALE_SETTINGS = 80
+let AC_STALE_FREE = 88
+let AC_TRIAL_END = 96    // ms, 0: no trial
+let AC_TRIAL_SEEN = 104  // 1: Keep had the keyboard once
+let AC_TRIAL_TOLD = 112  // 1: "10 seconds left" was said
+let AC_TOAST_END = 120
+let AC_TURN_END = 128
+let AC_ARMED = 136
+let AC_SURE_END = 144
+let AC_ASKED = 152       // when the list of countries was last asked for by itself
+let AC_COUNTED = 160     // when the bytes in AC_BYTES were read
+let AC_BYTES = 168       // by connection
+let AC_BYTES_NEW = 176
+let AC_SMALL = 184       // 1: minimized, nobody looks
+let AC_QUESTION = 192    // the ticket of the card about who runs free servers
+let AC_BACK = 200        // who had the keyboard before a card or the command list
+let AC_OVER = 208        // 1: knet was closed from here
+
+let AC: i64 = act_new()
+
+@capabilities(all)
+fn act_new() -> i64 {
+    let a = mem_new(256)
+    write_i64(a + AC_EVENT, -1)
+    write_i64(a + AC_CHANGES, -1)
+    write_i64(a + AC_ASKED, -100000)
+    write_i64(a + AC_BYTES, mem_new(65536))
+    write_i64(a + AC_BYTES_NEW, mem_new(65536))
+    act_stale_into(a)
+    write_i64(a + AC_STALE_FREE, 1)
+    return a
+}
+
+@capabilities(all)
+fn act_stale_into(a: i64) {
+    write_i64(a + AC_STALE_RULES, 1)
+    write_i64(a + AC_STALE_SERVERS, 1)
+    write_i64(a + AC_STALE_SETTINGS, 1)
+}
+
+// What a flow does (ask.kry).
+@capabilities(all)
+fn act_flow(what: str, arg: str) {
+    if what == "do" {
+        let cut = m_index(arg, "\n", 0)
+        act_do(substr(arg, 0, cut), substr(arg, cut + 1, len(arg)))
+    }
+    elif what == "load" { act_load() }
+    elif what == "take" { act_take(arg) }
+    elif what == "poll" { act_poll() }
+    elif what == "tool" { act_tool(arg) }
+    elif what == "say" { act_saying(arg) }
+    elif what == "files" { act_files(arg) }
+    elif what == "choose" { act_files(ak_files()) }
+    elif what == "restore" {
+        let kind = act_first(arg)
+        let rest = act_second(arg)
+        act_restore(kind, act_second(rest), act_first(rest))
+    }
+}
+
+// Starts asking. The window is there and shows "Opening knet".
+@capabilities(all)
+fn act_start() { fl_go("poll", "") }
+
+// {"kind": "site", "match": "example.com"} from name, text, name, text.
+@capabilities(all)
+fn act_json(parts: [str]) -> str {
+    let w = json_new()
+    json_obj(w)
+    for i in 0..len(parts) / 2 { json_kstr(w, parts[i * 2], parts[i * 2 + 1]) }
+    json_obj_end(w)
+    return json_take(w)
+}
+
+// {"id": 7} or {"id": "abc"}, whichever knet gave.
+@capabilities(all)
+fn act_json_id(id: i64) -> str {
+    let w = json_new()
+    json_obj(w)
+    if jkind(id) == 4 { json_knum(w, "id", ji(id, "")) } else { json_kstr(w, "id", js(id, "")) }
+    json_obj_end(w)
+    return json_take(w)
+}
+
+@capabilities(all)
+fn act_json_num(name: str, value: str) -> str { return "{{\"" + name + "\":" + value + "}}" }
+
+// "direct|example.com": what is before the first line and what is behind it.
+@capabilities(all)
+fn act_first(arg: str) -> str {
+    let cut = m_index(arg, "|", 0)
+    return if cut < 0 { arg } else { substr(arg, 0, cut) }
+}
+@capabilities(all)
+fn act_second(arg: str) -> str {
+    let cut = m_index(arg, "|", 0)
+    return if cut < 0 { "" } else { substr(arg, cut + 1, len(arg)) }
+}
+
+// --- a sentence at the bottom ----------------------------------------------------------------
+@capabilities(all)
+fn act_toast(text: str) {
+    act_toast_off()
+    uset("toast.text", text)
+    write_i64(AC + AC_TOAST_END, mem_ms() + 5000)
+    pn_render()
+}
+
+// What went wrong stays until it has been read.
+@capabilities(all)
+fn act_toast_bad(text: str) {
+    act_toast(text)
+    uset("toast.bad", "1")
+    write_i64(AC + AC_TOAST_END, 0)
+}
+
+// How it can be undone: "restore" (the rule was `action` before, "" none) or "rule" (make it again).
+@capabilities(all)
+fn act_toast_undo(text: str, how: str, kind: str, match_: str, action: str) {
+    act_toast(text)
+    uset("toast.undo", how)
+    uset("toast.kind", kind)
+    uset("toast.match", match_)
+    uset("toast.action", action)
+}
+
+@capabilities(all)
+fn act_toast_offer(text: str, label: str, act: str) {
+    act_toast(text)
+    uset("toast.offer", label)
+    uset("toast.do", act)
+    write_i64(AC + AC_TOAST_END, mem_ms() + 8000)
+}
+
+@capabilities(all)
+fn act_toast_off() {
+    if uhas("toast.text") { pn_render() }
+    udel_all("toast.")
+}
+
+@capabilities(all)
+fn act_announce(text: str) {
+    uset("announce", text)
+    pn_render()
+}
+
+// --- the trial minute ---------------------------------------------------------------------------
+// knet says how many whole seconds are left. The window keeps its own end time and only
+// moves it when the two differ by more than knet's rounding can explain.
+@capabilities(all)
+fn act_trial_heard() {
+    let a = AC
+    if not jok(m_st(), "trial") {
+        if read_i64(a + AC_TRIAL_END) != 0 { uset("announce", "") }
+        write_i64(a + AC_TRIAL_END, 0)
+        write_i64(a + AC_TRIAL_SEEN, 0)
+        write_i64(a + AC_TRIAL_TOLD, 0)
+        udel("trial")
+        return
+    }
+    let end = mem_ms() + ji(m_st(), "trial.left") * 1000
+    let had = read_i64(a + AC_TRIAL_END)
+    if had == 0 { uset("announce", "Everything goes through knet for a minute. Press Keep to stay. Without Keep it goes back by itself.") }
+    if had == 0 or end - had > 1500 or had - end > 1500 { write_i64(a + AC_TRIAL_END, end) }
+    act_trial_shown()
+}
+
+@capabilities(all)
+fn act_trial_shown() {
+    let left = max(0, (read_i64(AC + AC_TRIAL_END) - mem_ms() + 999) / 1000)
+    if us("trial") != to_string(left) {
+        uset_n("trial", left)
+        pn_render()
+    }
+    if left <= 10 and read_i64(AC + AC_TRIAL_TOLD) == 0 {
+        write_i64(AC + AC_TRIAL_TOLD, 1)
+        act_announce("10 seconds left. Press Keep, or knet goes back by itself.")
+    }
+}
+
+// A new tree is there: Keep gets the keyboard, once, and not out of the command list.
+@capabilities(all)
+fn act_drawn() {
+    if not uhas("trial") or read_i64(AC + AC_TRIAL_SEEN) == 1 or act_layer() { return }
+    let keep = d_find(pn_tree(), "data-act", "keep", 0)
+    if keep != 0 {
+        write_i64(AC + AC_TRIAL_SEEN, 1)
+        pn_focus(keep, 0, true)
+    }
+}
+
+// What is due by now; when the next is, 0: nothing waits.
+@capabilities(all)
+fn act_tick() -> i64 {
+    let a = AC
+    let now = mem_ms()
+    let mut next = 0
+    if read_i64(a + AC_TRIAL_END) != 0 and not uon("gone") {
+        act_trial_shown()
+        next = now + 50
+    }
+    let toast = read_i64(a + AC_TOAST_END)
+    if toast != 0 {
+        if now >= toast {
+            write_i64(a + AC_TOAST_END, 0)
+            act_toast_off()
+        }
+        elif next == 0 or toast < next { next = toast }
+    }
+    let sure = read_i64(a + AC_SURE_END)
+    if sure != 0 {
+        if now >= sure {
+            write_i64(a + AC_SURE_END, 0)
+            if uhas("sure") {
+                udel("sure")
+                pn_render()
+            }
+        }
+        elif next == 0 or sure < next { next = sure }
+    }
+    return next
+}
+
+// --- asking knet what is new --------------------------------------------------------------------------
+@capabilities(all)
+fn act_close(says: str) {
+    uset("closed", says)
+    pn_render()
+}
+
+// What changes from one answer to the next and is worth remembering.
+@capabilities(all)
+fn act_heard() {
+    let a = AC
+    let st = m_st()
+    let on = js(st, "status") == "on"
+    let ip = js(st, "seen.tunnel4.ip")
+    act_trial_heard()
+    // The address sites saw last, kept while knet moves on to another one.
+    if js(st, "status") == "off" and not jok(st, "wanted") { udel("was") }
+    elif on and ip != "" and m_place() { uset("was", ip) }
+    // How far the servers are is known a little better after each connection.
+    let is = if on { 1 } else { 2 }
+    if is != read_i64(a + AC_WAS_ON) {
+        write_i64(a + AC_WAS_ON, is)
+        write_i64(a + AC_STALE_FREE, 1)
+    }
+    if uhas("turning") and (jok(st, "wanted") == (us("turning") == "1") or mem_ms() > read_i64(a + AC_TURN_END)) { udel("turning") }
+    // Settings, servers or rules were changed, perhaps by knet itself.
+    let changes = if jis(st, "changes") { ji(st, "changes") } else { -2 }
+    if changes != read_i64(a + AC_CHANGES) {
+        write_i64(a + AC_CHANGES, changes)
+        act_stale_into(a)
+        write_i64(a + AC_STALE_FREE, 1)
+    }
+}
+
+// What each answer must hold before the page draws from it.
+@capabilities(all)
+fn act_fits(name: str, v: i64) -> bool {
+    if name == "state" { return jok(v, "status") and jok(v, "address") and jok(v, "seen") and jok(v, "traffic") and jok(v, "proxy") and jok(v, "protection") }
+    if name == "history" { return jkind(jg(v, "up")) == 6 and jkind(jg(v, "down")) == 6 }
+    if name == "conns" { return jkind(jg(v, "open")) == 6 and jkind(jg(v, "recent")) == 6 }
+    if name == "addresses" { return jkind(jg(v, "now")) == 6 }
+    if name == "rules" { return jkind(jg(v, "programs")) == 6 and jkind(jg(v, "sites")) == 6 and jkind(jg(v, "seen")) == 6 and jok(v, "trackers") }
+    if name == "free" { return jkind(jg(v, "countries")) == 6 }
+    if name == "settings" { return jok(v, "lan") }
+    return jkind(v) == 6
+}
+
+// Reads the ticket; dj("answer") is the answer when it is 1 (ak_read) and fits.
+@capabilities(all)
+fn act_got(q: i64, name: str) -> i64 {
+    let r = ak_read(q)
+    ak_free(q)
+    if r != 1 or act_fits(name, dj("answer")) { return r }
+    uset("answer.says", "knet sent an answer this page cannot read.")
+    udel("answer.said")
+    return 0
+}
+
+// One list, in a flow of its own. "conns connections": its name here, its name at knet's.
+@capabilities(all)
+fn act_take(arg: str) {
+    let a = AC
+    let cut = m_index(arg, " ", 0)
+    let name = substr(arg, 0, cut)
+    let last = ji(m_st(), "last_event")
+    let q = ak_ask("GET", substr(arg, cut + 1, len(arg)), "", if name == "events" { 15000 } else { 8000 })
+    ak_wait(q, 0)
+    if act_got(q, name) == 1 {
+        udel("err." + name)
+        if name == "events" {
+            dj_join("events", "answer", 200)
+            write_i64(a + AC_EVENT, last)
+        }
+        else { dj_move("answer", name) }
+        if name == "rules" { write_i64(a + AC_STALE_RULES, 0) }
+        if name == "servers" { write_i64(a + AC_STALE_SERVERS, 0) }
+        if name == "settings" { write_i64(a + AC_STALE_SETTINGS, 0) }
+        if name == "free" {
+            write_i64(a + AC_STALE_FREE, 0)
+            act_need_list()
+        }
+        if name == "conns" { act_rates() }
+    }
+    else { uset("err." + name, us("answer.says")) }
+    write_i64(a + AC_LEFT, read_i64(a + AC_LEFT) - 1)
+    if read_i64(a + AC_LEFT) == 0 { fl_came(a + AC_LEFT) }
+}
+
+@capabilities(all)
+fn act_want(name: str, path: str) {
+    write_i64(AC + AC_LEFT, read_i64(AC + AC_LEFT) + 1)
+    fl_go("take", name + " " + path)
+}
+
+@capabilities(all)
+fn act_round() {
+    let a = AC
+    let hi = ak_hello()
+    if hi < 0 {
+        act_close(us("answer.says"))
+        return
+    }
+    let mut r = 0
+    if hi == 1 {
+        let q = ak_ask("GET", "state", "", 4000)
+        ak_wait(q, 0)
+        r = act_got(q, "state")
+        if r < 0 {
+            act_close(us("answer.says"))
+            return
+        }
+    }
+    if r == 0 {
+        uset("why", if uhas("answer.said") { us("answer.says") } else { "" })
+        write_i64(a + AC_FAILS, read_i64(a + AC_FAILS) + 1)
+        if read_i64(a + AC_FAILS) >= 2 {
+            uset("gone", "1")
+            udel("menu")
+        }
+        pn_render()
+        return
+    }
+    dj_move("answer", "state")
+    udel("gone")
+    udel("why")
+    write_i64(a + AC_FAILS, 0)
+    act_heard()
+    let page = va_page()
+    let third = read_i64(a + AC_ROUND) % 3 == 0
+    if read_i64(a + AC_STALE_SERVERS) == 1 or (page == "servers" and third) { act_want("servers", "servers") }
+    if read_i64(a + AC_STALE_RULES) == 1 or (page == "rules" and third) { act_want("rules", "rules") }
+    if read_i64(a + AC_STALE_SETTINGS) == 1 { act_want("settings", "settings") }
+    if read_i64(a + AC_STALE_FREE) == 1 or ((us("menu") == "server" or page == "servers" or jok(dj("free"), "loading")) and third) { act_want("free", "free") }
+    if page == "home" or page == "connections" { act_want("conns", "connections") }
+    if page == "home" { act_want("history", "history") }
+    if page == "addresses" or (page == "home" and js(m_st(), "status") == "on") { act_want("addresses", "addresses") }
+    if ji(m_st(), "last_event") != read_i64(a + AC_EVENT) {
+        let after = ji(jat(dj("events"), jn(dj("events")) - 1), "n")
+        act_want("events", "events?after={after}")
+    }
+    // One drawing per round, unless a list is slow to come.
+    if read_i64(a + AC_LEFT) > 0 and not fl_wait(a + AC_LEFT, 150) {
+        pn_render()
+        if read_i64(a + AC_LEFT) > 0 { fl_wait(a + AC_LEFT, 0) }
+    }
+    pn_render()
+}
+
+// One round of asking at a time; a request made meanwhile runs right after.
+@capabilities(all)
+fn act_load() {
+    let a = AC
+    write_i64(a + AC_RUN, read_i64(AK + AK_ME))
+    write_i64(a + AC_AGAIN, 1)
+    while read_i64(a + AC_AGAIN) == 1 {
+        write_i64(a + AC_AGAIN, 0)
+        act_round()
+    }
+    write_i64(a + AC_RUN, 0)
+}
+
+// The flow to wait for (fl_join) when its result matters.
+@capabilities(all)
+fn act_refresh() -> i64 {
+    let run = read_i64(AC + AC_RUN)
+    if us("closed") != "" { return 0 }
+    if run != 0 {
+        write_i64(AC + AC_AGAIN, 1)
+        return run
+    }
+    return fl_go("load", "")
+}
+
+@capabilities(all)
+fn act_poll() {
+    let a = AC
+    let mine = cfg_read_file(cfg_dir() + "\\run.json")
+    while us("closed") == "" {
+        fl_join(act_refresh())
+        if uon("gone") and act_replaced(mine) { break }
+        // nobody looks: then it need not be fresh
+        fl_wait(a + AC_SMALL, if read_i64(a + AC_SMALL) == 1 { 10000 } else { 1000 })
+        write_i64(a + AC_ROUND, read_i64(a + AC_ROUND) + 1)
+    }
+    // What it says stays until another knet has opened a window of its own.
+    while not act_replaced(mine) { fl_wait(a + AC_SMALL, 2000) }
+    write_i64(a + AC_OVER, 1)
+}
+
+// Does another knet run than the one this window belongs to?
+@capabilities(all)
+fn act_replaced(mine: str) -> bool {
+    let now = cfg_read_file(cfg_dir() + "\\run.json")
+    return now != "" and now != mine
+}
+
+// The window was minimized, or came back.
+@capabilities(all)
+fn act_seen(small: bool) {
+    write_i64(AC + AC_SMALL, if small { 1 } else { 0 })
+    if not small { fl_came(AC + AC_SMALL) }
+}
+
+// Somebody looks at a list that is not there yet: get it, but do not go on asking.
+@capabilities(all)
+fn act_need_list() {
+    let f = dj("free")
+    if jn(jg(f, "countries")) > 0 or jok(f, "loading") or jok(f, "says") { return }
+    if (us("menu") != "server" and va_page() != "servers") or mem_ms() - read_i64(AC + AC_ASKED) < 61000 { return }
+    write_i64(AC + AC_ASKED, mem_ms())
+    fl_go("do", "freeLoad\n")
+}
+
+// How fast each connection is, from what it had moved the last time.
+@capabilities(all)
+fn act_rates() {
+    let a = AC
+    let now = mem_ms()
+    let gone = now - read_i64(a + AC_COUNTED)
+    if gone < 600 { return }
+    let old = read_i64(a + AC_BYTES)
+    let new = read_i64(a + AC_BYTES_NEW)
+    mem_zero(new, 65536)
+    rate_clear()
+    let mut c = jfirst(jg(dj("conns"), "open"))
+    while c != 0 {
+        let id = ji(c, "id")
+        let sum = ji(c, "down") + ji(c, "up")
+        let had = tb_of(old, id)
+        tb_set(new, id, sum)
+        if had >= 0 and gone < 4000 {
+            let rate = max(0, sum - had) * 1000 / gone
+            rate_set(id, if rate >= 1000 { rate } else { (max(0, sum - had) * 2000 / gone + 1) / 2 })
+        }
+        c = jnext(c)
+    }
+    write_i64(a + AC_BYTES, new)
+    write_i64(a + AC_BYTES_NEW, old)
+    write_i64(a + AC_COUNTED, now)
+}
+
+// --- telling knet something ---------------------------------------------------------------------------
+// Asks and waits. True: it went well, and dj("answer") is the answer until the next wait.
+// `calm`: what is going on shows on the page already, so nothing has to say "Waiting".
+@capabilities(all)
+fn act_send(method: str, path: str, body: str, limit: i64, calm: bool) -> bool {
+    let q = ak_ask(method, path, body, limit)
+    let mut waited = false
+    if not ak_wait(q, if calm { 0 } else { 700 }) {
+        waited = true
+        act_toast("Waiting for knet to answer.")
+        ak_wait(q, 0)
+    }
+    let r = ak_read(q)
+    ak_free(q)
+    if waited { act_toast_off() }
+    if r == 1 { act_stale_into(AC) } else { act_toast_bad(us("answer.says")) }
+    act_refresh()
+    return r == 1
+}
+
+@capabilities(all)
+fn act_post(path: str, body: str) -> bool { return act_send("POST", path, body, 0, false) }
+@capabilities(all)
+fn act_put(body: str) -> bool { return act_send("PUT", "settings", body, 0, false) }
+// The same choice while knet is on takes effect at once, and otherwise waits for the switch.
+@capabilities(all)
+fn act_choose(body: str) -> bool { return if m_wanted() and not uon("gone") { act_post("connect", body) } else { act_put(body) } }
+
+// The knob moves under the finger; everything else waits for what knet says.
+@capabilities(all)
+fn act_turn(path: str, body: str) -> bool {
+    if path == "connect" and m_free() and not act_may_use(m_chosen(), true) { return false }
+    uset("turning", if path == "connect" { "1" } else { "0" })
+    write_i64(AC + AC_TURN_END, mem_ms() + 4000)
+    pn_render()
+    let ok = act_send("POST", path, body, 0, true)
+    if not ok {
+        udel("turning")
+        pn_render()
+    }
+    return ok
+}
+
+// Before the first free server: who runs it and what that means, once for Riseup and once
+// for the volunteers. `now`: it is about to be used, not only chosen.
+@capabilities(all)
+fn act_may_use(code: str, now: bool) -> bool {
+    let settings = dj("settings")
+    if settings == 0 { return true }
+    if code != "" and m_of_strangers(code) { return jok(settings, "volunteers") or (act_question("volunteers", m_land_name(code), true) and act_put("{{\"volunteers\":true}}")) }
+    return not now or jok(settings, "riseup") or (act_question("riseup", "", true) and act_put("{{\"riseup\":true}}"))
+}
+
+// --- the cards about who runs free servers, the command list -----------------------------------------------
+@capabilities(all)
+fn act_layer() -> bool { return uhas("ask2") or uhas("pal") }
+
+// Shows the card about "riseup" or "volunteers" (name: their country or ""). True: the user said yes.
+@capabilities(all)
+fn act_question(who: str, name: str, ask: bool) -> bool {
+    if act_layer() { return false }
+    let q = ak_ticket(0, 0, 0, 0)
+    write_i64(AC + AC_QUESTION, q)
+    write_i64(AC + AC_BACK, pn_who())
+    uset("ask2", name)
+    uset("ask2.who", who)
+    uturn("ask2.ask", ask)
+    pn_render()
+    pn_focus(d_find_class(pn_tree(), "ask2", 0), 0, true)
+    ak_wait(q, 0)
+    let yes = read_i64(q + Q_STATUS) == 1
+    ak_free(q)
+    return yes
+}
+
+@capabilities(all)
+fn act_question_end(yes: bool) {
+    let q = read_i64(AC + AC_QUESTION)
+    if q == 0 { return }
+    write_i64(AC + AC_QUESTION, 0)
+    udel_all("ask2")
+    pn_render()
+    pn_focus_back(read_i64(AC + AC_BACK))
+    write_i64(q + Q_STATUS, if yes { 1 } else { 0 })
+    ak_done(q)
+}
+
+@capabilities(all)
+fn act_palette() {
+    if act_layer() { return }
+    write_i64(AC + AC_BACK, pn_who())
+    uset("pal", "1")
+    uset("pal.q", "")
+    uset_n("pal.at", 0)
+    pn_render()
+    pn_focus(d_find(pn_tree(), "role", "combobox", 0), 0, true)
+}
+
+@capabilities(all)
+fn act_palette_end() {
+    udel_all("pal")
+    pn_render()
+    pn_focus_back(read_i64(AC + AC_BACK))
+}
+
+@capabilities(all)
+fn act_palette_run(i: i64) {
+    let found = va_found()
+    if i < 0 or i >= len(found) { return }
+    let act = found[i].act
+    let arg = found[i].arg
+    act_palette_end()
+    fl_go("do", act + "\n" + arg)
+}
+
+@capabilities(all)
+fn act_palette_mark(at: i64) {
+    uset_n("pal.at", at)
+    pn_render()
+    pn_into_view(d_find(pn_tree(), "id", "o{at}", 0), true)
+}
+
+@capabilities(all)
+fn act_palette_key(code: i64) -> bool {
+    let n = len(va_found())
+    let step = if code == 40 { 1 } elif code == 38 { -1 } else { 0 }
+    if step != 0 { act_palette_mark((un("pal.at", 0) + step + n) % max(1, n)) }
+    elif code == 13 { act_palette_run(un("pal.at", 0)) }
+    elif code == 27 { act_palette_end() }
+    elif code != 9 { return false }
+    return true
+}
+
+@capabilities(all)
+fn act_question_key(code: i64, back: bool) -> bool {
+    if code == 27 {
+        act_question_end(false)
+        return true
+    }
+    if code != 9 { return false }
+    let b = act_stops(d_find_class(pn_tree(), "ask2", 0))
+    let n = len(b)
+    if n > 0 { pn_focus(b[(act_index(b, pn_focused()) + (if back { -1 } else { 1 }) + n) % n], 0, true) }
+    return true
+}
+
+// --- looking around in the tree ------------------------------------------------------------------------------
+@capabilities(all)
+fn act_index(list: [i64], n: i64) -> i64 {
+    for i in 0..len(list) {
+        if list[i] == n { return i }
+    }
+    return -1
+}
+
+// Where Tab stops below n: the links and the buttons that can be used.
+@capabilities(all)
+fn act_stops(n: i64) -> [i64] {
+    let mut out: [i64] = []
+    let mut c = if n == 0 { 0 } else { d_after(n, n) }
+    while c != 0 {
+        if d_is(c, "a") or (d_is(c, "button") and not d_there(c, "disabled")) { push(out, c) }
+        c = d_after(c, n)
+    }
+    return out
+}
+
+// The buttons below n that can be used.
+@capabilities(all)
+fn act_buttons(n: i64) -> [i64] {
+    let mut out: [i64] = []
+    let mut c = if n == 0 { 0 } else { d_after(n, n) }
+    while c != 0 {
+        if d_is(c, "button") and not d_there(c, "disabled") { push(out, c) }
+        c = d_after(c, n)
+    }
+    return out
+}
+
+@capabilities(all)
+fn act_all(n: i64, class: str) -> [i64] {
+    let mut out: [i64] = []
+    let mut c = d_find_class(n, class, 0)
+    while c != 0 {
+        push(out, c)
+        c = d_find_class(n, class, c)
+    }
+    return out
+}
+
+@capabilities(all)
+fn act_main() -> i64 { return d_find(pn_tree(), "id", "main", 0) }
+
+// The rows of the list of connections, on Home and on its page.
+@capabilities(all)
+fn act_rows() -> [i64] {
+    let main = act_main()
+    let mut out: [i64] = []
+    let mut c = main
+    while c != 0 {
+        if d_kind(c) == 1 and d_there(c, "data-row") { push(out, c) }
+        c = d_after(c, main)
+    }
+    return out
+}
+
+@capabilities(all)
+fn act_focus_k(k: str) { pn_focus(d_find(pn_tree(), "data-k", k, 0), 0, true) }
+
+@capabilities(all)
+fn act_conn(id: str) -> i64 {
+    let c = jwith(jg(dj("conns"), "open"), "id", id)
+    return if c != 0 { c } else { jwith(jg(dj("conns"), "recent"), "id", id) }
+}
+
+// Lists stand still while the pointer or the keyboard is in them.
+@capabilities(all)
+fn act_still() {
+    let on = act_in_list(pn_over()) or act_in_list(pn_focused())
+    if on == uhas("hold") { return }
+    if on {
+        let mut ids = ""
+        for r in act_rows() { ids = ids + (if ids == "" { "" } else { "," }) + d_get(r, "data-row") }
+        uset("hold", ids)
+    }
+    else { udel("hold") }
+    if m_st() != 0 { pn_render() }
+}
+
+@capabilities(all)
+fn act_in_list(n: i64) -> bool { return n != 0 and (d_near_class(n, "lrows") != 0 or d_near_class(n, "rows") != 0) }
+
+// --- the pointer -------------------------------------------------------------------------------------------------
+@capabilities(all)
+fn act_hover(i: i64) {
+    if un("hover", -1) == i { return }
+    if i < 0 { udel("hover") } else { uset_n("hover", i) }
+    pn_render()
+}
+
+// The pointer is over n now (0: over nothing), at x in u.
+@capabilities(all)
+fn act_over(n: i64, x: i64) {
+    if m_st() == 0 { return }
+    let plot = if n == 0 { 0 } else { d_near_class(n, "plot") }
+    let svg = if plot == 0 { 0 } else { act_up_to(n, "svg", plot) }
+    if svg != 0 {
+        let r = pn_rect(svg)
+        let wide = r.2 - 2688
+        if wide > 0 { act_hover(max(0, min(299, ((x - r.0) * 598 + wide) / (wide * 2)))) }
+    }
+    elif uhas("hover") and plot == 0 and d_get(pn_focused(), "data-k") != "plot" { act_hover(-1) }
+    act_still()
+}
+
+@capabilities(all)
+fn act_up_to(n: i64, tag: str, top: i64) -> i64 {
+    let mut at = n
+    while at != 0 and at != top {
+        if d_is(at, tag) { return at }
+        at = d_parent(at)
+    }
+    return 0
+}
+
+@capabilities(all)
+fn act_left() {
+    udel("hold")
+    if uhas("hover") and d_get(pn_focused(), "data-k") != "plot" { act_hover(-1) }
+}
+
+// n has the keyboard now; `was` had it before (a data-k).
+@capabilities(all)
+fn act_focused(n: i64, was: str) {
+    if was == "plot" { act_hover(-1) }
+    if n == 0 { return }
+    act_still()
+    // The list of countries closes when the keyboard leaves it.
+    if us("menu") == "server" and not act_layer() {
+        let mut at = n
+        while at != 0 and d_get(at, "data-k") != "p:server" { at = d_parent(at) }
+        if at == 0 {
+            udel("menu")
+            pn_render()
+        }
+    }
+}
+
+@capabilities(all)
+fn act_resized() {
+    udel("menu")
+    pn_render()
+}
+
+@capabilities(all)
+fn act_click(n: i64, detail: i64) {
+    let el = d_near(n, "data-act")
+    let act = d_get(el, "data-act")
+    let arg = d_get(el, "data-arg")
+    let off = el == 0 or d_there(el, "disabled")
+    let from = d_get(d_near(n, "data-k"), "data-k")
+    if uhas("menu") and d_near_class(n, "picker") == 0 {
+        udel("menu")
+        pn_render()
+    }
+    if act_layer() {
+        // the second half of a double click that opened the card is no answer to it
+        if d_has(n, "scrim") and detail > 1 { return }
+        if d_has(n, "scrim") { if uhas("pal") { act_palette_end() } else { act_question_end(false) } }
+        elif act == "ask2" { act_question_end(arg == "yes") }
+        elif act == "palRun" { act_palette_run(act_whole(arg)) }
+        return
+    }
+    if off { return }
+    // The second half of a double click is not a second decision.
+    if detail > 1 and (act == "toggle" or act == "keep" or us("sure") == act + ":" + arg) { return }
+    if act == "sure" {
+        uset("sure", arg)
+        write_i64(AC + AC_SURE_END, mem_ms() + 5000)
+        pn_render()
+        pn_focus(d_find(act_main(), "data-k", arg, 0), 0, true)
+        return
+    }
+    udel("sure")
+    uset("pressed", from)
+    fl_go("do", act + "\n" + arg)
+}
+
+// A form was sent off.
+@capabilities(all)
+fn act_submit(form: i64) {
+    let act = d_get(form, "data-submit")
+    if act != "" { fl_go("do", act + "\n" + d_get(form, "data-arg")) }
+}
+
+@capabilities(all)
+fn act_input(n: i64) {
+    let kind = d_get(n, "data-in")
+    let v = pn_value(n)
+    if kind == "q" {
+        uset("q", v)
+        udel("hold")
+        pn_render()
+    }
+    elif kind == "find" {
+        uset("find", v)
+        pn_render()
+        pn_scroll(d_find_class(pn_tree(), "scroll", 0), 0)
+    }
+    elif kind == "form" { uset("form." + d_get(n, "data-arg"), v) }
+    elif uhas("pal") {
+        uset("pal.q", v)
+        act_palette_mark(0)
+    }
+}
+
+// A field has a new value and is left, or Enter was pressed in it.
+@capabilities(all)
+fn act_change(n: i64) {
+    let kind = d_get(n, "data-change")
+    if kind == "" { return }
+    let v = pn_value(n)
+    let arg = d_get(n, "data-arg")
+    if kind == "dns" {
+        if m_trim(v) != "" { act_say("dns", act_json(["dns", m_trim(v)])) }
+        return
+    }
+    if arg == "dns" {
+        uturn("otherDns", v == "other")
+        udel("form.dns")
+        if v == "other" {
+            pn_render()
+            act_focus_k("dns")
+            return
+        }
+    }
+    let name = if kind == "minutes" { "minutes" } else { arg }
+    if d_get(n, "type") == "number" {
+        let low = act_whole(d_get(n, "min"))
+        let given = act_round_of(v)
+        let whole = to_string(min(act_whole(d_get(n, "max")), max(low, if given == 0 { low } else { given })))
+        pn_give(n, whole)
+        act_say(name, act_json_num(name, whole))
+    }
+    elif arg == "move_minutes" { act_say(name, act_json_num(name, v)) }
+    else { act_say(name, act_json([name, v])) }
+}
+
+// What a field says goes to knet one after the other, so that the newest is the last. What was said
+// while knet still answered goes once, in its last form.
+@capabilities(all)
+fn act_say(name: str, body: str) {
+    uset("say." + name, body)
+    if uhas("saying." + name) { return }
+    uset("saying." + name, "1")
+    fl_go("say", name)
+}
+
+@capabilities(all)
+fn act_saying(name: str) {
+    while uhas("say." + name) {
+        let body = us("say." + name)
+        udel("say." + name)
+        act_put(body)
+        fl_join(read_i64(AC + AC_RUN))
+    }
+    udel("saying." + name)
+    pn_render()
+}
+
+// Is what this field said still on its way? Then the page's own value is an old one.
+@capabilities(all)
+fn act_unanswered(n: i64) -> bool {
+    let kind = d_get(n, "data-change")
+    if kind == "" { return false }
+    return uhas("saying." + (if kind == "setting" { d_get(n, "data-arg") } else { kind }))
+}
+
+// "7.6" is 8; 0 when it is no number.
+@capabilities(all)
+fn act_round_of(s: str) -> i64 {
+    let t = m_trim(s)
+    let mut v = 0
+    let mut i = 0
+    while i < len(t) and m_digit(m_at(t, i)) and i < 15 {
+        v = v * 10 + m_at(t, i) - 48
+        i = i + 1
+    }
+    if i + 1 < len(t) and m_at(t, i) == 46 and m_at(t, i + 1) >= 53 { v = v + 1 }
+    return v
+}
+
+@capabilities(all)
+fn act_whole(s: str) -> i64 {
+    let mut v = 0
+    for i in 0..len(s) {
+        if not m_digit(m_at(s, i)) or i > 15 { return 0 }
+        v = v * 10 + m_at(s, i) - 48
+    }
+    return v
+}
+
+// --- the keyboard ------------------------------------------------------------------------------------------------------
+// The country on the same line in the next column.
+@capabilities(all)
+fn act_beside(rows: [i64], row: i64, dir: i64) -> i64 {
+    let at = pn_rect(row)
+    let mut best = 0
+    let mut near = 0
+    for r in rows {
+        let b = pn_rect(r)
+        let gap = (b.0 - at.0) * dir
+        if b.1 - at.1 < 320 and at.1 - b.1 < 320 and gap > 320 and (best == 0 or gap < near) {
+            best = r
+            near = gap
+        }
+    }
+    return best
+}
+
+// What is around n and has the field to find a country, and that field.
+@capabilities(all)
+fn act_finder(n: i64) -> (i64, i64) {
+    let mut at = n
+    while at != 0 {
+        if d_has(at, "menu") or d_has(at, "page") or d_has(at, "quick") { return (at, d_find(at, "data-in", "find", 0)) }
+        at = d_parent(at)
+    }
+    return (0, 0)
+}
+
+// A key went down (codes of Windows; marks 4 Shift, 8 Ctrl, 16 Alt). True: that is all it does.
+@capabilities(all)
+fn act_key(code: i64, marks: i64, repeated: bool) -> bool {
+    let t = pn_focused()
+    let shift = marks & 4 != 0
+    let alt = marks & 16 != 0
+    // both at once is AltGr, which types letters
+    let ctrl = marks & 8 != 0 and not alt
+    // Keep gets the keyboard by itself: a key still held down must not press it.
+    if repeated and (code == 13 or code == 32) and d_get(t, "data-act") == "keep" { return true }
+    if code == 116 or (ctrl and code == 82) {
+        act_refresh()
+        return true
+    }
+    if uhas("pal") { return act_palette_key(code) }
+    if uhas("ask2") { return act_question_key(code, shift) }
+    if m_st() == 0 or us("closed") != "" { return false }
+    if ctrl and code == 75 {
+        udel("menu")
+        pn_render()
+        act_palette()
+        return true
+    }
+    let field_here = d_is(t, "input") or d_is(t, "select")
+    if code == 27 {
+        if uhas("menu") { act_shut(us("menu")) }
+        elif uhas("renaming") { act_do("renameCancel", "") }
+        elif uhas("sel") { act_select("", "") }
+        elif uhas("sure") {
+            udel("sure")
+            pn_render()
+        }
+        elif field_here { pn_blur() }
+        else { act_go("home") }
+        return true
+    }
+    if ctrl and code == 13 {
+        if not repeated { fl_go("do", "toggle\n") }
+        return true
+    }
+    let step = if code == 40 { 1 } elif code == 38 { -1 } else { 0 }
+    let side = if code == 39 { 1 } elif code == 37 { -1 } else { 0 }
+    // From the field into the list and back.
+    let f = act_finder(t)
+    if f.1 != 0 and (t == f.1 or d_has(t, "land")) {
+        let rows = act_all(f.0, "land")
+        let at = act_index(rows, t)
+        if t == f.1 and code == 13 {
+            if m_trim(us("find")) != "" and len(f_found()) > 0 and len(rows) > 0 { pn_click(rows[0], 0) }
+            return true
+        }
+        if step != 0 {
+            if at + step < 0 { pn_focus(f.1, 0, true) }
+            elif len(rows) > 0 { pn_focus(rows[min(at + step, len(rows) - 1)], 0, true) }
+            return true
+        }
+        if at >= 0 and side != 0 {
+            pn_focus(act_beside(rows, t, side), 0, true)
+            return true
+        }
+    }
+    if uhas("menu") {
+        if step != 0 and not d_is(t, "input") {
+            let b = act_buttons(d_find_class(pn_tree(), "menu", 0))
+            let n = len(b)
+            if n > 0 { pn_focus(b[(act_index(b, t) + step + n) % n], 0, true) }
+            return true
+        }
+        if code == 9 and us("menu") != "server" {
+            udel("menu")
+            pn_render()
+        }
+        return false
+    }
+    if ctrl or alt or field_here { return false }
+    if side != 0 and d_get(t, "data-k") == "plot" {
+        act_hover(max(0, min(299, un("hover", 299) + side * (if shift { 30 } else { 5 }))))
+        return true
+    }
+    let seg = if t == 0 { 0 } else { d_near_class(t, "seg") }
+    if side != 0 and seg != 0 {
+        let b = act_buttons(seg)
+        let n = len(b)
+        if n > 0 { pn_focus(b[(act_index(b, t) + side + n) % n], 0, true) }
+        return true
+    }
+    let row = if t == 0 { 0 } else { d_near(t, "data-row") }
+    if row != 0 {
+        if step != 0 {
+            let rows = act_rows()
+            let to = act_index(rows, row) + step
+            if to >= 0 and to < len(rows) { pn_focus(rows[to], 0, true) }
+            return true
+        }
+        if side != 0 {
+            let mut b = [row]
+            for k in act_buttons(row) { push(b, k) }
+            pn_focus(b[max(0, min(len(b) - 1, act_index(b, t) + side))], 0, true)
+            return true
+        }
+        let c = act_conn(d_get(row, "data-row"))
+        if code == 13 and t == row and c != 0 {
+            act_select("site|" + js(c, "host"), d_get(row, "data-k"))
+            return true
+        }
+    }
+    if step == 1 and va_page() == "connections" and row == 0 {
+        let rows = act_rows()
+        if len(rows) > 0 { pn_focus(rows[0], 0, true) }
+        return true
+    }
+    return false
+}
+
+// A letter was typed. True: it was a short way to something and is not to be written.
+@capabilities(all)
+fn act_letter(c: i64, repeated: bool) -> bool {
+    if m_st() == 0 or us("closed") != "" or act_layer() { return false }
+    let t = pn_focused()
+    // Typing goes on in the field wherever you are in its list.
+    if d_has(t, "land") and c != 32 {
+        let f = act_finder(t)
+        if f.1 != 0 {
+            pn_focus(f.1, 0, true)
+            return false
+        }
+    }
+    if uhas("menu") or d_is(t, "input") or d_is(t, "select") { return false }
+    let k = if c >= 65 and c <= 90 { c + 32 } else { c }
+    let row = if t == 0 { 0 } else { d_near(t, "data-row") }
+    let conn = if row == 0 { 0 } else { act_conn(d_get(row, "data-row")) }
+    if conn != 0 {
+        let id = m_text(jg(conn, "id"))
+        if k == 120 and js(conn, "state") == "open" { fl_go("do", "close\n" + id)  return true }
+        if k == 100 and js(conn, "via") != "direct" { fl_go("do", "ruleSite\ndirect|" + id)  return true }
+        if k == 98 and js(conn, "via") != "blocked" { fl_go("do", "ruleSite\nblock|" + id)  return true }
+    }
+    if k == 47 {
+        if va_page() != "connections" { act_go("connections") }
+        act_focus_k("q")
+        return true
+    }
+    if k == 110 and not repeated {
+        fl_go("do", "newAddress\n")
+        return true
+    }
+    if k == 99 and not repeated and not uon("gone") {
+        if va_page() != "home" { act_go("home") }
+        fl_go("do", "menu\nserver")
+        return true
+    }
+    if k >= 49 and k <= 56 {
+        act_go(va_pages()[(k - 49) * 3])
+        return true
+    }
+    return false
+}
+
+// --- rules ------------------------------------------------------------------------------------------------------------------
+@capabilities(all)
+fn act_rule_of(kind: str, match_: str) -> i64 { return jwith(jg(dj("rules"), kind + "s"), "match", match_) }
+
+@capabilities(all)
+fn act_rule(kind: str, match_: str, action: str, quiet: bool) {
+    if match_ == "" { return }
+    let old = js(act_rule_of(kind, match_), "action")
+    let key = "undo." + kind + "|" + match_
+    if not uhas(key) { uset(key, old) }
+    if not act_post("rules", act_json(["kind", kind, "match", match_, "action", action])) or quiet { return }
+    let does = if action == "tunnel" { "goes through the tunnel" } elif action == "direct" { "goes direct and shows your home address" } else { "is blocked" }
+    act_toast_undo("{match_} {does} from now on.", "restore", kind, match_, old)
+}
+
+// The rule as it was: this action, or none ("").
+@capabilities(all)
+fn act_restore(kind: str, match_: str, action: str) {
+    udel("undo." + kind + "|" + match_)
+    if action != "" {
+        act_post("rules", act_json(["kind", kind, "match", match_, "action", action]))
+        return
+    }
+    fl_join(act_refresh())
+    let r = act_rule_of(kind, match_)
+    if r != 0 { act_post("rules/remove", act_json_id(jg(r, "id"))) }
+}
+
+// A pasted web address: only the site's name can ever match.
+@capabilities(all)
+fn act_site_of(given: str) -> str {
+    let mut s = given
+    let scheme = m_index(s, "://", 0)
+    if scheme > 0 {
+        let mut plain = m_lower(m_at(s, 0)) or m_upper(m_at(s, 0))
+        for i in 0..scheme {
+            let c = m_at(s, i)
+            if not (m_lower(c) or m_upper(c) or m_digit(c) or c == 43 or c == 45 or c == 46) { plain = false }
+        }
+        if plain { s = substr(s, scheme + 3, len(s)) }
+    }
+    let mut end = 0
+    while end < len(s) and m_at(s, end) != 47 and m_at(s, end) != 63 and m_at(s, end) != 35 { end = end + 1 }
+    let mut from = end
+    while from > 0 and m_at(s, from - 1) != 64 { from = from - 1 }
+    s = substr(s, from, end)
+    // a port behind the only colon
+    let colon = m_index(s, ":", 0)
+    if colon >= 0 {
+        let mut port = true
+        for i in colon + 1..len(s) {
+            if not m_digit(m_at(s, i)) { port = false }
+        }
+        if port { s = substr(s, 0, colon) }
+    }
+    return s
+}
+
+// --- tools ------------------------------------------------------------------------------------------------------------------
+@capabilities(all)
+fn act_tool_failed(name: str, says: str) {
+    let room = ar_new()
+    let job = ar_take(room, J_SIZE)
+    write_i64(job, 7)
+    let mut x = jfirst(dj("job." + name))
+    while x != 0 {
+        if jname(x) != "state" and jname(x) != "says" { j_link(job, j_copy(room, x)) }
+        x = jnext(x)
+    }
+    j_say(room, job, "state", "failed")
+    j_say(room, job, "says", says)
+    dj_give("job." + name, room, job)
+    pn_render()
+}
+
+@capabilities(all)
+fn act_tool(name: str) {
+    let needs = pg_tool(name)[2]
+    let host = m_trim(us("form.t" + name))
+    if needs != "" and host == "" {
+        pn_render()
+        act_focus_k("target")
+        return
+    }
+    if js(dj("job." + name), "state") == "running" { return }
+    let run = un("run." + name, 0) + 1
+    uset_n("run." + name, run)
+    udel("job." + name)
+    dj_text("job." + name, "{{\"state\":\"running\",\"progress\":0}}")
+    pn_render()
+    if not act_post("tools/" + name, if needs != "" { act_json(["host", host]) } else { "{{}}" }) {
+        if un("run." + name, 0) == run { act_tool_failed(name, "It could not start. Try again.") }
+        return
+    }
+    let id = m_text(jg(dj("answer"), "job"))
+    if un("run." + name, 0) == run { uset("job." + name, id) }
+    while un("run." + name, 0) == run {
+        let r = ak_call("GET", "jobs/" + id, "", 0)
+        if un("run." + name, 0) != run { return }
+        if r == 1 { dj_move("answer", "job." + name) } else { act_tool_failed(name, us("answer.says")) }
+        pn_render()
+        if js(dj("job." + name), "state") != "running" {
+            act_refresh()
+            return
+        }
+        fl_sleep(400)
+    }
+}
+
+// --- files of another VPN service ----------------------------------------------------------------------------------------------
+// The file as text: what is no UTF-8 becomes "?", a mark at its start goes. "" with -1 in out: too large or not there.
+@capabilities(all)
+fn act_file(path: str, out: i64) -> str {
+    write_i64(out, 0)
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 {
+        write_i64(out, -1)
+        return ""
+    }
+    let room = 60001
+    let buf = alloc(room)
+    let mut n = 0
+    while n < room {
+        let got = kryos_file_read(fd, buf + n, room - n)
+        if got <= 0 { break }
+        n = n + got
+    }
+    kryos_file_close(fd)
+    let mut text = ""
+    if n >= room { write_i64(out, -2) }
+    else {
+        let mut i = 0
+        while i < n {
+            let c = ptr_byte_at(buf, i) & 255
+            let good = if c < 128 { 1 } else { json_utf8(buf + i, n - i) }
+            if good <= 0 {
+                ptr_set_byte(buf, i, 63)
+                i = i + 1
+            }
+            else { i = i + good }
+        }
+        let mark = n >= 3 and (ptr_byte_at(buf, 0) & 255) == 239 and (ptr_byte_at(buf, 1) & 255) == 187 and (ptr_byte_at(buf, 2) & 255) == 191
+        let skip = if mark { 3 } else { 0 }
+        text = buf_to_str(buf + skip, n - skip)
+    }
+    free_bytes(buf, room)
+    return text
+}
+
+// The files that wait for a user name and a password.
+@capabilities(all)
+fn act_locked(names: [str], texts: [str]) {
+    udel_all("login")
+    if len(names) == 0 { return }
+    let mut all = ""
+    for i in 0..len(names) {
+        all = all + (if i > 0 { "\n" } else { "" }) + names[i]
+        uset("login.name.{i}", names[i])
+        uset("login.text.{i}", texts[i])
+    }
+    uset("login", all)
+    uset_n("login.n", len(names))
+}
+
+@capabilities(all)
+fn act_added(names: [str]) {
+    let n = len(names)
+    if n == 1 { act_toast(names[0] + " was added.") }
+    elif n > 1 { act_toast("{n} servers were added.") }
+}
+
+// Files to add, one path a line.
+@capabilities(all)
+fn act_files(paths: str) {
+    if paths == "" or uhas("busy") or uon("gone") or m_st() == 0 or us("closed") != "" { return }
+    uset("page", "servers")
+    uset("add", "way")
+    uset("busy", "way")
+    udel("wayError")
+    udel_all("login")
+    udel("menu")
+    pn_render()
+    let mut added: [str] = []
+    let mut names: [str] = []
+    let mut texts: [str] = []
+    let mut taken: [str] = []
+    let mut wrong = ""
+    let mut v = jfirst(dj("servers"))
+    while v != 0 {
+        push(taken, js(v, "name"))
+        v = jnext(v)
+    }
+    let out = mem_new(8)
+    for path in m_split(paths, "\n") {
+        if path == "" { continue }
+        let mut cut = len(path)
+        while cut > 0 and m_at(path, cut - 1) != 92 and m_at(path, cut - 1) != 47 { cut = cut - 1 }
+        let file = substr(path, cut, len(path))
+        let text = act_file(path, out)
+        let mut says = ""
+        if read_i64(out) == -1 { says = "This file could not be read." }
+        elif read_i64(out) == -2 { says = "This is not a WireGuard or OpenVPN file." }
+        else {
+            let name = m_way_name(file, text, taken)
+            if ak_call("POST", "servers/way", act_json(["text", text, "name", name]), 0) == 1 {
+                push(taken, js(dj("answer"), "name"))
+                push(added, js(dj("answer"), "name"))
+            }
+            // One user name and password open all files of one service, so it is asked once.
+            elif us("answer.needs") == "login" {
+                push(taken, name)
+                push(names, name)
+                push(texts, text)
+            }
+            else { says = us("answer.says") }
+        }
+        if says != "" { wrong = wrong + (if wrong == "" { "" } else { "\n" }) + file + ": " + says }
+    }
+    free_bytes(out, 8)
+    udel("busy")
+    if wrong != "" { uset("wayError", wrong) }
+    write_i64(AC + AC_STALE_SERVERS, 1)
+    act_locked(names, texts)
+    if wrong == "" and len(names) == 0 { udel("add") }
+    act_added(added)
+    pn_render()
+    act_refresh()
+    if len(names) > 0 { act_focus_k("wuser") }
+}
+
+// The files that need a user name and a password, all with the same one.
+@capabilities(all)
+fn act_login() {
+    let user = m_trim(us("form.wuser"))
+    let pass = us("form.wpass")
+    if user == "" or pass == "" {
+        act_focus_k(if user != "" { "wpass" } else { "wuser" })
+        return
+    }
+    if uhas("busy") { return }
+    uset("busy", "login")
+    udel("loginError")
+    pn_render()
+    let mut added: [str] = []
+    let mut names: [str] = []
+    let mut texts: [str] = []
+    let mut trouble = ""
+    for i in 0..un("login.n", 0) {
+        let name = us("login.name.{i}")
+        let text = us("login.text.{i}")
+        if ak_call("POST", "servers/way", act_json(["text", text, "name", name, "user", user, "pass", pass]), 0) == 1 { push(added, js(dj("answer"), "name")) }
+        else {
+            push(names, name)
+            push(texts, text)
+            trouble = us("answer.says")
+        }
+    }
+    udel("busy")
+    write_i64(AC + AC_STALE_SERVERS, 1)
+    act_locked(names, texts)
+    if trouble != "" { uset("loginError", trouble) }
+    if len(names) == 0 {
+        udel("add")
+        udel("form.wuser")
+    }
+    udel("form.wpass")
+    act_added(added)
+    pn_render()
+    act_refresh()
+}
+
+// --- what each control does -----------------------------------------------------------------------------------------------------------
+@capabilities(all)
+fn act_go(page: str) {
+    if va_page() != page {
+        uset("page", page)
+        udel("sel")
+        udel("q")
+        udel("hold")
+        pn_scroll(act_main(), 0)
+    }
+    udel("menu")
+    pn_render()
+    act_refresh()
+}
+
+// Shows the details of this one, or hides them when they show already. "": hides.
+@capabilities(all)
+fn act_select(sel: str, from: str) {
+    if sel != "" and us("sel") != sel {
+        uset("from", from)
+        uset("sel", sel)
+    }
+    else { udel("sel") }
+    pn_render()
+    if not uhas("sel") and us("from") != "" {
+        pn_tree()
+        if pn_focused() == 0 { pn_focus(d_find(act_main(), "data-k", us("from"), 0), 0, true) }
+    }
+}
+
+@capabilities(all)
+fn act_shut(name: str) {
+    if not uhas("menu") { return }
+    udel("menu")
+    pn_render()
+    act_focus_k("menu:" + name)
+}
+
+@capabilities(all)
+fn act_copy(text: str) {
+    if pn_copy(text) { act_toast("Copied.") }
+    else { act_toast_bad("Windows did not allow copying. Select the text and press Ctrl C.") }
+}
+
+@capabilities(all)
+fn act_new_address() {
+    let gone = uon("gone")
+    if gone or m_phase() != "on" {
+        act_toast(if gone { "knet is not answering." } else { "Turn knet on first." })
+        return
+    }
+    if m_free() {
+        if not jok(m_st(), "address.can_move") {
+            act_toast("There is no other free server in " + m_the(m_here()) + " right now.")
+            return
+        }
+        udel("sel")
+        act_send("POST", "address/new", "", 60000, true)
+        return
+    }
+    if not m_generates() {
+        act_toast("This server has one address only.")
+        return
+    }
+    if act_post("address/new", "") { act_toast(if jok(dj("settings"), "close_on_new") { "New address. Open connections were closed." } else { "New address. Open connections keep the old one until they end." }) }
+}
+
+@capabilities(all)
+fn act_copy_address() {
+    let mut n = d_find_class(pn_tree(), "v6", 0)
+    while n != 0 and (d_has(n, "plain") or d_near_class(n, "addr") == 0) { n = d_find_class(pn_tree(), "v6", n) }
+    if n == 0 { act_toast("There is no address to copy yet.") }
+    else { act_copy(if d_get(n, "aria-label") != "" { d_get(n, "aria-label") } else { d_words(n) }) }
+}
+
+// A country of the free servers, "" for the fastest.
+@capabilities(all)
+fn act_land(code: str) {
+    let here = va_page() == "home"
+    if here { act_shut("server") }
+    if uon("gone") or (m_free() and m_chosen() == code and m_elsewhere() == "") { return }
+    if not act_may_use(code, m_wanted()) or not act_choose(act_json(["server", "free", "country", code])) or here or m_wanted() { return }
+    let home = js(dj("free"), "home_name")
+    let which = if code != "" { m_the(m_land_name(code)) } else { "the country that answers quickest" + (if home != "" { ", outside " + m_the(home) } else { "" }) }
+    act_toast_offer("Next time knet turns on, sites see {which}.", "Turn on", "connect")
+}
+
+@capabilities(all)
+fn act_free_load() {
+    if uhas("busy") or uon("gone") { return }
+    uset("busy", "free")
+    pn_render()
+    if ak_call("POST", "free/load", "{{}}", 60000) == 1 {
+        if act_fits("free", dj("answer")) { dj_move("answer", "free") }
+    }
+    else {
+        // what was there stays, with the reason beside it
+        let room = ar_new()
+        let v = ar_take(room, J_SIZE)
+        write_i64(v, 7)
+        let mut x = jfirst(dj("free"))
+        while x != 0 {
+            if jname(x) != "loading" and jname(x) != "says" { j_link(v, j_copy(room, x)) }
+            x = jnext(x)
+        }
+        if jg(v, "countries") == 0 {
+            let list = ar_take(room, J_SIZE)
+            write_i64(list, 6)
+            write_i64(list + J_NAME, ar_text(room, str_to_ptr("countries"), 9))
+            write_i64(list + J_NAME_N, 9)
+            j_link(v, list)
+        }
+        j_say(room, v, "says", us("answer.says"))
+        dj_give("free", room, v)
+    }
+    udel("busy")
+    pn_render()
+}
+
+@capabilities(all)
+fn act_menu(name: str) {
+    if us("menu") == name { udel("menu") } else { uset("menu", name) }
+    udel("find")
+    pn_render()
+    if not uhas("menu") { return }
+    let menu = d_find_class(pn_tree(), "menu", 0)
+    if menu != 0 {
+        let mut row = 0
+        let mut field = 0
+        let mut n = d_after(menu, menu)
+        while n != 0 {
+            if row == 0 and (d_get(n, "aria-checked") == "true" or d_get(n, "aria-pressed") == "true") { row = n }
+            if field == 0 and d_is(n, "input") and d_get(n, "type") == "search" { field = n }
+            n = d_after(n, menu)
+        }
+        if row != 0 { pn_into_view(row, true) }
+        let b = act_buttons(menu)
+        pn_focus(if field != 0 { field } elif row != 0 { row } elif len(b) > 0 { b[0] } else { 0 }, 0, false)
+    }
+    if name == "server" { act_refresh() }
+}
+
+@capabilities(all)
+fn act_close_of(arg: str) {
+    let kind = act_first(arg)
+    let name = act_second(arg)
+    let mut asked: [i64] = []
+    let mut c = jfirst(jg(dj("conns"), "open"))
+    while c != 0 {
+        if js(c, if kind == "program" { "program" } else { "host" }) == name { push(asked, ak_ask("POST", "connections/close", act_json_id(jg(c, "id")), 0)) }
+        c = jnext(c)
+    }
+    for q in asked {
+        ak_wait(q, 0)
+        ak_free(q)
+    }
+    act_toast(m_plural(len(asked), "connection") + " closed.")
+    act_refresh()
+}
+
+@capabilities(all)
+fn act_rule_site(arg: str) {
+    let c = act_conn(act_second(arg))
+    if c == 0 { return }
+    let host = js(c, "host")
+    let program = js(c, "program")
+    act_rule("site", host, act_first(arg), true)
+    // A program rule wins, so a change for the site alone would do nothing: say so.
+    if m_rule_for(program, host).1 == "program" { act_toast(program + " has its own rule, and that wins. Change it on the Rules page.") }
+}
+
+@capabilities(all)
+fn act_add_rule(kind: str) {
+    let mut m = m_trim(us("form.new" + kind))
+    if kind == "site" { m = act_site_of(m) }
+    if m == "" {
+        pn_focus(d_find(d_find(pn_tree(), "data-k", kind, 0), "data-k", "new", 0), 0, true)
+        return
+    }
+    let action = us("form.act" + kind)
+    if act_post("rules", act_json(["kind", kind, "match", m, "action", if action == "" { "direct" } else { action }])) {
+        udel("form.new" + kind)
+        pn_render()
+    }
+}
+
+@capabilities(all)
+fn act_fastest() {
+    act_shut("server")
+    if uon("gone") or uhas("busy") { return }
+    uset("busy", "fastest")
+    pn_render()
+    act_toast("Asking each country.")
+    let ok = act_send("POST", "servers/fastest", "", 40000, false)
+    let id = js(dj("answer"), "id")
+    let name = js(dj("answer"), "name")
+    let ms = m_num_text(jg(dj("answer"), "latency_ms"))
+    udel("busy")
+    pn_render()
+    if not ok or (js(m_st(), "server.id") != id and not act_choose(act_json(["server", id]))) { return }
+    act_toast("{name} is the fastest now: it answered in {ms} ms.")
+}
+
+@capabilities(all)
+fn act_pair() {
+    let code = m_trim(us("form.code"))
+    if code == "" {
+        act_focus_k("code")
+        return
+    }
+    if uhas("busy") { return }
+    uset("busy", "pair")
+    udel("pairError")
+    pn_render()
+    let name = m_trim(us("form.name"))
+    if ak_call("POST", "servers/pair", if name == "" { act_json(["code", code]) } else { act_json(["code", code, "name", name]) }, 0) == 1 {
+        udel("add")
+        udel("form.code")
+        udel("form.name")
+        write_i64(AC + AC_STALE_SERVERS, 1)
+        act_toast(js(dj("answer"), "name") + " was added.")
+    }
+    else { uset("pairError", us("answer.says")) }
+    udel("busy")
+    pn_render()
+    act_refresh()
+}
+
+@capabilities(all)
+fn act_install() {
+    let host = m_trim(us("form.host"))
+    if host == "" {
+        act_focus_k("host")
+        return
+    }
+    let user = m_trim(us("form.user"))
+    let port = act_whole(m_trim(us("form.port")))
+    let w = json_new()
+    json_obj(w)
+    json_kstr(w, "host", host)
+    json_kstr(w, "user", if user == "" { "root" } else { user })
+    json_knum(w, "port", if port == 0 { 22 } else { port })
+    json_obj_end(w)
+    if act_post("servers/install", json_take(w)) {
+        uset("installNote", "The window is open. Follow it, then come back here.")
+        pn_render()
+    }
+}
+
+@capabilities(all)
+fn act_remove_server(id: str) {
+    let v = jwith(dj("servers"), "id", id)
+    let off = v != 0 and m_in_use(v)
+    let name = js(v, "name")
+    let way = js(v, "kind") == "way"
+    if act_post("servers/remove", act_json(["id", id])) {
+        act_toast(name + " was removed from knet" + (if off { ", so knet turned off" } else { "" }) + "." + (if way { "" } else { " The server itself still runs." }))
+    }
+}
+
+@capabilities(all)
+fn act_rule_by(id: str) -> (str, i64) {
+    for kind in ["program", "site"] {
+        let r = jwith(jg(dj("rules"), kind + "s"), "id", id)
+        if r != 0 { return (kind, r) }
+    }
+    return ("", 0)
+}
+
+@capabilities(all)
+fn act_do(act: str, arg: str) {
+    let gone = uon("gone")
+    let settings = dj("settings")
+    if act == "go" { act_go(arg) }
+    elif act == "toggle" {
+        if gone { return }
+        // Lifting the block takes two presses, so a stray one does not.
+        let blocked = m_phase() == "blocked"
+        let armed = read_i64(AC + AC_ARMED)
+        if blocked and (armed == 0 or mem_ms() - armed >= 5000) {
+            write_i64(AC + AC_ARMED, mem_ms())
+            act_toast("Click again, or press Ctrl Enter again, to restore your normal connection.")
+            return
+        }
+        write_i64(AC + AC_ARMED, 0)
+        act_toast_off()
+        // knet can have given up (not wanted) while it still blocks: the switch then lifts the block
+        if m_wanted() or blocked { act_turn("disconnect", "") } else { act_turn("connect", "{{}}") }
+    }
+    elif act == "keep" {
+        if act_post("keep", "{{}}") {
+            act_toast("Kept. knet stays on until you turn it off.")
+            let big = d_find_class(pn_tree(), "big", 0)
+            pn_focus(if big != 0 { big } else { d_find_class(pn_tree(), "power", 0) }, 0, true)
+        }
+    }
+    elif act == "restore" { act_post("restore", "{{}}") }
+    elif act == "connect" { act_turn("connect", "{{}}") }
+    elif act == "connectBrowsers" { act_turn("connect", act_json(["mode", "browsers"])) }
+    elif act == "disconnect" { act_turn("disconnect", "") }
+    elif act == "retry" { act_refresh() }
+    elif act == "newAddress" { act_new_address() }
+    elif act == "copyAddress" { act_copy_address() }
+    elif act == "copy" { act_copy(arg) }
+    elif act == "check" {
+        act_toast("Checking what sites see.")
+        fl_go("tool", "leaks")
+    }
+    elif act == "mode" {
+        act_shut("mode")
+        if js(m_st(), "mode") != arg and not gone {
+            if us("sel") == "how" { udel("sel") }
+            act_choose(act_json(["mode", arg]))
+        }
+    }
+    // The timer's minutes are set in the same menu, so it stays open for them.
+    elif act == "choice" {
+        if arg != "timer" { act_shut("choice") }
+        if js(m_st(), "address.choice") != arg and not gone { act_put(act_json(["choice", arg])) }
+    }
+    elif act == "land" { act_land(arg) }
+    elif act == "strangers" { act_question("volunteers", "", false) }
+    elif act == "move" {
+        act_shut("move")
+        if (settings == 0 or m_text(jg(settings, "move_minutes")) != arg) and not gone { act_put(act_json_num("move_minutes", arg)) }
+    }
+    elif act == "freeLoad" { act_free_load() }
+    elif act == "login" { act_login() }
+    elif act == "loginCancel" {
+        udel_all("login")
+        udel("form.wuser")
+        udel("form.wpass")
+        pn_render()
+    }
+    elif act == "pause" {
+        udel("menu")
+        pn_render()
+        act_post("pause", act_json_num("minutes", arg))
+    }
+    elif act == "later" {
+        uset("later." + arg, "1")
+        pn_render()
+    }
+    elif act == "more" {
+        uturn("more." + arg, not uon("more." + arg))
+        pn_render()
+    }
+    elif act == "approve" {
+        act_toast("Windows is asking. Choose Yes.")
+        if act_send("POST", "service/install", "{{}}", 150000, false) { act_toast("Done. knet will not need to ask again.") }
+    }
+    elif act == "unapprove" {
+        if act_send("POST", "service/remove", "{{}}", 150000, false) { act_toast("Removed. Windows asks again each time.") }
+    }
+    // knet takes the network it is on for a trusted one when this setting goes on. Here it is not.
+    elif act == "guard" {
+        // whose servers they are comes before anything is changed
+        if m_free() and not act_may_use(m_chosen(), true) { return }
+        if not jok(settings, "auto_on") and not act_put("{{\"auto_on\":true}}") { return }
+        if act_post("network/known", "{{\"known\":false}}") and act_post("connect", "{{}}") { act_toast("knet now turns on by itself on every new network. Settings has the switch.") }
+    }
+    elif act == "known" {
+        let yes = arg == "yes"
+        if act_post("network/known", act_json_num("known", to_string(yes))) { act_toast(if yes { "Trusted. knet leaves this network as it is." } else { "No longer trusted." }) }
+    }
+    elif act == "useServer" {
+        act_shut("server")
+        if js(m_st(), "server.id") == arg or (arg == "free" and not act_may_use(js(settings, "country"), m_wanted())) { return }
+        act_choose(act_json(["server", arg]))
+    }
+    elif act == "menu" { act_menu(arg) }
+    elif act == "station" { act_select("station|" + arg, us("pressed")) }
+    elif act == "how" {
+        udel("menu")
+        act_select("how", us("pressed"))
+    }
+    elif act == "subject" { act_select(arg, us("pressed")) }
+    elif act == "pickConn" { act_select("conn|" + arg, us("pressed")) }
+    elif act == "sel" { act_select("", "") }
+    elif act == "close" {
+        if uhas("hold") {
+            let mut left = ""
+            for one in m_split(us("hold"), ",") {
+                if one != arg and one != "" { left = left + (if left == "" { "" } else { "," }) + one }
+            }
+            uset("hold", left)
+        }
+        act_post("connections/close", act_json_num("id", arg))
+    }
+    elif act == "closeOf" { act_close_of(arg) }
+    elif act == "closeAll" {
+        udel("hold")
+        if act_post("connections/close", "{{\"all\":true}}") { act_toast("All connections closed.") }
+    }
+    elif act == "ruleSite" { act_rule_site(arg) }
+    elif act == "rule" { act_rule(act_first(arg), act_second(act_second(arg)), act_first(act_second(arg)), false) }
+    elif act == "undo" {
+        let r = act_rule_by(arg)
+        if r.1 != 0 { act_restore(r.0, js(r.1, "match"), us("undo." + r.0 + "|" + js(r.1, "match"))) }
+    }
+    elif act == "removeRule" {
+        let r = act_rule_by(arg)
+        if r.1 != 0 {
+            let kind = r.0
+            let was = js(r.1, "match")
+            let did = js(r.1, "action")
+            if act_post("rules/remove", act_json_id(jg(r.1, "id"))) { act_toast_undo("Rule removed.", "rule", kind, was, did) }
+        }
+    }
+    elif act == "addRule" { act_add_rule(arg) }
+    elif act == "trackers" { act_post("rules/trackers", act_json_num("on", to_string(not jok(dj("rules"), "trackers.on")))) }
+    elif act == "trackersUpdate" {
+        uset("busy", "trackers")
+        pn_render()
+        let ok = act_send("POST", "rules/trackers", "{{\"update\":true}}", 60000, false)
+        udel("busy")
+        if ok { act_toast("The tracker list is up to date.") }
+        pn_render()
+    }
+    elif act == "tool" {
+        uset("tool", arg)
+        pn_render()
+    }
+    elif act == "runTool" {
+        uset("tool", arg)
+        if va_page() != "tools" { act_go("tools") }
+        act_tool(arg)
+    }
+    elif act == "stopTool" {
+        let id = us("job." + arg)
+        let had = uhas("job." + arg)
+        udel("job." + arg)
+        dj_drop("job." + arg)
+        uset_n("run." + arg, un("run." + arg, 0) + 1)
+        pn_render()
+        if had { act_post("jobs/{id}/stop", "") }
+    }
+    elif act == "addServer" {
+        udel("sel")
+        udel_all("login")
+        if us("add") == arg { udel("add") } else { uset("add", arg) }
+        udel("pairError")
+        udel("wayError")
+        udel("installNote")
+        uset("page", "servers")
+        pn_render()
+        act_refresh()
+        if arg == "code" { act_focus_k("code") }
+    }
+    elif act == "fastest" { act_fastest() }
+    elif act == "pair" { act_pair() }
+    elif act == "install" { act_install() }
+    elif act == "renameStart" {
+        uset("renaming", arg)
+        uset("form.rename", js(jwith(dj("servers"), "id", arg), "name"))
+        pn_render()
+        act_focus_k("rename")
+        pn_select_all()
+    }
+    elif act == "renameCancel" {
+        udel("renaming")
+        pn_render()
+    }
+    elif act == "rename" {
+        let name = m_trim(us("form.rename"))
+        if name != "" and not act_post("servers/rename", act_json(["id", arg, "name", name])) { return }
+        udel("renaming")
+        pn_render()
+    }
+    elif act == "removeServer" { act_remove_server(arg) }
+    elif act == "test" {
+        uset("tested." + arg, "Testing")
+        pn_render()
+        let ok = act_send("POST", "servers/test", act_json(["id", arg]), 30000, false)
+        uset("tested." + arg, if ok { js(dj("answer"), "says") } else { "" })
+        pn_render()
+    }
+    elif act == "flip" {
+        let on = not jok(settings, arg)
+        if (arg == "volunteers" or arg == "riseup") and on and not act_question(arg, "", true) { return }
+        act_put(act_json_num(arg, to_string(on)))
+    }
+    elif act == "quit" {
+        if act_post("quit", "") {
+            write_i64(AC + AC_OVER, 1)
+            act_close("knet has closed. You can close this window.")
+        }
+    }
+    elif act == "table" {
+        uturn("table", not uon("table"))
+        pn_render()
+    }
+    elif act == "filter" {
+        uset("filter", arg)
+        udel("hold")
+        pn_render()
+    }
+    elif act == "dismiss" { act_toast_off() }
+    elif act == "offer" {
+        act_toast_off()
+        act_do(arg, "")
+    }
+    elif act == "palette" { act_palette() }
+    elif act == "toastUndo" {
+        let how = us("toast.undo")
+        let kind = us("toast.kind")
+        let was = us("toast.match")
+        let did = us("toast.action")
+        act_toast_off()
+        if how == "restore" { act_restore(kind, was, did) }
+        elif how == "rule" { act_post("rules", act_json(["kind", kind, "match", was, "action", did])) }
+    }
+    elif act == "goCopy" {
+        act_go("home")
+        act_copy_address()
+    }
+    elif act == "goFreeLoad" {
+        act_go("servers")
+        act_free_load()
+    }
+    elif act == "goAddWay" {
+        act_go("servers")
+        if us("add") != "way" { act_do("addServer", "way") }
+    }
+    elif act == "goAddCode" {
+        act_go("servers")
+        if us("add") != "code" { act_do("addServer", "code") }
+    }
+}

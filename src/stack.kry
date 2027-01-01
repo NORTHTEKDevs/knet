@@ -1,0 +1,1852 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// TCP and UDP for the packets of the adapter. To Windows this is every server
+// on the internet: it answers the handshake, carries the bytes over one inner
+// connection per flow to the main program, and brings the answers back as
+// packets (docs/architecture.md, the inner link).
+//
+// Threads: the caller of stack_run reads packets and never waits for the
+// network; one thread handles finished socket reads and writes and the timers;
+// one thread opens inner connections. One lock guards all flows: every step
+// under it is a copy or a system call that returns at once.
+//
+// Memory: a fixed table of flows. A flow has one ring per direction, so what
+// it can hold is bounded. A full ring closes the window (towards Windows) or
+// stops reading (towards the program), which is the back-pressure.
+use mem
+use dev
+use std::ffi::{open, sym, call0, call1, call2, call3, call4, call5, read_i64, write_i64, read_i32, write_i32, write_i16}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+    fn kryos_inet_sum(p: i64, n: i64, start: i64) -> i64
+    fn kryos_ffi_last_error() -> i64
+    fn kryos_random_bytes(buf: i64, len: i64) -> i64
+}
+
+let STACK_TCP_MAX = 4096
+// living UDP flows; the slots beyond are for ended ones whose last read has not
+// come back yet
+let STACK_UDP_MAX = 1024
+let STACK_ALL = 5376
+let STACK_HASH = 8192
+let STACK_NEVER = 4611686018427387904
+let STACK_M32 = 4294967295
+
+// --- the context block ---------------------------------------------------------
+let SC_DEV = 0
+let SC_IOCP = 8
+let SC_CIOCP = 16
+let SC_LOCK = 24
+let SC_FLOWS = 32
+let SC_HASH = 40
+let SC_TCP_FREE = 48
+let SC_UDP_FREE = 56
+let SC_TCP_LIVE = 64
+let SC_UDP_LIVE = 72
+let SC_NEXT_DUE = 88
+let SC_IO_UNTIL = 96
+// how long a flow may be silent before it is asked whether it still lives
+let SC_QUIET = 80
+let SC_PORT = 104
+let SC_QUIC = 112
+let SC_ISS = 120
+let SC_NOW = 128
+let SC_ACKN = 136
+let SC_IPID = 144
+let SC_SCRATCH = 152
+let SC_ICMP = 160
+let SC_SECRET = 168
+// Windows functions
+let SC_SOCKET = 200
+let SC_CONNECT = 208
+let SC_CLOSE = 216
+let SC_SHUTDOWN = 224
+let SC_SETOPT = 232
+let SC_SEND = 240
+let SC_READ = 248
+let SC_WRITE = 256
+let SC_MKIOCP = 264
+let SC_GQCS = 272
+let SC_PQCS = 280
+let SC_TICK = 288
+let SC_VALLOC = 296
+let SC_VFREE = 304
+let SC_TIMEWAIT = 312
+// set by the other two threads while they wait for the lock
+let SC_IO_WANTS = 320
+let SC_CON_WANTS = 328
+let SC_YIELD = 336
+let SC_ACKS = 344
+let STACK_ACKS_MAX = 128
+// UDP flows that have not ended
+let SC_UDP_ALIVE = 1368
+// resets that found the adapter full: where they are kept (0 none yet), how many
+let SC_RSTS = 1376
+let SC_RSTN = 1384
+let STACK_RSTS_MAX = 1024
+let SC_BLOCK = 1392
+
+// --- a flow --------------------------------------------------------------------
+let SF_STATE = 0
+let SF_GEN = 8
+let SF_NEXT = 16
+let SF_FLAGS = 24
+let SF_SOCK = 32
+let SF_PENDING = 40
+let SF_DUE = 48
+let SF_KIND = 56
+let SF_TRIES = 64
+let SF_FAM = 72
+let SF_LPORT = 80
+let SF_RPORT = 88
+let SF_LADDR = 96
+let SF_RADDR = 112
+let SF_PROTO = 128
+let SF_ISS = 136
+let SF_IRS = 144
+let SF_UNA = 152
+let SF_NXT = 160
+let SF_TXIN = 168
+let SF_WND = 176
+let SF_WL1 = 184
+let SF_WL2 = 192
+let SF_MSS = 200
+let SF_SHIFT = 208
+let SF_TXBUF = 216
+let SF_TXCAP = 224
+let SF_RXBUF = 232
+let SF_RXCAP = 240
+let SF_RXIN = 248
+let SF_RXOUT = 256
+let SF_FINAT = 264
+let SF_EDGE = 272
+let SF_DUPS = 280
+let SF_RECOVER = 288
+let SF_LASTRX = 296
+let SF_STATUS = 304
+let SF_READING = 312
+let SF_WRITING = 320
+let SF_ACKING = 328
+let SF_OOON = 336
+let SF_SKIP = 344
+let SF_BUCKET = 352
+let SF_OOO = 360
+let STACK_OOO = 16
+let SF_OVR = 616
+let SF_OVW = 648
+let SF_SIZE = 680
+
+let STACK_FREE = 0
+let STACK_WAIT = 1
+let STACK_SYNRCVD = 2
+let STACK_OPEN = 3
+let STACK_TIMEWAIT = 4
+let STACK_DEAD = 5
+
+let STACK_RXFIN = 1
+let STACK_TXEOF = 2
+let STACK_SHUT = 4
+let STACK_RECOVERY = 8
+// an acknowledgement found the adapter full and is still to be sent
+let STACK_OWED = 16
+
+let STACK_T_NONE = 0
+let STACK_T_RTO = 1
+let STACK_T_PERSIST = 2
+let STACK_T_FINWAIT = 3
+let STACK_T_KEEP = 4
+let STACK_T_RETRY = 5
+let STACK_T_GIVEUP = 6
+
+let STACK_PROTO_TCP = 1
+let STACK_PROTO_UDP = 2
+let STACK_PROTO_DNS = 4
+
+// TCP header flags
+let STACK_FIN = 1
+let STACK_SYN = 2
+let STACK_RST = 4
+let STACK_PSH = 8
+let STACK_ACK = 16
+
+// --- set up --------------------------------------------------------------------
+
+@capabilities(ffi)
+fn stack_get(p: i64) -> i64 { return read_i64(p) }
+
+// dev: from dev.kry. secret: 32 bytes. quic: refuse UDP port 443.
+// iss: a fixed first sequence number for tests, or -1 for a random one.
+// quiet: milliseconds of silence after which a connection is probed.
+@capabilities(ffi)
+fn stack_new(dev: i64, port: i64, secret: i64, quic: bool, iss: i64, quiet: i64) -> i64 {
+    let s = mem_new(SC_BLOCK)
+    let k = open("kernel32.dll")
+    let ws = open("ws2_32.dll")
+    let tmp = mem_new(512)
+    call3(sym(ws, "WSAStartup"), 514, tmp, 0)
+    free_bytes(tmp, 512)
+    write_i64(s + SC_DEV, dev)
+    write_i64(s + SC_PORT, port)
+    write_i64(s + SC_QUIC, if quic { 1 } else { 0 })
+    write_i64(s + SC_ISS, iss)
+    write_i64(s + SC_QUIET, quiet)
+    kryos_mem_copy(s + SC_SECRET, secret, 32)
+    write_i64(s + SC_SOCKET, sym(ws, "socket"))
+    write_i64(s + SC_CONNECT, sym(ws, "connect"))
+    write_i64(s + SC_CLOSE, sym(ws, "closesocket"))
+    write_i64(s + SC_SHUTDOWN, sym(ws, "shutdown"))
+    write_i64(s + SC_SETOPT, sym(ws, "setsockopt"))
+    write_i64(s + SC_SEND, sym(ws, "send"))
+    write_i64(s + SC_READ, sym(k, "ReadFile"))
+    write_i64(s + SC_WRITE, sym(k, "WriteFile"))
+    write_i64(s + SC_MKIOCP, sym(k, "CreateIoCompletionPort"))
+    write_i64(s + SC_GQCS, sym(k, "GetQueuedCompletionStatus"))
+    write_i64(s + SC_PQCS, sym(k, "PostQueuedCompletionStatus"))
+    write_i64(s + SC_TICK, sym(k, "GetTickCount64"))
+    write_i64(s + SC_VALLOC, sym(k, "VirtualAlloc"))
+    write_i64(s + SC_VFREE, sym(k, "VirtualFree"))
+    write_i64(s + SC_YIELD, sym(k, "SwitchToThread"))
+    let mk = sym(k, "CreateIoCompletionPort")
+    write_i64(s + SC_IOCP, call4(mk, -1, 0, 0, 1))
+    write_i64(s + SC_CIOCP, call4(mk, -1, 0, 0, 1))
+    write_i64(s + SC_LOCK, lock_new())
+    let flows = mem_new(STACK_ALL * SF_SIZE)
+    write_i64(s + SC_FLOWS, flows)
+    write_i64(s + SC_HASH, mem_new(STACK_HASH * 8))
+    // Free lists, lowest number first. 0 means none, so links are number + 1.
+    let mut i = STACK_ALL - 1
+    while i >= 0 {
+        let f = flows + i * SF_SIZE
+        let head = if i < STACK_TCP_MAX { s + SC_TCP_FREE } else { s + SC_UDP_FREE }
+        write_i64(f + SF_NEXT, read_i64(head))
+        write_i64(head, i + 1)
+        i = i - 1
+    }
+    write_i64(s + SC_NEXT_DUE, STACK_NEVER)
+    write_i64(s + SC_SCRATCH, mem_new(65536 + 128))
+    write_i64(s + SC_ICMP, mem_new(2048))
+    write_i64(s + SC_NOW, call0(stack_get(s + SC_TICK)))
+    return s
+}
+
+// Reads packets until the device is gone.
+@capabilities(all)
+fn stack_run(s: i64) {
+    spawn stack_io_thread(s)
+    spawn stack_connect_thread(s)
+    let dev = read_i64(s + SC_DEV)
+    let lock = read_i64(s + SC_LOCK)
+    let tick = read_i64(s + SC_TICK)
+    let len_out = mem_new(8)
+    while not dev_gone(dev) {
+        dev_wait(dev)
+        let mut more = true
+        while more {
+            lock_take(lock)
+            write_i64(s + SC_NOW, call0(tick))
+            let mut i = 0
+            while i < 32 {
+                let p = dev_read(dev, len_out)
+                if p == 0 {
+                    more = false
+                    break
+                }
+                stack_input(s, p, read_i64(len_out))
+                dev_release(dev, p)
+                i = i + 1
+            }
+            stack_flush_acks(s)
+            lock_give(lock)
+            // The lock is not fair: without this a flood of packets would
+            // keep the other threads waiting.
+            if (read_i64(s + SC_IO_WANTS) | read_i64(s + SC_CON_WANTS)) != 0 { call0(stack_get(s + SC_YIELD)) }
+        }
+    }
+}
+
+// --- small helpers -------------------------------------------------------------
+
+@capabilities(ffi)
+fn stack_flow(s: i64, idx: i64) -> i64 { return read_i64(s + SC_FLOWS) + idx * SF_SIZE }
+@capabilities(ffi)
+fn stack_index(s: i64, f: i64) -> i64 { return (f - read_i64(s + SC_FLOWS)) / SF_SIZE }
+
+// a - b for 32 bit sequence numbers, negative when a is before b.
+fn stack_seq_diff(a: i64, b: i64) -> i64 {
+    let d = (a - b) & STACK_M32
+    if d >= 2147483648 { return d - 4294967296 }
+    return d
+}
+
+fn stack_min(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+
+@capabilities(ffi)
+fn stack_has(f: i64, bit: i64) -> bool { return (read_i64(f + SF_FLAGS) & bit) != 0 }
+@capabilities(ffi)
+fn stack_set(f: i64, bit: i64) { write_i64(f + SF_FLAGS, read_i64(f + SF_FLAGS) | bit) }
+@capabilities(ffi)
+fn stack_clear(f: i64, bit: i64) { write_i64(f + SF_FLAGS, read_i64(f + SF_FLAGS) & (bit ^ -1)) }
+
+@capabilities(ffi)
+fn stack_ring_in(buf: i64, cap: i64, off: i64, src: i64, n: i64) {
+    let pos = off & (cap - 1)
+    let first = stack_min(n, cap - pos)
+    kryos_mem_copy(buf + pos, src, first)
+    if first < n { kryos_mem_copy(buf, src + first, n - first) }
+}
+
+@capabilities(ffi)
+fn stack_ring_out(dst: i64, buf: i64, cap: i64, off: i64, n: i64) {
+    let pos = off & (cap - 1)
+    let first = stack_min(n, cap - pos)
+    kryos_mem_copy(dst, buf + pos, first)
+    if first < n { kryos_mem_copy(dst + first, buf, n - first) }
+}
+
+@capabilities(ffi)
+fn stack_alloc_ring(s: i64, n: i64) -> i64 {
+    return call4(stack_get(s + SC_VALLOC), 0, n, 12288, 4)
+}
+
+@capabilities(ffi)
+fn stack_free_rings(s: i64, f: i64) {
+    let vfree = read_i64(s + SC_VFREE)
+    if read_i64(f + SF_TXBUF) != 0 { call3(vfree, read_i64(f + SF_TXBUF), 0, 32768) }
+    if read_i64(f + SF_RXBUF) != 0 { call3(vfree, read_i64(f + SF_RXBUF), 0, 32768) }
+    write_i64(f + SF_TXBUF, 0)
+    write_i64(f + SF_RXBUF, 0)
+}
+
+// Both rings, or false when Windows has no memory left.
+@capabilities(ffi)
+fn stack_rings(s: i64, f: i64) -> bool {
+    if read_i64(f + SF_TXBUF) == 0 { write_i64(f + SF_TXBUF, stack_alloc_ring(s, read_i64(f + SF_TXCAP))) }
+    if read_i64(f + SF_RXBUF) == 0 { write_i64(f + SF_RXBUF, stack_alloc_ring(s, read_i64(f + SF_RXCAP))) }
+    return read_i64(f + SF_TXBUF) != 0 and read_i64(f + SF_RXBUF) != 0
+}
+
+// --- the flow table ------------------------------------------------------------
+
+// The key of the packet being looked at is kept in a flow-shaped block: fam,
+// proto, ports and the two addresses.
+fn stack_hash(a: i64, b: i64, c: i64, d: i64, ports: i64) -> i64 {
+    let mut h = wrapping_mul(a ^ wrapping_mul(b, 1099511628211), 1099511628211)
+    h = wrapping_mul(h ^ c, 1099511628211)
+    h = wrapping_mul(h ^ d, 1099511628211)
+    h = wrapping_mul(h ^ ports, 1099511628211)
+    return (h >> 29) & (STACK_HASH - 1)
+}
+
+@capabilities(ffi)
+fn stack_bucket(k: i64) -> i64 {
+    if read_i64(k + SF_PROTO) != STACK_PROTO_TCP {
+        return stack_hash(read_i64(k + SF_PROTO), read_i64(k + SF_FAM), 0, 0, read_i64(k + SF_LPORT))
+    }
+    return stack_hash(read_i64(k + SF_RADDR), read_i64(k + SF_RADDR + 8),
+        read_i64(k + SF_LADDR), read_i64(k + SF_LADDR + 8),
+        read_i64(k + SF_LPORT) * 65536 + read_i64(k + SF_RPORT))
+}
+
+@capabilities(ffi)
+fn stack_same_key(f: i64, k: i64) -> bool {
+    if read_i64(f + SF_PROTO) != read_i64(k + SF_PROTO) { return false }
+    if read_i64(f + SF_LPORT) != read_i64(k + SF_LPORT) { return false }
+    if read_i64(f + SF_FAM) != read_i64(k + SF_FAM) { return false }
+    if read_i64(k + SF_PROTO) != STACK_PROTO_TCP { return true }
+    return read_i64(f + SF_RPORT) == read_i64(k + SF_RPORT) and
+        read_i64(f + SF_RADDR) == read_i64(k + SF_RADDR) and
+        read_i64(f + SF_RADDR + 8) == read_i64(k + SF_RADDR + 8) and
+        read_i64(f + SF_LADDR) == read_i64(k + SF_LADDR) and
+        read_i64(f + SF_LADDR + 8) == read_i64(k + SF_LADDR + 8)
+}
+
+@capabilities(ffi)
+fn stack_find(s: i64, k: i64) -> i64 {
+    let mut link = read_i64(read_i64(s + SC_HASH) + stack_bucket(k) * 8)
+    while link != 0 {
+        let f = stack_flow(s, link - 1)
+        if stack_same_key(f, k) { return f }
+        link = read_i64(f + SF_NEXT)
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn stack_unhash(s: i64, f: i64) {
+    let bucket = read_i64(f + SF_BUCKET)
+    if bucket == 0 { return }
+    let mut at = read_i64(s + SC_HASH) + (bucket - 1) * 8
+    let me = stack_index(s, f) + 1
+    while read_i64(at) != 0 {
+        if read_i64(at) == me {
+            write_i64(at, read_i64(f + SF_NEXT))
+            break
+        }
+        at = stack_flow(s, read_i64(at) - 1) + SF_NEXT
+    }
+    write_i64(f + SF_BUCKET, 0)
+}
+
+// A new flow with the key k, or 0 when the table is full. For TCP the oldest
+// finished connection that is only waiting out stray packets makes room.
+@capabilities(ffi)
+fn stack_alloc_flow(s: i64, k: i64) -> i64 {
+    let tcp = read_i64(k + SF_PROTO) == STACK_PROTO_TCP
+    let head = if tcp { s + SC_TCP_FREE } else { s + SC_UDP_FREE }
+    if read_i64(head) == 0 and tcp and read_i64(s + SC_TIMEWAIT) > 0 {
+        let mut oldest = 0
+        let mut best = STACK_NEVER
+        let mut i = 0
+        while i < STACK_TCP_MAX {
+            let f = stack_flow(s, i)
+            if read_i64(f + SF_STATE) == STACK_TIMEWAIT and read_i64(f + SF_DUE) < best {
+                best = read_i64(f + SF_DUE)
+                oldest = f
+            }
+            i = i + 1
+        }
+        if oldest != 0 { stack_drop(s, oldest, false) }
+    }
+    let link = read_i64(head)
+    if link == 0 { return 0 }
+    let f = stack_flow(s, link - 1)
+    write_i64(head, read_i64(f + SF_NEXT))
+    let gen = read_i64(f + SF_GEN) + 1
+    kryos_mem_zero(f, SF_SIZE)
+    write_i64(f + SF_GEN, gen)
+    kryos_mem_copy(f + SF_FAM, k + SF_FAM, 64)
+    write_i64(f + SF_SOCK, -1)
+    write_i64(f + SF_FINAT, -1)
+    write_i64(f + SF_LASTRX, read_i64(s + SC_NOW))
+    let bucket = stack_bucket(f)
+    let slot = read_i64(s + SC_HASH) + bucket * 8
+    write_i64(f + SF_NEXT, read_i64(slot))
+    write_i64(slot, link)
+    write_i64(f + SF_BUCKET, bucket + 1)
+    let count = if tcp { s + SC_TCP_LIVE } else { s + SC_UDP_LIVE }
+    write_i64(count, read_i64(count) + 1)
+    if not tcp { write_i64(s + SC_UDP_ALIVE, read_i64(s + SC_UDP_ALIVE) + 1) }
+    return f
+}
+
+// The table is full: the flow that has been silent longest ends, so that one
+// program cannot keep the others, or their name lookups, out.
+@capabilities(ffi)
+fn stack_udp_room(s: i64) {
+    if read_i64(s + SC_UDP_ALIVE) < STACK_UDP_MAX { return }
+    let mut oldest = 0
+    let mut best = STACK_NEVER
+    let mut i = STACK_TCP_MAX
+    while i < STACK_ALL {
+        let f = stack_flow(s, i)
+        // only a flow that is alive is in the hash table
+        if read_i64(f + SF_BUCKET) != 0 and read_i64(f + SF_LASTRX) < best {
+            best = read_i64(f + SF_LASTRX)
+            oldest = f
+        }
+        i = i + 1
+    }
+    if oldest != 0 { stack_drop(s, oldest, false) }
+}
+
+// Gives the slot back once no read or write is in flight any more.
+@capabilities(ffi)
+fn stack_recycle(s: i64, f: i64) {
+    if read_i64(f + SF_PENDING) > 0 { return }
+    stack_free_rings(s, f)
+    let tcp = read_i64(f + SF_PROTO) == STACK_PROTO_TCP
+    let head = if tcp { s + SC_TCP_FREE } else { s + SC_UDP_FREE }
+    let count = if tcp { s + SC_TCP_LIVE } else { s + SC_UDP_LIVE }
+    write_i64(count, read_i64(count) - 1)
+    write_i64(f + SF_STATE, STACK_FREE)
+    write_i64(f + SF_NEXT, read_i64(head))
+    write_i64(head, stack_index(s, f) + 1)
+}
+
+// Closes the inner connection. abort: the program sees a reset, not an end.
+@capabilities(ffi)
+fn stack_close_inner(s: i64, f: i64, abort: bool) {
+    let sock = read_i64(f + SF_SOCK)
+    if sock == -1 { return }
+    if abort {
+        let linger = read_i64(s + SC_ICMP) + 2040
+        write_i32(linger, 1)
+        call5(stack_get(s + SC_SETOPT), sock, 65535, 128, linger, 4)
+    }
+    call1(stack_get(s + SC_CLOSE), sock)
+    write_i64(f + SF_SOCK, -1)
+}
+
+// Forgets a flow without a word to Windows.
+@capabilities(ffi)
+fn stack_drop(s: i64, f: i64, abort: bool) {
+    let state = read_i64(f + SF_STATE)
+    if state == STACK_FREE or state == STACK_DEAD { return }
+    if read_i64(f + SF_PROTO) != STACK_PROTO_TCP { write_i64(s + SC_UDP_ALIVE, read_i64(s + SC_UDP_ALIVE) - 1) }
+    if state == STACK_TIMEWAIT { write_i64(s + SC_TIMEWAIT, read_i64(s + SC_TIMEWAIT) - 1) }
+    stack_unhash(s, f)
+    stack_close_inner(s, f, abort)
+    write_i64(f + SF_STATE, STACK_DEAD)
+    write_i64(f + SF_GEN, read_i64(f + SF_GEN) + 1)
+    stack_recycle(s, f)
+}
+
+// Ends a TCP flow with a reset towards Windows.
+@capabilities(all)
+fn stack_reset(s: i64, f: i64) {
+    let seq = if read_i64(f + SF_STATE) == STACK_WAIT { 0 } else { (read_i64(f + SF_ISS) + 1 + read_i64(f + SF_NXT)) & STACK_M32 }
+    if not stack_emit(s, f, STACK_RST | STACK_ACK, seq, 0, 0) { stack_owe(s, f, seq) }
+    stack_drop(s, f, true)
+}
+
+// A reset that found the adapter full goes out with the next timers: without it the
+// program would wait on a dead connection. The flow ends now; what the packet is made
+// of is kept: 0 its sequence number, 8 the flow as it was.
+@capabilities(ffi)
+fn stack_owe(s: i64, f: i64, seq: i64) {
+    let n = read_i64(s + SC_RSTN)
+    if n == STACK_RSTS_MAX { return }
+    if read_i64(s + SC_RSTS) == 0 { write_i64(s + SC_RSTS, mem_new(STACK_RSTS_MAX * (SF_SIZE + 8))) }
+    let e = read_i64(s + SC_RSTS) + n * (SF_SIZE + 8)
+    write_i64(e, seq)
+    kryos_mem_copy(e + 8, f, SF_SIZE)
+    write_i64(e + 8 + SF_STATE, STACK_DEAD)
+    write_i64(s + SC_RSTN, n + 1)
+    stack_wake(s, read_i64(s + SC_NOW) + 5)
+}
+
+// --- timers --------------------------------------------------------------------
+
+@capabilities(ffi)
+fn stack_due(s: i64, f: i64, kind: i64, ms: i64) {
+    let at = read_i64(s + SC_NOW) + ms
+    write_i64(f + SF_KIND, kind)
+    write_i64(f + SF_DUE, at)
+    stack_wake(s, at)
+}
+
+// The timers run at that time at the latest.
+@capabilities(ffi)
+fn stack_wake(s: i64, at: i64) {
+    if at < read_i64(s + SC_NEXT_DUE) {
+        write_i64(s + SC_NEXT_DUE, at)
+        if at < read_i64(s + SC_IO_UNTIL) {
+            write_i64(s + SC_IO_UNTIL, at)
+            call4(stack_get(s + SC_PQCS), stack_get(s + SC_IOCP), 0, 0, 0)
+        }
+    }
+}
+
+fn stack_rto(tries: i64) -> i64 {
+    if tries >= 5 { return 8000 }
+    return 300 << tries
+}
+
+// Picks the one timer a TCP flow needs now. restart: progress was made.
+@capabilities(ffi)
+fn stack_arm(s: i64, f: i64, restart: bool) {
+    if read_i64(f + SF_STATE) != STACK_OPEN { return }
+    let una = read_i64(f + SF_UNA)
+    let nxt = read_i64(f + SF_NXT)
+    let txin = read_i64(f + SF_TXIN)
+    let eof = stack_has(f, STACK_TXEOF)
+    let mut kind = STACK_T_KEEP
+    let mut ms = read_i64(s + SC_QUIET)
+    if stack_has(f, STACK_OWED) {
+        kind = STACK_T_RETRY
+        ms = 5
+    } elif read_i64(f + SF_WND) == 0 and (txin > una or (eof and una <= txin)) {
+        kind = STACK_T_PERSIST
+        ms = stack_min(500 << stack_min(read_i64(f + SF_TRIES), 5), 10000)
+    } elif nxt > una {
+        kind = STACK_T_RTO
+        ms = stack_rto(read_i64(f + SF_TRIES))
+    } elif txin > nxt or (eof and nxt == txin) {
+        // Something waits and nothing is on the way: the adapter had no room.
+        kind = STACK_T_RETRY
+        ms = 5
+    } elif eof and una > txin and not stack_has(f, STACK_RXFIN) {
+        kind = STACK_T_FINWAIT
+        ms = 120000
+    }
+    let now_kind = read_i64(f + SF_KIND)
+    if kind == now_kind and not restart { return }
+    // A keepalive is measured from the last packet, so it need not move.
+    if kind == STACK_T_KEEP and now_kind == STACK_T_KEEP { return }
+    stack_due(s, f, kind, ms)
+}
+
+@capabilities(all)
+fn stack_timer(s: i64, f: i64) {
+    let now = read_i64(s + SC_NOW)
+    let state = read_i64(f + SF_STATE)
+    let kind = read_i64(f + SF_KIND)
+    let tries = read_i64(f + SF_TRIES)
+    let quiet = now - read_i64(f + SF_LASTRX)
+    if state == STACK_TIMEWAIT {
+        stack_drop(s, f, false)
+        return
+    }
+    if read_i64(f + SF_PROTO) != STACK_PROTO_TCP {
+        let limit = if read_i64(f + SF_PROTO) == STACK_PROTO_DNS { 10000 } else { 60000 }
+        if quiet >= limit {
+            stack_drop(s, f, false)
+        } else {
+            stack_due(s, f, STACK_T_KEEP, limit - quiet)
+        }
+        return
+    }
+    if state == STACK_WAIT {
+        // Too slow: say nothing, Windows tries again.
+        stack_drop(s, f, true)
+        return
+    }
+    if state == STACK_SYNRCVD {
+        if tries >= 5 {
+            stack_reset(s, f)
+            return
+        }
+        write_i64(f + SF_TRIES, tries + 1)
+        stack_emit_synack(s, f)
+        stack_due(s, f, STACK_T_RTO, stack_rto(tries + 1))
+        return
+    }
+    if kind == STACK_T_RETRY {
+        write_i64(f + SF_KIND, STACK_T_NONE)
+        if stack_has(f, STACK_OWED) {
+            stack_clear(f, STACK_OWED)
+            stack_emit_ack(s, f)
+        }
+        stack_output(s, f)
+        stack_arm(s, f, true)
+    } elif kind == STACK_T_RTO {
+        if tries >= 11 {
+            stack_reset(s, f)
+            return
+        }
+        write_i64(f + SF_TRIES, tries + 1)
+        stack_set(f, STACK_RECOVERY)
+        write_i64(f + SF_RECOVER, read_i64(f + SF_NXT))
+        write_i64(f + SF_DUPS, 0)
+        stack_retransmit(s, f)
+        stack_arm(s, f, true)
+    } elif kind == STACK_T_PERSIST {
+        if quiet >= 120000 {
+            stack_reset(s, f)
+            return
+        }
+        write_i64(f + SF_TRIES, stack_min(tries + 1, 8))
+        stack_probe(s, f)
+        stack_arm(s, f, true)
+    } elif kind == STACK_T_FINWAIT {
+        if quiet >= 120000 {
+            stack_reset(s, f)
+        } else {
+            stack_due(s, f, STACK_T_FINWAIT, 120000 - quiet)
+        }
+    } elif kind == STACK_T_KEEP or kind == STACK_T_GIVEUP {
+        let keep = read_i64(s + SC_QUIET)
+        if quiet < keep {
+            write_i64(f + SF_TRIES, 0)
+            stack_due(s, f, STACK_T_KEEP, keep - quiet)
+        } elif tries >= 5 {
+            stack_reset(s, f)
+        } else {
+            // A live peer answers an old sequence number with an ACK.
+            write_i64(f + SF_TRIES, tries + 1)
+            let seq = (read_i64(f + SF_ISS) + read_i64(f + SF_NXT)) & STACK_M32
+            stack_emit(s, f, STACK_ACK, seq, 0, 0)
+            stack_due(s, f, STACK_T_GIVEUP, stack_min(30000, keep))
+        }
+    }
+}
+
+// Runs what is due and finds the next time anything is.
+@capabilities(all)
+fn stack_timers(s: i64) {
+    let now = read_i64(s + SC_NOW)
+    write_i64(s + SC_NEXT_DUE, STACK_NEVER)
+    let flows = read_i64(s + SC_FLOWS)
+    let mut next = STACK_NEVER
+    let mut left = read_i64(s + SC_TCP_LIVE) + read_i64(s + SC_UDP_LIVE)
+    let mut i = 0
+    while i < STACK_ALL and left > 0 {
+        let f = flows + i * SF_SIZE
+        let state = read_i64(f + SF_STATE)
+        if state != STACK_FREE {
+            left = left - 1
+            if state != STACK_DEAD {
+                if read_i64(f + SF_KIND) != STACK_T_NONE and read_i64(f + SF_DUE) <= now { stack_timer(s, f) }
+                let after = read_i64(f + SF_STATE)
+                if after != STACK_FREE and after != STACK_DEAD and read_i64(f + SF_KIND) != STACK_T_NONE {
+                    next = stack_min(next, read_i64(f + SF_DUE))
+                }
+            }
+        }
+        i = i + 1
+    }
+    let mut owed = read_i64(s + SC_RSTN)
+    while owed > 0 {
+        let e = read_i64(s + SC_RSTS) + (owed - 1) * (SF_SIZE + 8)
+        if not stack_emit(s, e + 8, STACK_RST | STACK_ACK, read_i64(e), 0, 0) {
+            next = stack_min(next, now + 5)
+            break
+        }
+        owed = owed - 1
+    }
+    write_i64(s + SC_RSTN, owed)
+    // At most 200 looks a second, however many flows are busy.
+    if next < now + 5 { next = now + 5 }
+    write_i64(s + SC_NEXT_DUE, next)
+}
+
+// --- packets out ---------------------------------------------------------------
+
+// Writes the IP header. a: source, b: destination, both 16 bytes.
+// Returns the sum of the two addresses, the start of the upper checksum.
+@capabilities(ffi)
+fn stack_ip(s: i64, p: i64, fam: i64, proto: i64, a: i64, b: i64, len: i64) -> i64 {
+    if fam == 4 {
+        put8(p, 69)
+        put8(p + 1, 0)
+        put16(p + 2, 20 + len)
+        let id = (read_i64(s + SC_IPID) + 1) & 65535
+        write_i64(s + SC_IPID, id)
+        put16(p + 4, id)
+        put16(p + 6, 0)
+        put8(p + 8, 64)
+        put8(p + 9, proto)
+        put16(p + 10, 0)
+        kryos_mem_copy(p + 12, a + 12, 4)
+        kryos_mem_copy(p + 16, b + 12, 4)
+        put16(p + 10, kryos_inet_sum(p, 20, 0) ^ 65535)
+        return kryos_inet_sum(p + 12, 8, 0)
+    }
+    put32(p, 1610612736)
+    put16(p + 4, len)
+    put8(p + 6, proto)
+    put8(p + 7, 64)
+    kryos_mem_copy(p + 8, a, 16)
+    kryos_mem_copy(p + 24, b, 16)
+    return kryos_inet_sum(p + 8, 32, 0)
+}
+
+// One TCP packet of flow f. The payload is len bytes of the tx ring from the
+// stream offset off. False when the adapter has no room.
+@capabilities(all)
+fn stack_emit(s: i64, f: i64, flags: i64, seq: i64, off: i64, len: i64) -> bool {
+    let fam = read_i64(f + SF_FAM)
+    let ip = if fam == 4 { 20 } else { 40 }
+    let syn = (flags & STACK_SYN) != 0
+    let shift = read_i64(f + SF_SHIFT)
+    let mut opt = 0
+    if syn { opt = if shift >= 0 { 8 } else { 4 } }
+    let tcp = 20 + opt + len
+    let dev = read_i64(s + SC_DEV)
+    let p = dev_room(dev, ip + tcp)
+    if p == 0 {
+        if len == 0 and read_i64(f + SF_STATE) == STACK_OPEN {
+            stack_set(f, STACK_OWED)
+            stack_due(s, f, STACK_T_RETRY, 5)
+        }
+        return false
+    }
+    let start = stack_ip(s, p, fam, 6, f + SF_RADDR, f + SF_LADDR, tcp)
+    let t = p + ip
+    put16(t, read_i64(f + SF_RPORT))
+    put16(t + 2, read_i64(f + SF_LPORT))
+    put32(t + 4, seq)
+    let fin = if stack_has(f, STACK_RXFIN) { 1 } else { 0 }
+    let rxin = read_i64(f + SF_RXIN)
+    let irs = read_i64(f + SF_IRS)
+    put32(t + 8, (irs + 1 + rxin + fin) & STACK_M32)
+    put8(t + 12, (20 + opt) * 4)
+    put8(t + 13, flags)
+    let cap = read_i64(f + SF_RXCAP)
+    let free = cap - (rxin - read_i64(f + SF_RXOUT))
+    let scale = if syn or shift < 0 { 0 } else { 3 }
+    let mut win = stack_min(free >> scale, 65535)
+    // While a piece is missing the window stays as it was: an acknowledgement
+    // that changes it does not count as a repeat, and the sender would wait
+    // for its timer instead of sending the piece again at once.
+    if not syn and read_i64(f + SF_OOON) > 0 {
+        win = stack_min(win, (read_i64(f + SF_EDGE) - rxin) >> scale)
+    }
+    put16(t + 14, win)
+    put16(t + 16, 0)
+    put16(t + 18, 0)
+    write_i64(f + SF_EDGE, rxin + (win << scale))
+    if syn {
+        put8(t + 20, 2)
+        put8(t + 21, 4)
+        put16(t + 22, if fam == 4 { 1380 } else { 1360 })
+        if shift >= 0 {
+            put8(t + 24, 1)
+            put8(t + 25, 3)
+            put8(t + 26, 3)
+            put8(t + 27, 3)
+        }
+    }
+    if len > 0 { stack_ring_out(t + 20 + opt, read_i64(f + SF_TXBUF), read_i64(f + SF_TXCAP), off, len) }
+    put16(t + 16, kryos_inet_sum(t, tcp, start + 6 + tcp) ^ 65535)
+    dev_send(dev, p, ip + tcp)
+    write_i64(f + SF_ACKING, 0)
+    return true
+}
+
+@capabilities(all)
+fn stack_emit_synack(s: i64, f: i64) {
+    stack_emit(s, f, STACK_SYN | STACK_ACK, read_i64(f + SF_ISS), 0, 0)
+}
+
+@capabilities(all)
+fn stack_emit_ack(s: i64, f: i64) {
+    let nxt = read_i64(f + SF_NXT)
+    stack_emit(s, f, STACK_ACK, (read_i64(f + SF_ISS) + 1 + nxt) & STACK_M32, 0, 0)
+}
+
+// Acknowledge after this batch of packets, so one ACK covers many.
+@capabilities(all)
+fn stack_ack_later(s: i64, f: i64) {
+    if read_i64(f + SF_ACKING) != 0 { return }
+    let n = read_i64(s + SC_ACKN)
+    if n >= STACK_ACKS_MAX {
+        stack_emit_ack(s, f)
+        return
+    }
+    write_i64(f + SF_ACKING, 1)
+    write_i64(s + SC_ACKS + n * 8, stack_index(s, f))
+    write_i64(s + SC_ACKN, n + 1)
+}
+
+@capabilities(all)
+fn stack_flush_acks(s: i64) {
+    let n = read_i64(s + SC_ACKN)
+    let mut i = 0
+    while i < n {
+        let f = stack_flow(s, read_i64(s + SC_ACKS + i * 8))
+        if read_i64(f + SF_ACKING) != 0 {
+            let state = read_i64(f + SF_STATE)
+            write_i64(f + SF_ACKING, 0)
+            if state == STACK_OPEN or state == STACK_TIMEWAIT { stack_emit_ack(s, f) }
+        }
+        i = i + 1
+    }
+    write_i64(s + SC_ACKN, 0)
+}
+
+// Sends what the window and the data allow.
+@capabilities(all)
+fn stack_output(s: i64, f: i64) {
+    if read_i64(f + SF_STATE) != STACK_OPEN { return }
+    let mss = read_i64(f + SF_MSS)
+    let iss = read_i64(f + SF_ISS)
+    let mut sent = false
+    loop {
+        let una = read_i64(f + SF_UNA)
+        let nxt = read_i64(f + SF_NXT)
+        let avail = read_i64(f + SF_TXIN) - nxt
+        let seq = (iss + 1 + nxt) & STACK_M32
+        if avail > 0 {
+            let room = una + read_i64(f + SF_WND) - nxt
+            if room <= 0 { break }
+            let n = stack_min(stack_min(avail, mss), room)
+            // Do not cut small pieces off a window that is about to grow.
+            if n < stack_min(avail, mss) and nxt > una { break }
+            let flags = if n == avail { STACK_ACK | STACK_PSH } else { STACK_ACK }
+            if not stack_emit(s, f, flags, seq, nxt, n) {
+                stack_due(s, f, STACK_T_RETRY, 5)
+                return
+            }
+            write_i64(f + SF_NXT, nxt + n)
+            sent = true
+        } elif avail == 0 and stack_has(f, STACK_TXEOF) {
+            if not stack_emit(s, f, STACK_FIN | STACK_ACK, seq, 0, 0) {
+                stack_due(s, f, STACK_T_RETRY, 5)
+                return
+            }
+            write_i64(f + SF_NXT, nxt + 1)
+            sent = true
+        } else {
+            break
+        }
+    }
+    if sent { stack_arm(s, f, false) }
+}
+
+// The first unacknowledged piece again.
+@capabilities(all)
+fn stack_retransmit(s: i64, f: i64) {
+    let una = read_i64(f + SF_UNA)
+    let nxt = read_i64(f + SF_NXT)
+    let txin = read_i64(f + SF_TXIN)
+    let seq = (read_i64(f + SF_ISS) + 1 + una) & STACK_M32
+    let n = stack_min(stack_min(txin - una, read_i64(f + SF_MSS)), nxt - una)
+    if n > 0 {
+        stack_emit(s, f, STACK_ACK, seq, una, n)
+    } elif nxt == txin + 1 {
+        stack_emit(s, f, STACK_FIN | STACK_ACK, seq, 0, 0)
+    }
+}
+
+// The window is closed: offer one byte so that its opening cannot be missed.
+@capabilities(all)
+fn stack_probe(s: i64, f: i64) {
+    let una = read_i64(f + SF_UNA)
+    let txin = read_i64(f + SF_TXIN)
+    let seq = (read_i64(f + SF_ISS) + 1 + una) & STACK_M32
+    if txin > una {
+        stack_emit(s, f, STACK_ACK, seq, una, 1)
+        if read_i64(f + SF_NXT) <= una { write_i64(f + SF_NXT, una + 1) }
+    } elif stack_has(f, STACK_TXEOF) {
+        stack_emit(s, f, STACK_FIN | STACK_ACK, seq, 0, 0)
+        write_i64(f + SF_NXT, txin + 1)
+    }
+}
+
+// --- the inner connection ------------------------------------------------------
+
+// Starts a read from the program into the free part of the tx ring.
+@capabilities(all)
+fn stack_inner_read(s: i64, f: i64) {
+    let state = read_i64(f + SF_STATE)
+    if state != STACK_SYNRCVD and state != STACK_OPEN { return }
+    if read_i64(f + SF_READING) != 0 or stack_has(f, STACK_TXEOF) or read_i64(f + SF_SOCK) == -1 { return }
+    let cap = read_i64(f + SF_TXCAP)
+    let txin = read_i64(f + SF_TXIN)
+    let free = cap - (txin - stack_min(read_i64(f + SF_UNA), txin))
+    if free <= 0 { return }
+    let pos = txin & (cap - 1)
+    stack_start_read(s, f, read_i64(f + SF_TXBUF) + pos, stack_min(free, cap - pos))
+}
+
+@capabilities(all)
+fn stack_start_read(s: i64, f: i64, buf: i64, n: i64) {
+    kryos_mem_zero(f + SF_OVR, 32)
+    write_i64(f + SF_READING, 1)
+    write_i64(f + SF_PENDING, read_i64(f + SF_PENDING) + 1)
+    let ok = call5(stack_get(s + SC_READ), read_i64(f + SF_SOCK), buf, n, 0, f + SF_OVR) & STACK_M32
+    if ok == 0 and (kryos_ffi_last_error() & STACK_M32) != 997 {
+        write_i64(f + SF_READING, 0)
+        write_i64(f + SF_PENDING, read_i64(f + SF_PENDING) - 1)
+        stack_inner_failed(s, f)
+    }
+}
+
+// Starts a write of what Windows sent, or passes on its end.
+@capabilities(all)
+fn stack_inner_write(s: i64, f: i64) {
+    let state = read_i64(f + SF_STATE)
+    if state != STACK_OPEN and state != STACK_SYNRCVD { return }
+    if read_i64(f + SF_WRITING) != 0 or read_i64(f + SF_SOCK) == -1 { return }
+    let have = read_i64(f + SF_RXIN) - read_i64(f + SF_RXOUT)
+    if have > 0 {
+        let cap = read_i64(f + SF_RXCAP)
+        let pos = read_i64(f + SF_RXOUT) & (cap - 1)
+        kryos_mem_zero(f + SF_OVW, 32)
+        write_i64(f + SF_WRITING, 1)
+        write_i64(f + SF_PENDING, read_i64(f + SF_PENDING) + 1)
+        let ok = call5(stack_get(s + SC_WRITE), read_i64(f + SF_SOCK), read_i64(f + SF_RXBUF) + pos,
+            stack_min(have, cap - pos), 0, f + SF_OVW) & STACK_M32
+        if ok == 0 and (kryos_ffi_last_error() & STACK_M32) != 997 {
+            write_i64(f + SF_WRITING, 0)
+            write_i64(f + SF_PENDING, read_i64(f + SF_PENDING) - 1)
+            stack_inner_failed(s, f)
+        }
+    } elif stack_has(f, STACK_RXFIN) and not stack_has(f, STACK_SHUT) {
+        stack_set(f, STACK_SHUT)
+        call2(stack_get(s + SC_SHUTDOWN), read_i64(f + SF_SOCK), 1)
+        stack_check_done(s, f)
+    }
+}
+
+// The inner connection broke: the other end of this flow is gone.
+@capabilities(all)
+fn stack_inner_failed(s: i64, f: i64) {
+    if read_i64(f + SF_PROTO) == STACK_PROTO_TCP {
+        stack_reset(s, f)
+    } else {
+        stack_drop(s, f, false)
+    }
+}
+
+// Both directions ended and everything arrived: keep only the key for a few
+// seconds, to acknowledge a repeated FIN.
+@capabilities(all)
+fn stack_check_done(s: i64, f: i64) {
+    if read_i64(f + SF_STATE) != STACK_OPEN { return }
+    if not stack_has(f, STACK_SHUT) or not stack_has(f, STACK_TXEOF) { return }
+    if read_i64(f + SF_UNA) <= read_i64(f + SF_TXIN) { return }
+    if read_i64(f + SF_PENDING) > 0 { return }
+    if read_i64(f + SF_ACKING) != 0 { stack_emit_ack(s, f) }
+    stack_close_inner(s, f, false)
+    write_i64(f + SF_STATE, STACK_TIMEWAIT)
+    write_i64(s + SC_TIMEWAIT, read_i64(s + SC_TIMEWAIT) + 1)
+    stack_free_rings(s, f)
+    stack_due(s, f, STACK_T_KEEP, 5000)
+}
+
+// A read finished: n bytes, 0 the program sends no more.
+@capabilities(all)
+fn stack_read_done(s: i64, f: i64, ok: bool, n: i64) {
+    write_i64(f + SF_READING, 0)
+    let state = read_i64(f + SF_STATE)
+    if state == STACK_WAIT {
+        if ok and n == 1 {
+            stack_answered(s, f, get8(f + SF_STATUS))
+        } else {
+            stack_answered(s, f, 1)
+        }
+        return
+    }
+    if not ok {
+        stack_inner_failed(s, f)
+        return
+    }
+    if read_i64(f + SF_PROTO) != STACK_PROTO_TCP {
+        if n == 0 {
+            stack_drop(s, f, false)
+        } else {
+            write_i64(f + SF_TXIN, read_i64(f + SF_TXIN) + n)
+            write_i64(f + SF_LASTRX, read_i64(s + SC_NOW))
+            stack_udp_deliver(s, f)
+            stack_udp_read(s, f)
+        }
+        return
+    }
+    if n == 0 {
+        stack_set(f, STACK_TXEOF)
+    } else {
+        write_i64(f + SF_TXIN, read_i64(f + SF_TXIN) + n)
+    }
+    if read_i64(f + SF_STATE) != STACK_OPEN {
+        stack_inner_read(s, f)
+        return
+    }
+    stack_output(s, f)
+    stack_arm(s, f, false)
+    stack_inner_read(s, f)
+    stack_check_done(s, f)
+}
+
+@capabilities(all)
+fn stack_write_done(s: i64, f: i64, ok: bool, n: i64) {
+    write_i64(f + SF_WRITING, 0)
+    if not ok {
+        stack_inner_failed(s, f)
+        return
+    }
+    write_i64(f + SF_RXOUT, read_i64(f + SF_RXOUT) + n)
+    if read_i64(f + SF_PROTO) == STACK_PROTO_TCP and read_i64(f + SF_STATE) == STACK_OPEN {
+        // Tell Windows when the window has opened a good way.
+        let rxin = read_i64(f + SF_RXIN)
+        let cap = read_i64(f + SF_RXCAP)
+        let edge = read_i64(f + SF_EDGE)
+        let now_edge = read_i64(f + SF_RXOUT) + cap
+        if now_edge - edge >= cap / 4 or (edge - rxin < 1460 and now_edge - rxin >= 1460) {
+            if not stack_has(f, STACK_RXFIN) and read_i64(f + SF_OOON) == 0 { stack_emit_ack(s, f) }
+        }
+    }
+    if read_i64(f + SF_PROTO) == STACK_PROTO_TCP {
+        stack_inner_write(s, f)
+        stack_check_done(s, f)
+    } else {
+        stack_udp_write(s, f)
+    }
+}
+
+// The program answered the request of a new flow.
+@capabilities(all)
+fn stack_answered(s: i64, f: i64, status: i64) {
+    let proto = read_i64(f + SF_PROTO)
+    if status != 0 {
+        if proto != STACK_PROTO_TCP {
+            stack_udp_refused(s, f)
+            stack_drop(s, f, false)
+        } elif status == 4 {
+            stack_drop(s, f, false)
+        } else {
+            stack_reset(s, f)
+        }
+        return
+    }
+    if proto != STACK_PROTO_TCP {
+        write_i64(f + SF_STATE, STACK_OPEN)
+        stack_udp_write(s, f)
+        stack_udp_read(s, f)
+        return
+    }
+    write_i64(f + SF_STATE, STACK_SYNRCVD)
+    write_i64(f + SF_TRIES, 0)
+    if not stack_rings(s, f) {
+        stack_reset(s, f)
+        return
+    }
+    stack_emit_synack(s, f)
+    stack_due(s, f, STACK_T_RTO, stack_rto(0))
+    stack_inner_read(s, f)
+}
+
+// Handles finished reads and writes, and the timers.
+@capabilities(all)
+fn stack_io_thread(s: i64) {
+    let lock = read_i64(s + SC_LOCK)
+    let gqcs = read_i64(s + SC_GQCS)
+    let tick = read_i64(s + SC_TICK)
+    let iocp = read_i64(s + SC_IOCP)
+    let out = mem_new(24)
+    loop {
+        lock_take(lock)
+        let now = call0(tick)
+        write_i64(s + SC_NOW, now)
+        if now >= read_i64(s + SC_NEXT_DUE) { stack_timers(s) }
+        let next = read_i64(s + SC_NEXT_DUE)
+        let mut wait = 4294967295
+        if next < STACK_NEVER { wait = stack_min(next - now, 3600000) }
+        write_i64(s + SC_IO_UNTIL, if next < STACK_NEVER { now + wait } else { STACK_NEVER })
+        lock_give(lock)
+
+        write_i64(out + 16, 0)
+        let mut ok = call5(gqcs, iocp, out, out + 8, out + 16, wait) & STACK_M32
+        write_i64(s + SC_IO_WANTS, 1)
+        lock_take(lock)
+        write_i64(s + SC_IO_WANTS, 0)
+        write_i64(s + SC_IO_UNTIL, 0)
+        write_i64(s + SC_NOW, call0(tick))
+        let mut i = 0
+        loop {
+            let ov = read_i64(out + 16)
+            if ov == 0 { break }
+            let f = stack_flow(s, read_i64(out + 8))
+            stack_complete(s, f, ov, ok != 0, read_i64(out) & STACK_M32)
+            i = i + 1
+            if i >= 64 { break }
+            write_i64(out + 16, 0)
+            ok = call5(gqcs, iocp, out, out + 8, out + 16, 0) & STACK_M32
+        }
+        stack_flush_acks(s)
+        lock_give(lock)
+    }
+}
+
+@capabilities(all)
+fn stack_complete(s: i64, f: i64, ov: i64, ok: bool, n: i64) {
+    write_i64(f + SF_PENDING, read_i64(f + SF_PENDING) - 1)
+    if read_i64(f + SF_STATE) == STACK_DEAD {
+        stack_recycle(s, f)
+        return
+    }
+    if ov == f + SF_OVR {
+        stack_read_done(s, f, ok, n)
+    } else {
+        stack_write_done(s, f, ok, n)
+    }
+}
+
+// Opens inner connections, one after the other. To 127.0.0.1 that is immediate
+// while the program listens.
+@capabilities(all)
+fn stack_connect_thread(s: i64) {
+    let lock = read_i64(s + SC_LOCK)
+    let gqcs = read_i64(s + SC_GQCS)
+    let ciocp = read_i64(s + SC_CIOCP)
+    let out = mem_new(24)
+    let hello = mem_new(64)
+    let sa = mem_new(16)
+    let one = mem_new(8)
+    write_i32(one, 1)
+    put8(sa, 2)
+    put16(sa + 2, read_i64(s + SC_PORT))
+    put8(sa + 4, 127)
+    put8(sa + 7, 1)
+    kryos_mem_copy(hello, s + SC_SECRET, 32)
+    loop {
+        call5(gqcs, ciocp, out, out + 8, out + 16, 4294967295)
+        let gen = read_i64(out) & STACK_M32
+        let idx = read_i64(out + 8)
+        let f = stack_flow(s, idx)
+        write_i64(s + SC_CON_WANTS, 1)
+        lock_take(lock)
+        write_i64(s + SC_CON_WANTS, 0)
+        let live = read_i64(f + SF_STATE) == STACK_WAIT and (read_i64(f + SF_GEN) & STACK_M32) == gen
+        if live {
+            // DNS over TCP to the adapter's address has the same frames as kind 4.
+            let dns = read_i64(f + SF_RPORT) == 53 and stack_is_dns(f + SF_RADDR, read_i64(f + SF_FAM))
+            put8(hello + 32, if dns { STACK_PROTO_DNS } else { read_i64(f + SF_PROTO) })
+            put16(hello + 33, read_i64(f + SF_LPORT))
+            kryos_mem_copy(hello + 35, f + SF_RADDR, 16)
+            put16(hello + 51, read_i64(f + SF_RPORT))
+        }
+        lock_give(lock)
+        if not live { continue }
+
+        let sock = call3(stack_get(s + SC_SOCKET), 2, 1, 6)
+        call5(stack_get(s + SC_SETOPT), sock, 6, 1, one, 4)
+        let mut good = (call3(stack_get(s + SC_CONNECT), sock, sa, 16) & STACK_M32) == 0
+        if good { good = (call4(stack_get(s + SC_SEND), sock, hello, 53, 0) & STACK_M32) == 53 }
+
+        write_i64(s + SC_CON_WANTS, 1)
+        lock_take(lock)
+        write_i64(s + SC_CON_WANTS, 0)
+        write_i64(s + SC_NOW, call0(stack_get(s + SC_TICK)))
+        if read_i64(f + SF_STATE) == STACK_WAIT and (read_i64(f + SF_GEN) & STACK_M32) == gen {
+            if good {
+                write_i64(f + SF_SOCK, sock)
+                call4(stack_get(s + SC_MKIOCP), sock, stack_get(s + SC_IOCP), idx, 0)
+                stack_start_read(s, f, f + SF_STATUS, 1)
+            } else {
+                call1(stack_get(s + SC_CLOSE), sock)
+                stack_answered(s, f, 1)
+            }
+        } else {
+            call1(stack_get(s + SC_CLOSE), sock)
+        }
+        lock_give(lock)
+    }
+}
+
+// Asks for an inner connection for a new flow.
+@capabilities(ffi)
+fn stack_connect(s: i64, f: i64) {
+    write_i64(f + SF_STATE, STACK_WAIT)
+    call4(stack_get(s + SC_PQCS), stack_get(s + SC_CIOCP), read_i64(f + SF_GEN) & STACK_M32, stack_index(s, f), 0)
+}
+
+// --- packets in ----------------------------------------------------------------
+
+// Every read below is inside p[0 .. n): each header is checked before use.
+@capabilities(all)
+fn stack_input(s: i64, p: i64, n: i64) {
+    if n < 20 or n > 65535 { return }
+    // The key of this packet, in the layout of a flow.
+    let k = read_i64(s + SC_SCRATCH) + 65536 - SF_PROTO - 8
+    let ver = get8(p) >> 4
+    let mut proto = 0
+    let mut l4 = 0
+    let mut len = 0
+    let mut start = 0
+    if ver == 4 {
+        let ihl = (get8(p) & 15) * 4
+        let total = get16(p + 2)
+        if ihl < 20 or total < ihl or total > n { return }
+        // Fragments are not put together again.
+        if (get16(p + 6) & 16383) != 0 { return }
+        if kryos_inet_sum(p, ihl, 0) != 65535 { return }
+        let dst = get32(p + 16)
+        let top = dst >> 24
+        // Multicast, broadcast, this network and reserved are not for us.
+        if top >= 224 or top == 0 or dst == 174260479 { return }
+        proto = get8(p + 9)
+        l4 = p + ihl
+        len = total - ihl
+        start = kryos_inet_sum(p + 12, 8, 0)
+        stack_v4(k + SF_LADDR, p + 12)
+        stack_v4(k + SF_RADDR, p + 16)
+    } elif ver == 6 {
+        if n < 40 { return }
+        let plen = get16(p + 4)
+        if 40 + plen > n { return }
+        let top = get8(p + 24)
+        if top == 255 or (top == 254 and (get8(p + 25) & 192) == 128) { return }
+        if read_i64(p + 24) == 0 and read_i64(p + 32) == 0 { return }
+        proto = get8(p + 6)
+        let mut at = 40
+        let end = 40 + plen
+        let mut hops = 0
+        while proto == 0 or proto == 43 or proto == 60 {
+            if at + 8 > end or hops >= 6 { return }
+            let size = (get8(p + at + 1) + 1) * 8
+            if at + size > end { return }
+            proto = get8(p + at)
+            at = at + size
+            hops = hops + 1
+        }
+        l4 = p + at
+        len = end - at
+        start = kryos_inet_sum(p + 8, 32, 0)
+        kryos_mem_copy(k + SF_LADDR, p + 8, 16)
+        kryos_mem_copy(k + SF_RADDR, p + 24, 16)
+    } else {
+        return
+    }
+    write_i64(k + SF_FAM, ver)
+    if proto == 6 {
+        if len < 20 { return }
+        if kryos_inet_sum(l4, len, start + 6 + len) != 65535 { return }
+        stack_tcp(s, k, l4, len)
+    } elif proto == 17 {
+        if len < 8 { return }
+        let ulen = get16(l4 + 4)
+        if ulen < 8 or ulen > len { return }
+        if get16(l4 + 6) != 0 or ver == 6 {
+            if kryos_inet_sum(l4, ulen, start + 17 + ulen) != 65535 { return }
+        }
+        stack_udp(s, k, p, l4, ulen)
+    }
+}
+
+@capabilities(ffi)
+fn stack_v4(out: i64, p: i64) {
+    write_i64(out, 0)
+    put16(out + 8, 0)
+    put16(out + 10, 65535)
+    kryos_mem_copy(out + 12, p, 4)
+}
+
+// Answers a segment that belongs to no connection.
+@capabilities(all)
+fn stack_refuse(s: i64, k: i64, seq: i64, ack: i64, flags: i64, len: i64) {
+    let t = read_i64(s + SC_ICMP)
+    kryos_mem_zero(t, SF_SIZE)
+    kryos_mem_copy(t + SF_FAM, k + SF_FAM, 64)
+    write_i64(t + SF_SHIFT, -1)
+    if (flags & STACK_ACK) != 0 {
+        stack_emit(s, t, STACK_RST, ack, 0, 0)
+    } else {
+        let mut n = len
+        if (flags & STACK_SYN) != 0 { n = n + 1 }
+        if (flags & STACK_FIN) != 0 { n = n + 1 }
+        write_i64(t + SF_IRS, (seq + n - 1) & STACK_M32)
+        stack_emit(s, t, STACK_RST | STACK_ACK, 0, 0, 0)
+    }
+}
+
+@capabilities(all)
+fn stack_tcp(s: i64, k: i64, t: i64, seglen: i64) {
+    let hlen = (get8(t + 12) >> 4) * 4
+    if hlen < 20 or hlen > seglen { return }
+    let flags = get8(t + 13)
+    let seq = get32(t + 4)
+    let ack = get32(t + 8)
+    let dlen = seglen - hlen
+    let lport = get16(t)
+    let rport = get16(t + 2)
+    write_i64(k + SF_PROTO, STACK_PROTO_TCP)
+    write_i64(k + SF_LPORT, lport)
+    write_i64(k + SF_RPORT, rport)
+    let mut f = stack_find(s, k)
+    let syn = (flags & STACK_SYN) != 0 and (flags & (STACK_ACK | STACK_RST | STACK_FIN)) == 0
+    if f != 0 and syn {
+        let state = read_i64(f + SF_STATE)
+        if seq == read_i64(f + SF_IRS) and state != STACK_TIMEWAIT {
+            // Asked again. While connecting there is nothing to say yet.
+            if state == STACK_SYNRCVD { stack_emit_synack(s, f) }
+            return
+        }
+        if state == STACK_TIMEWAIT or state == STACK_WAIT or state == STACK_SYNRCVD {
+            stack_drop(s, f, true)
+            f = 0
+        } else {
+            // Windows may have forgotten a connection we still hold. It
+            // answers this with a reset that clears it.
+            stack_emit_ack(s, f)
+            return
+        }
+    }
+    if f == 0 {
+        if (flags & STACK_RST) != 0 { return }
+        if not syn {
+            stack_refuse(s, k, seq, ack, flags, dlen)
+            return
+        }
+        stack_new_tcp(s, k, t, hlen, seq, flags)
+        return
+    }
+    stack_segment(s, f, t + hlen, dlen, seq, ack, flags, get16(t + 14))
+}
+
+@capabilities(all)
+fn stack_new_tcp(s: i64, k: i64, t: i64, hlen: i64, seq: i64, flags: i64) {
+    let f = stack_alloc_flow(s, k)
+    if f == 0 {
+        stack_refuse(s, k, seq, 0, flags, 0)
+        return
+    }
+    let fam = read_i64(f + SF_FAM)
+    let mut mss = if fam == 4 { 536 } else { 1220 }
+    let mut shift = -1
+    let mut at = 20
+    while at < hlen {
+        let kind = get8(t + at)
+        if kind == 0 { break }
+        if kind == 1 {
+            at = at + 1
+            continue
+        }
+        if at + 1 >= hlen { break }
+        let size = get8(t + at + 1)
+        if size < 2 or at + size > hlen { break }
+        if kind == 2 and size == 4 { mss = get16(t + at + 2) }
+        if kind == 3 and size == 3 { shift = stack_min(get8(t + at + 2), 14) }
+        at = at + size
+    }
+    mss = stack_min(mss, if fam == 4 { 1380 } else { 1360 })
+    if mss < 64 { mss = 64 }
+    write_i64(f + SF_MSS, mss)
+    write_i64(f + SF_SHIFT, shift)
+    write_i64(f + SF_IRS, seq)
+    let mut iss = read_i64(s + SC_ISS)
+    if iss < 0 {
+        kryos_random_bytes(f + SF_ISS, 4)
+        iss = read_i64(f + SF_ISS) & STACK_M32
+    }
+    write_i64(f + SF_ISS, iss)
+    write_i64(f + SF_WND, get16(t + 14))
+    write_i64(f + SF_WL1, seq)
+    // Big rings for the first flows, smaller ones when there are very many.
+    let live = read_i64(s + SC_TCP_LIVE)
+    let cap = if live <= 128 { 131072 } elif live <= 1024 { 32768 } else { 16384 }
+    write_i64(f + SF_TXCAP, cap)
+    write_i64(f + SF_RXCAP, cap)
+    stack_connect(s, f)
+    stack_due(s, f, STACK_T_RTO, 30000)
+}
+
+// A segment of a connection we know.
+@capabilities(all)
+fn stack_segment(s: i64, f: i64, data: i64, dlen: i64, seq: i64, ack: i64, flags: i64, wnd: i64) {
+    let state = read_i64(f + SF_STATE)
+    let irs = read_i64(f + SF_IRS)
+    let rxin = read_i64(f + SF_RXIN)
+    let fin_done = if stack_has(f, STACK_RXFIN) { 1 } else { 0 }
+    let rcv_nxt = (irs + 1 + rxin + fin_done) & STACK_M32
+    let rel = stack_seq_diff(seq, rcv_nxt)
+    if (flags & STACK_RST) != 0 {
+        let mut window = read_i64(f + SF_RXCAP) - (rxin - read_i64(f + SF_RXOUT))
+        if window < 1 { window = 1 }
+        if rel >= 0 and rel < window { stack_drop(s, f, true) }
+        return
+    }
+    if state == STACK_WAIT { return }
+    if state == STACK_TIMEWAIT {
+        if dlen > 0 or (flags & STACK_FIN) != 0 { stack_emit_ack(s, f) }
+        return
+    }
+    if (flags & STACK_SYN) != 0 {
+        stack_emit_ack(s, f)
+        return
+    }
+    if (flags & STACK_ACK) == 0 { return }
+    write_i64(f + SF_LASTRX, read_i64(s + SC_NOW))
+    let iss = read_i64(f + SF_ISS)
+    let shift = read_i64(f + SF_SHIFT)
+    let window = if shift > 0 { wnd << shift } else { wnd }
+    if state == STACK_SYNRCVD {
+        if ack != ((iss + 1) & STACK_M32) {
+            let t = read_i64(s + SC_ICMP) + 1024
+            kryos_mem_copy(t, f, SF_SIZE)
+            write_i64(t + SF_SHIFT, -1)
+            stack_emit(s, t, STACK_RST, ack, 0, 0)
+            return
+        }
+        write_i64(f + SF_STATE, STACK_OPEN)
+        write_i64(f + SF_TRIES, 0)
+        write_i64(f + SF_KIND, STACK_T_NONE)
+        write_i64(f + SF_WND, window)
+        write_i64(f + SF_WL1, seq)
+        write_i64(f + SF_WL2, ack)
+    }
+
+    // What Windows acknowledges of ours.
+    let una = read_i64(f + SF_UNA)
+    let nxt = read_i64(f + SF_NXT)
+    let step = stack_seq_diff(ack, (iss + 1 + una) & STACK_M32)
+    // Data we have not sent: an answer to nothing we know of.
+    if step > 0 and una + step > nxt {
+        stack_emit_ack(s, f)
+        return
+    }
+    let mut progressed = false
+    if step >= 0 {
+        let old = read_i64(f + SF_WND)
+        let wl1 = stack_seq_diff(seq, read_i64(f + SF_WL1))
+        if wl1 > 0 or (wl1 == 0 and stack_seq_diff(ack, read_i64(f + SF_WL2)) >= 0) or step > 0 {
+            write_i64(f + SF_WND, window)
+            write_i64(f + SF_WL1, seq)
+            write_i64(f + SF_WL2, ack)
+        }
+        if step > 0 {
+            write_i64(f + SF_UNA, una + step)
+            write_i64(f + SF_TRIES, 0)
+            write_i64(f + SF_DUPS, 0)
+            progressed = true
+            if stack_has(f, STACK_RECOVERY) {
+                if una + step >= read_i64(f + SF_RECOVER) {
+                    stack_clear(f, STACK_RECOVERY)
+                } else {
+                    stack_retransmit(s, f)
+                }
+            }
+        } elif dlen == 0 and (flags & STACK_FIN) == 0 and window == old and nxt > una and window > 0 {
+            let dups = read_i64(f + SF_DUPS) + 1
+            write_i64(f + SF_DUPS, dups)
+            if dups == 3 and not stack_has(f, STACK_RECOVERY) {
+                stack_set(f, STACK_RECOVERY)
+                write_i64(f + SF_RECOVER, nxt)
+                stack_retransmit(s, f)
+            } elif dups > 3 and (dups - 3) % 16 == 0 {
+                stack_retransmit(s, f)
+            }
+        }
+        if read_i64(f + SF_WND) > 0 and old == 0 and read_i64(f + SF_NXT) - read_i64(f + SF_UNA) <= 1 {
+            // The byte offered while closed may have been refused: offer again.
+            write_i64(f + SF_NXT, read_i64(f + SF_UNA))
+            write_i64(f + SF_TRIES, 0)
+            progressed = true
+        }
+        if read_i64(f + SF_WND) == 0 and old > 0 { write_i64(f + SF_TRIES, 0) }
+    }
+
+    // What Windows sends.
+    if dlen > 0 or (flags & STACK_FIN) != 0 {
+        stack_receive(s, f, data, dlen, rel, flags)
+    } elif rel != 0 {
+        stack_ack_later(s, f)
+    }
+
+    if read_i64(f + SF_STATE) != STACK_OPEN { return }
+    stack_output(s, f)
+    stack_arm(s, f, progressed)
+    stack_inner_write(s, f)
+    if progressed { stack_inner_read(s, f) }
+    stack_check_done(s, f)
+}
+
+// Puts received bytes in their place in the rx ring. rel: where the segment
+// starts, counted from the next byte we expect.
+@capabilities(all)
+fn stack_receive(s: i64, f: i64, data: i64, dlen: i64, rel: i64, flags: i64) {
+    // After its FIN nothing more can come.
+    if stack_has(f, STACK_RXFIN) {
+        stack_ack_later(s, f)
+        return
+    }
+    let cap = read_i64(f + SF_RXCAP)
+    let rxin = read_i64(f + SF_RXIN)
+    let limit = read_i64(f + SF_RXOUT) + cap
+    let mut from = rxin + rel
+    let mut at = data
+    let mut n = dlen
+    let fin_at = from + n
+    if from < rxin {
+        let cut = rxin - from
+        at = at + cut
+        n = n - cut
+        from = rxin
+    }
+    if from + n > limit { n = limit - from }
+    if (flags & STACK_FIN) != 0 and fin_at >= rxin and fin_at <= limit { write_i64(f + SF_FINAT, fin_at) }
+    if n > 0 {
+        stack_ring_in(read_i64(f + SF_RXBUF), cap, from, at, n)
+        if from == rxin {
+            write_i64(f + SF_RXIN, rxin + n)
+            stack_merge(f)
+        } else {
+            stack_hole(f, from, from + n)
+        }
+    }
+    let now = read_i64(f + SF_RXIN)
+    let finat = read_i64(f + SF_FINAT)
+    if finat >= 0 and now >= finat {
+        write_i64(f + SF_RXIN, finat)
+        write_i64(f + SF_OOON, 0)
+        stack_set(f, STACK_RXFIN)
+    }
+    // Out of order or old: say at once what we expect, so the sender can
+    // repair it without waiting.
+    if rel != 0 or n < dlen or read_i64(f + SF_OOON) > 0 {
+        stack_emit_ack(s, f)
+    } else {
+        stack_ack_later(s, f)
+    }
+}
+
+// Remembers a piece that arrived early. When there are too many it is simply
+// forgotten and will be sent again.
+@capabilities(ffi)
+fn stack_hole(f: i64, a: i64, b: i64) {
+    let mut lo = a
+    let mut hi = b
+    let count = read_i64(f + SF_OOON)
+    let list = f + SF_OOO
+    let mut kept = 0
+    let mut i = 0
+    while i < count {
+        let x = read_i64(list + i * 16)
+        let y = read_i64(list + i * 16 + 8)
+        if x > hi or y < lo {
+            write_i64(list + kept * 16, x)
+            write_i64(list + kept * 16 + 8, y)
+            kept = kept + 1
+        } else {
+            if x < lo { lo = x }
+            if y > hi { hi = y }
+        }
+        i = i + 1
+    }
+    if kept < STACK_OOO {
+        write_i64(list + kept * 16, lo)
+        write_i64(list + kept * 16 + 8, hi)
+        kept = kept + 1
+    }
+    write_i64(f + SF_OOON, kept)
+}
+
+// Takes in the early pieces that the newest bytes have reached.
+@capabilities(ffi)
+fn stack_merge(f: i64) {
+    let list = f + SF_OOO
+    let mut count = read_i64(f + SF_OOON)
+    let mut rxin = read_i64(f + SF_RXIN)
+    let mut i = 0
+    while i < count {
+        let x = read_i64(list + i * 16)
+        if x <= rxin {
+            let y = read_i64(list + i * 16 + 8)
+            if y > rxin { rxin = y }
+            count = count - 1
+            write_i64(list + i * 16, read_i64(list + count * 16))
+            write_i64(list + i * 16 + 8, read_i64(list + count * 16 + 8))
+            i = 0
+        } else {
+            i = i + 1
+        }
+    }
+    write_i64(f + SF_OOON, count)
+    write_i64(f + SF_RXIN, rxin)
+}
+
+// --- UDP and DNS ---------------------------------------------------------------
+
+// The adapter's own DNS addresses: 10.99.0.1 and fd6b:6e65:7400::1.
+@capabilities(ffi)
+fn stack_is_dns(a: i64, fam: i64) -> bool {
+    if fam == 4 { return get32(a + 12) == 174260225 }
+    return get32(a) == 4251676261 and get32(a + 4) == 1946157056 and get32(a + 8) == 0 and get32(a + 12) == 1
+}
+
+// Tells Windows nothing listens there: an ICMP "port unreachable" that quotes
+// the start of the packet it sent.
+@capabilities(all)
+fn stack_unreach(s: i64, fam: i64, from: i64, to: i64, orig: i64, n: i64) {
+    let ip = if fam == 4 { 20 } else { 40 }
+    let quote = stack_min(n, if fam == 4 { 548 } else { 1232 })
+    let len = 8 + quote
+    let dev = read_i64(s + SC_DEV)
+    let p = dev_room(dev, ip + len)
+    if p == 0 { return }
+    let start = stack_ip(s, p, fam, if fam == 4 { 1 } else { 58 }, from, to, len)
+    let icmp = p + ip
+    put8(icmp, if fam == 4 { 3 } else { 1 })
+    put8(icmp + 1, if fam == 4 { 3 } else { 4 })
+    put16(icmp + 2, 0)
+    put32(icmp + 4, 0)
+    kryos_mem_copy(icmp + 8, orig, quote)
+    let seed = if fam == 4 { 0 } else { start + 58 + len }
+    put16(icmp + 2, kryos_inet_sum(icmp, len, seed) ^ 65535)
+    dev_send(dev, p, ip + len)
+}
+
+// The program refused a UDP flow: report it against a datagram of that flow.
+@capabilities(all)
+fn stack_udp_refused(s: i64, f: i64) {
+    let fam = read_i64(f + SF_FAM)
+    let ip = if fam == 4 { 20 } else { 40 }
+    let o = read_i64(s + SC_ICMP)
+    let start = stack_ip(s, o, fam, 17, f + SF_LADDR, f + SF_RADDR, 8)
+    put16(o + ip, read_i64(f + SF_LPORT))
+    put16(o + ip + 2, read_i64(f + SF_RPORT))
+    put16(o + ip + 4, 8)
+    put16(o + ip + 6, 0)
+    put16(o + ip + 6, kryos_inet_sum(o + ip, 8, start + 25) ^ 65535)
+    stack_unreach(s, fam, f + SF_RADDR, f + SF_LADDR, o, ip + 8)
+}
+
+// One datagram from Windows.
+@capabilities(all)
+fn stack_udp(s: i64, k: i64, pkt: i64, u: i64, ulen: i64) {
+    let fam = read_i64(k + SF_FAM)
+    let lport = get16(u)
+    let rport = get16(u + 2)
+    let dns = rport == 53 and stack_is_dns(k + SF_RADDR, fam)
+    if rport == 443 and read_i64(s + SC_QUIC) != 0 {
+        stack_unreach(s, fam, k + SF_RADDR, k + SF_LADDR, pkt, u - pkt + ulen)
+        return
+    }
+    write_i64(k + SF_PROTO, if dns { STACK_PROTO_DNS } else { STACK_PROTO_UDP })
+    write_i64(k + SF_LPORT, lport)
+    write_i64(k + SF_RPORT, rport)
+    let mut f = stack_find(s, k)
+    let fresh = f == 0
+    if fresh {
+        stack_udp_room(s)
+        f = stack_alloc_flow(s, k)
+        // no slot yet: this datagram is lost, as UDP may, and the next one finds one
+        if f == 0 { return }
+        write_i64(f + SF_TXCAP, 16384)
+        write_i64(f + SF_RXCAP, 16384)
+        if not stack_rings(s, f) {
+            // only a flow with a state can be dropped
+            write_i64(f + SF_STATE, STACK_WAIT)
+            stack_drop(s, f, false)
+            return
+        }
+    }
+    write_i64(f + SF_LASTRX, read_i64(s + SC_NOW))
+    kryos_mem_copy(f + SF_LADDR, k + SF_LADDR, 16)
+    if dns {
+        kryos_mem_copy(f + SF_RADDR, k + SF_RADDR, 16)
+        write_i64(f + SF_RPORT, rport)
+    }
+
+    // Queue it as a frame: len(2) | addr(16) | port(2) | payload, for DNS
+    // len(2) | message. When the queue is full the datagram is lost, as UDP may.
+    let len = ulen - 8
+    let head = if dns { 2 } else { 20 }
+    let cap = read_i64(f + SF_RXCAP)
+    let rxin = read_i64(f + SF_RXIN)
+    if head + len <= cap - (rxin - read_i64(f + SF_RXOUT)) {
+        let h = read_i64(s + SC_ICMP) + 1600
+        put16(h, len)
+        if not dns {
+            kryos_mem_copy(h + 2, k + SF_RADDR, 16)
+            put16(h + 18, rport)
+        }
+        stack_ring_in(read_i64(f + SF_RXBUF), cap, rxin, h, head)
+        if len > 0 { stack_ring_in(read_i64(f + SF_RXBUF), cap, rxin + head, u + 8, len) }
+        write_i64(f + SF_RXIN, rxin + head + len)
+    }
+    if fresh {
+        stack_connect(s, f)
+        stack_due(s, f, STACK_T_KEEP, if dns { 10000 } else { 60000 })
+    } else {
+        stack_udp_write(s, f)
+    }
+}
+
+@capabilities(all)
+fn stack_udp_write(s: i64, f: i64) {
+    if read_i64(f + SF_STATE) != STACK_OPEN { return }
+    stack_inner_write(s, f)
+}
+
+@capabilities(all)
+fn stack_udp_read(s: i64, f: i64) {
+    if read_i64(f + SF_STATE) != STACK_OPEN or read_i64(f + SF_READING) != 0 { return }
+    let cap = read_i64(f + SF_TXCAP)
+    let txin = read_i64(f + SF_TXIN)
+    let free = cap - (txin - read_i64(f + SF_UNA))
+    if free <= 0 { return }
+    let pos = txin & (cap - 1)
+    stack_start_read(s, f, read_i64(f + SF_TXBUF) + pos, stack_min(free, cap - pos))
+}
+
+// Turns the complete frames from the program into packets.
+@capabilities(all)
+fn stack_udp_deliver(s: i64, f: i64) {
+    let cap = read_i64(f + SF_TXCAP)
+    let buf = read_i64(f + SF_TXBUF)
+    let dns = read_i64(f + SF_PROTO) == STACK_PROTO_DNS
+    let head = if dns { 2 } else { 20 }
+    let h = read_i64(s + SC_ICMP) + 1600
+    let scratch = read_i64(s + SC_SCRATCH)
+    loop {
+        let at = read_i64(f + SF_UNA)
+        let have = read_i64(f + SF_TXIN) - at
+        let skip = read_i64(f + SF_SKIP)
+        if skip > 0 {
+            let n = stack_min(skip, have)
+            write_i64(f + SF_UNA, at + n)
+            write_i64(f + SF_SKIP, skip - n)
+            if n == 0 { break }
+            continue
+        }
+        if have < 2 { break }
+        stack_ring_out(h, buf, cap, at, 2)
+        let len = get16(h)
+        // A datagram that cannot fit is passed over.
+        if head + len > cap {
+            write_i64(f + SF_SKIP, head + len)
+            continue
+        }
+        if have < head + len { break }
+        stack_ring_out(h, buf, cap, at, head)
+        stack_ring_out(scratch + 8, buf, cap, at + head, len)
+        write_i64(f + SF_UNA, at + head + len)
+        if dns {
+            stack_udp_send(s, f, f + SF_RADDR, 53, len)
+        } else {
+            let mapped = read_i64(h + 2) == 0 and get32(h + 10) == 65535
+            if mapped == (read_i64(f + SF_FAM) == 4) { stack_udp_send(s, f, h + 2, get16(h + 18), len) }
+        }
+    }
+}
+
+// Sends the len payload bytes at scratch + 8 to Windows, in fragments when
+// they do not fit in one packet.
+@capabilities(all)
+fn stack_udp_send(s: i64, f: i64, src: i64, sport: i64, len: i64) {
+    let fam = read_i64(f + SF_FAM)
+    let u = read_i64(s + SC_SCRATCH)
+    let total = 8 + len
+    let ip = if fam == 4 { 20 } else { 40 }
+    let dev = read_i64(s + SC_DEV)
+    put16(u, sport)
+    put16(u + 2, read_i64(f + SF_LPORT))
+    put16(u + 4, total)
+    put16(u + 6, 0)
+    let pseudo = read_i64(s + SC_ICMP) + 1700
+    kryos_mem_copy(pseudo, src, 16)
+    kryos_mem_copy(pseudo + 16, f + SF_LADDR, 16)
+    let addrs = if fam == 4 {
+        kryos_inet_sum(pseudo + 28, 4, kryos_inet_sum(pseudo + 12, 4, 0))
+    } else {
+        kryos_inet_sum(pseudo, 32, 0)
+    }
+    let mut sum = kryos_inet_sum(u, total, addrs + 17 + total) ^ 65535
+    if sum == 0 { sum = 65535 }
+    put16(u + 6, sum)
+    if ip + total <= 1420 {
+        let p = dev_room(dev, ip + total)
+        if p == 0 { return }
+        stack_ip(s, p, fam, 17, src, f + SF_LADDR, total)
+        kryos_mem_copy(p + ip, u, total)
+        dev_send(dev, p, ip + total)
+        return
+    }
+    let id = (read_i64(s + SC_IPID) + 1) & 65535
+    write_i64(s + SC_IPID, id)
+    let piece = if fam == 4 { 1400 } else { 1368 }
+    let mut off = 0
+    while off < total {
+        let n = stack_min(piece, total - off)
+        let more = if off + n < total { 1 } else { 0 }
+        if fam == 4 {
+            let p = dev_room(dev, 20 + n)
+            if p == 0 { return }
+            stack_ip(s, p, 4, 17, src, f + SF_LADDR, n)
+            put16(p + 4, id)
+            put16(p + 6, (off / 8) | (more << 13))
+            put16(p + 10, 0)
+            put16(p + 10, kryos_inet_sum(p, 20, 0) ^ 65535)
+            kryos_mem_copy(p + 20, u + off, n)
+            dev_send(dev, p, 20 + n)
+        } else {
+            let p = dev_room(dev, 48 + n)
+            if p == 0 { return }
+            stack_ip(s, p, 6, 44, src, f + SF_LADDR, 8 + n)
+            put8(p + 40, 17)
+            put8(p + 41, 0)
+            put16(p + 42, off | more)
+            put32(p + 44, id)
+            kryos_mem_copy(p + 48, u + off, n)
+            dev_send(dev, p, 48 + n)
+        }
+        off = off + n
+    }
+}

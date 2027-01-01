@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Program rules, site rules and the tracker list. Everything here may be called
+// from many threads at once; one lock guards the rules, the seen programs and
+// the tracker table pointer.
+//
+// kind: 1 program, 2 site.  action: 1 tunnel, 2 direct, 3 block.
+use mem
+use std::utf8::{is_valid}
+use std::ffi::{read_i8, read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+    fn kryos_net_parse_ip(text: i64, len: i64, out: i64) -> i64
+    fn kryos_net_ip_text(addr: i64, out: i64, room: i64) -> i64
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+}
+
+// Head numbers, by byte offset: 0 rules, 8 last id, 16 tracker table, 24 its
+// slots, 32 names in it, 40 trackers off, 48 blocked by it, 56 programs seen.
+let RULE_H: i64 = mem_new(64)
+let RULE_L: i64 = lock_new()
+// 512 rules of 304 bytes: id, kind, action, hits, hash, text slot (264).
+let RULE_E: i64 = mem_new(155648)
+// Index over the rules: 2048 slots holding rule number + 1.
+let RULE_X: i64 = mem_new(16384)
+// 200 seen programs of 272 bytes: hash, text slot (264).
+let RULE_S: i64 = mem_new(54400)
+
+// --- names --------------------------------------------------------------------
+
+fn rule_low(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return c + 32 }
+    return c
+}
+
+// 0 marks an empty table slot, so it is never a hash.
+fn rule_mix(h: i64) -> i64 {
+    let a = wrapping_mul(h ^ ((h >> 33) & 2147483647), -49064778989728563)
+    let b = a ^ ((a >> 33) & 2147483647)
+    if b == 0 { return 1 }
+    return b
+}
+
+// Hashes run from the last byte to the first, so one pass over a host gives the
+// hash of every parent domain on the way.
+@capabilities(ffi)
+fn rule_hash(p: i64, n: i64) -> i64 {
+    let mut h = -3750763034362895579
+    let mut i = n - 1
+    while i >= 0 {
+        let mut c = read_i8(p + i) & 255
+        if c >= 65 and c <= 90 { c = c + 32 }
+        h = wrapping_mul(h ^ c, 1099511628211)
+        i = i - 1
+    }
+    return rule_mix(h)
+}
+
+// str_to_ptr on a local string keeps it alive for ever; through a parameter it
+// does not.
+@capabilities(ffi)
+fn rule_ptr(s: str) -> i64 { return str_to_ptr(s) }
+
+// Hosts and paths come from other programs. trim, contains and to_lower end the
+// process on bytes that are not UTF-8, so such text is left as it is.
+fn rule_lower(s: str) -> str {
+    if not is_valid(s) { return s }
+    return to_lower(s)
+}
+
+@capabilities(ffi)
+fn rule_colon(s: str) -> bool {
+    let p = str_to_ptr(s)
+    let mut i = 0
+    while i < len(s) {
+        if get8(p + i) == 58 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// The file name of a program, without the folders.
+@capabilities(ffi)
+fn rule_file(path: str) -> str {
+    let p = str_to_ptr(path)
+    let mut i = len(path) - 1
+    while i >= 0 {
+        let c = read_i8(p + i)
+        if c == 92 or c == 47 { return substr(path, i + 1, len(path)) }
+        i = i - 1
+    }
+    return path
+}
+
+// The same with ".exe" at the end, lower case: people type "steam", Windows says
+// "steam.exe". "" stays "".
+fn rule_program(path: str) -> str {
+    let name = rule_lower(rule_file(path))
+    if len(name) == 0 or ends_with(name, ".exe") { return name }
+    return name + ".exe"
+}
+
+// One way of writing an IPv6 address. "" when the text is not an address.
+@capabilities(ffi)
+fn rule_ip6(text: str) -> str {
+    if len(text) == 0 or len(text) > 64 { return "" }
+    let buf = alloc(64)
+    let mut out = ""
+    if kryos_net_parse_ip(str_to_ptr(text), len(text), buf) == 1 {
+        let n = kryos_net_ip_text(buf, buf + 16, 46)
+        if n > 0 { out = buf_to_str(buf + 16, n) }
+    }
+    free_bytes(buf, 64)
+    return out
+}
+
+// What a site rule stores, or "" when the text is not a name or an address.
+@capabilities(ffi)
+fn rule_site_text(text: str) -> str {
+    let mut s = to_lower(text.trim())
+    if contains(s, ":") { return rule_ip6(s) }
+    if starts_with(s, "*.") { s = substr(s, 2, len(s)) }
+    if starts_with(s, ".") { s = substr(s, 1, len(s)) }
+    if ends_with(s, ".") { s = substr(s, 0, len(s) - 1) }
+    if len(s) == 0 or len(s) > 253 { return "" }
+    let p = rule_ptr(s)
+    let mut i = 0
+    while i < len(s) {
+        let c = get8(p + i)
+        // space, slash, backslash, star, @, ? and control bytes are never part of a
+        // name. Nor are letters outside ASCII: programs ask for the xn-- spelling.
+        if c <= 32 or c >= 127 or c == 47 or c == 92 or c == 42 or c == 64 or c == 63 { return "" }
+        i = i + 1
+    }
+    return s
+}
+
+// --- the rule table (call these with the lock held) ----------------------------
+
+@capabilities(ffi)
+fn rule_find(kind: i64, p: i64, n: i64, hash: i64) -> i64 {
+    let x = RULE_X
+    let base = RULE_E
+    let mut slot = (hash ^ kind) & 2047
+    loop {
+        let v = read_i64(x + slot * 8)
+        if v == 0 { return -1 }
+        let e = base + (v - 1) * 304
+        if read_i64(e + 32) == hash and read_i64(e + 8) == kind and read_i64(e + 40) == n {
+            let mut i = 0
+            while i < n and rule_low(get8(p + i)) == get8(e + 48 + i) { i = i + 1 }
+            if i == n { return v - 1 }
+        }
+        slot = (slot + 1) & 2047
+    }
+    return -1
+}
+
+@capabilities(ffi)
+fn rule_index(i: i64) {
+    let e = RULE_E + i * 304
+    let x = RULE_X
+    let mut slot = (read_i64(e + 32) ^ read_i64(e + 8)) & 2047
+    while read_i64(x + slot * 8) != 0 { slot = (slot + 1) & 2047 }
+    write_i64(x + slot * 8, i + 1)
+}
+
+// --- rules ----------------------------------------------------------------------
+
+// The same match replaces the action and keeps the id. -1 when there are 512
+// already, 0 when the kind, action or match makes no sense.
+@capabilities(ffi)
+fn rule_add(kind: i64, match_text: str, action: i64) -> i64 {
+    if kind < 1 or kind > 2 or action < 1 or action > 3 or not is_valid(match_text) { return 0 }
+    // Windows "Copy as path" puts quotes around a path; no file name holds one
+    let m = if kind == 1 { rule_program(match_text.replace("\"", "").trim()) } else { rule_site_text(match_text) }
+    let n = len(m)
+    if n == 0 or n > 256 { return 0 }
+    let p = rule_ptr(m)
+    let hash = rule_hash(p, n)
+    let h = RULE_H
+    lock_take(RULE_L)
+    let found = rule_find(kind, p, n, hash)
+    let mut id = -1
+    if found >= 0 {
+        let e = RULE_E + found * 304
+        write_i64(e + 16, action)
+        id = read_i64(e)
+    } else {
+        let count = read_i64(h)
+        if count < 512 {
+            id = read_i64(h + 8) + 1
+            write_i64(h + 8, id)
+            let e = RULE_E + count * 304
+            write_i64(e, id)
+            write_i64(e + 8, kind)
+            write_i64(e + 16, action)
+            write_i64(e + 24, 0)
+            write_i64(e + 32, hash)
+            text_put(e + 40, 264, m)
+            write_i64(h, count + 1)
+            rule_index(count)
+        }
+    }
+    lock_give(RULE_L)
+    return id
+}
+
+@capabilities(ffi)
+fn rule_remove(id: i64) -> bool {
+    let h = RULE_H
+    let mut done = false
+    lock_take(RULE_L)
+    let count = read_i64(h)
+    let mut i = 0
+    while i < count and read_i64(RULE_E + i * 304) != id { i = i + 1 }
+    if i < count {
+        let e = RULE_E + i * 304
+        kryos_mem_copy(e, e + 304, (count - i - 1) * 304)
+        write_i64(h, count - 1)
+        kryos_mem_zero(RULE_X, 16384)
+        let mut k = 0
+        while k < count - 1 {
+            rule_index(k)
+            k = k + 1
+        }
+        done = true
+    }
+    lock_give(RULE_L)
+    return done
+}
+
+// The i-th rule, oldest first: (id, kind, match, action, hits). id 0 after the last.
+@capabilities(ffi)
+fn rule_at(i: i64) -> (i64, i64, str, i64, i64) {
+    let mut id = 0
+    let mut kind = 0
+    let mut m = ""
+    let mut action = 0
+    let mut hits = 0
+    lock_take(RULE_L)
+    if i >= 0 and i < read_i64(RULE_H) {
+        let e = RULE_E + i * 304
+        id = read_i64(e)
+        kind = read_i64(e + 8)
+        action = read_i64(e + 16)
+        hits = read_i64(e + 24)
+        m = text_get(e + 40)
+    }
+    lock_give(RULE_L)
+    return (id, kind, m, action, hits)
+}
+
+// Is a name with this hash in the tracker table? Lock held.
+@capabilities(ffi)
+fn trackers_look(hash: i64) -> bool {
+    let h = RULE_H
+    let t = read_i64(h + 16)
+    if t == 0 { return false }
+    let mask = read_i64(h + 24) - 1
+    let mut slot = hash & mask
+    loop {
+        let v = read_i64(t + slot * 8)
+        if v == hash { return true }
+        if v == 0 { return false }
+        slot = (slot + 1) & mask
+    }
+    return false
+}
+
+// Walks the host and its parent domains. Returns (site rule number or -1, on
+// the tracker list). The longest matching rule wins. Lock held.
+@capabilities(ffi)
+fn rule_walk(p: i64, n: i64, is_ip: bool, sites: bool, list: bool) -> (i64, bool) {
+    let mut rule = -1
+    let mut listed = false
+    // the list itself says that this name, or a parent of it, is never to be blocked
+    let mut spared = false
+    let mut x = -3750763034362895579
+    let mut i = n - 1
+    while i >= 0 {
+        let mut c = read_i8(p + i) & 255
+        if c >= 65 and c <= 90 { c = c + 32 }
+        if c == 46 and not is_ip {
+            let m = rule_mix(x)
+            if sites {
+                let r = rule_find(2, p + i + 1, n - i - 1, m)
+                if r >= 0 { rule = r }
+            }
+            if list and not spared {
+                if not listed { listed = trackers_listed(m) }
+                spared = trackers_look(trackers_spare(m))
+            }
+        }
+        x = wrapping_mul(x ^ c, 1099511628211)
+        i = i - 1
+    }
+    if n > 0 {
+        let m = rule_mix(x)
+        if sites {
+            let r = rule_find(2, p, n, m)
+            if r >= 0 { rule = r }
+        }
+        if list and not spared {
+            if not listed { listed = trackers_listed(m) }
+            // the whole name: an exception for it alone counts too
+            spared = trackers_look(trackers_spare(m)) or trackers_look(trackers_only(m))
+        }
+    }
+    return (rule, listed and not spared)
+}
+
+// Digits and dots only, or anything with a colon: an address has no parents.
+@capabilities(ffi)
+fn rule_is_ip(p: i64, n: i64) -> bool {
+    let mut i = n - 1
+    let mut digits = true
+    while i >= 0 {
+        let c = read_i8(p + i) & 255
+        if c == 58 { return true }
+        if c != 46 and (c < 48 or c > 57) { digits = false }
+        i = i - 1
+    }
+    return digits
+}
+
+// Drops the brackets and the final dot: (first byte, length, is an address).
+@capabilities(ffi)
+fn rule_trim(host: str) -> (i64, i64, bool) {
+    let mut p = str_to_ptr(host)
+    let mut n = len(host)
+    if n >= 2 and get8(p) == 91 and get8(p + n - 1) == 93 {
+        p = p + 1
+        n = n - 2
+    }
+    if n > 0 and get8(p + n - 1) == 46 { n = n - 1 }
+    if n > 253 { n = 0 }
+    return (p, n, rule_is_ip(p, n))
+}
+
+// Program rules first, then the longest matching site rule, then the tracker
+// list, then (1, "").
+@capabilities(ffi)
+fn rule_decide(program: str, host: str) -> (i64, str) {
+    let mut name = host
+    if rule_colon(host) {
+        let six = rule_ip6(host)
+        if len(six) > 0 { name = six }
+    }
+    // to_lower also handles names outside ASCII, the same way rule_add does.
+    return rule_match(rule_program(program), name, true, true)
+}
+
+// The same for a name that is only looked up. A rule counts when the connection
+// is made; what is blocked never gets one, so blocks says whether to count that.
+@capabilities(ffi)
+fn rule_decide_name(name: str, blocks: bool) -> (i64, str) {
+    return rule_match("", name, false, blocks)
+}
+
+// Both texts are parameters, so they stay alive while pointers into them are in use.
+@capabilities(ffi)
+fn rule_match(program: str, host: str, uses: bool, blocks: bool) -> (i64, str) {
+    let (p, n, is_ip) = rule_trim(host)
+    let pn = len(program)
+    let pp = str_to_ptr(program)
+    let phash = rule_hash(pp, pn)
+    let h = RULE_H
+    let mut action = 1
+    let mut why = ""
+    lock_take(RULE_L)
+    let mut hit = -1
+    if pn > 0 { hit = rule_find(1, pp, pn, phash) }
+    if hit >= 0 {
+        why = "a rule for this program"
+    } else {
+        let sites = read_i64(h) > 0
+        let list = read_i64(h + 40) == 0 and not is_ip
+        let (rule, listed) = rule_walk(p, n, is_ip, sites, list)
+        if rule >= 0 {
+            hit = rule
+            why = "a rule for this site"
+        } elif listed {
+            action = 3
+            why = "on the tracker list"
+            if blocks { write_i64(h + 48, read_i64(h + 48) + 1) }
+        }
+    }
+    if hit >= 0 {
+        let e = RULE_E + hit * 304
+        action = read_i64(e + 16)
+        if (action == 3 and blocks) or (action != 3 and uses) { write_i64(e + 24, read_i64(e + 24) + 1) }
+    }
+    lock_give(RULE_L)
+    return (action, why)
+}
+
+// --- programs seen since start --------------------------------------------------
+
+@capabilities(ffi)
+fn rule_seen(program: str) {
+    let name = rule_file(program)
+    let n = len(name)
+    // the list goes to the window as text
+    if n == 0 or n > 256 or not is_valid(name) { return }
+    let hash = rule_hash(rule_ptr(name), n)
+    let h = RULE_H
+    lock_take(RULE_L)
+    let count = read_i64(h + 56)
+    let s = RULE_S
+    let mut i = 0
+    while i < count and read_i64(s + i * 272) != hash { i = i + 1 }
+    if i == count and count < 200 {
+        write_i64(s + count * 272, hash)
+        text_put(s + count * 272 + 8, 264, name)
+        write_i64(h + 56, count + 1)
+    }
+    lock_give(RULE_L)
+}
+
+// The i-th program seen, "" after the last.
+@capabilities(ffi)
+fn rule_seen_at(i: i64) -> str {
+    let mut out = ""
+    lock_take(RULE_L)
+    if i >= 0 and i < read_i64(RULE_H + 56) { out = text_get(RULE_S + i * 272 + 8) }
+    lock_give(RULE_L)
+    return out
+}
+
+// --- the tracker list -----------------------------------------------------------
+
+// The hash of a name worth listing: letters, digits, - _ . , at least one dot,
+// not an address. 0 for anything else. One pass, the same hash as rule_hash.
+@capabilities(ffi)
+fn trackers_name(p: i64, n: i64) -> i64 {
+    if n < 3 or n > 253 { return 0 }
+    let mut h = -3750763034362895579
+    let mut i = n - 1
+    let mut dot = false
+    let mut letter = false
+    while i >= 0 {
+        let mut c = read_i8(p + i) & 255
+        if c >= 65 and c <= 90 { c = c + 32 }
+        if c == 46 {
+            if i == 0 { return 0 }
+            dot = true
+        } elif (c >= 97 and c <= 122) or c == 45 or c == 95 {
+            letter = true
+        } elif c < 48 or c > 57 {
+            return 0
+        }
+        h = wrapping_mul(h ^ c, 1099511628211)
+        i = i - 1
+    }
+    if not (dot and letter) { return 0 }
+    return rule_mix(h)
+}
+
+// The addresses a hosts file uses to say "nowhere": 0 0.0.0.0 127.0.0.1 :: ::1
+@capabilities(ffi)
+fn trackers_sink(p: i64, n: i64) -> bool {
+    let c = get8(p)
+    if c == 48 { return n == 1 or (n == 7 and get32(p) == 808333358 and get16(p + 4) == 12334 and get8(p + 6) == 48) }
+    if c == 49 { return n == 9 and get32(p) == 825374510 and get32(p + 4) == 808333358 and get8(p + 8) == 49 }
+    if c == 58 { return n >= 2 and get8(p + 1) == 58 and (n == 2 or (n == 3 and get8(p + 2) == 49)) }
+    return false
+}
+
+// What a filter list says besides its names is kept in the same table, under other
+// hashes: a name that is never blocked, with all under it ("@@||name^"), and an entry
+// that was taken back ("||name^$badfilter").
+@capabilities(ffi)
+fn trackers_spare(hash: i64) -> i64 {
+    let v = hash ^ 6148914691236517205
+    return if v == 0 { 1 } else { v }
+}
+@capabilities(ffi)
+fn trackers_gone(hash: i64) -> i64 {
+    let v = hash ^ 3074457345618258602
+    return if v == 0 { 1 } else { v }
+}
+
+// "@@|name^|": this very name is never blocked; those under it are not spoken of.
+@capabilities(ffi)
+fn trackers_only(hash: i64) -> i64 {
+    let v = hash ^ 1537228672809129301
+    return if v == 0 { 1 } else { v }
+}
+
+// On the list, and not taken off it again. Lock held.
+@capabilities(ffi)
+fn trackers_listed(hash: i64) -> bool { return trackers_look(hash) and not trackers_look(trackers_gone(hash)) }
+
+// Are these the bytes at p?
+@capabilities(ffi)
+fn trackers_same(p: i64, codes: [i64]) -> bool {
+    let mut i = 0
+    for c in codes {
+        if get8(p + i) != c { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The first word of a line, as the filter lists for name servers write them (AdGuard's
+// DNS filter is one): (what it is, where its name starts, how long that is). 0 a name to
+// list: "||name^", or a word without these signs. 1 never to be blocked, with all under
+// it: "@@||name^". 3 never to be blocked, this name alone: "@@|name^|". 2 taken back:
+// "||name^$badfilter". -1 a line knet does not read: one for part of a name
+// ("||name" without the end sign), or one with options that narrow it.
+@capabilities(ffi)
+fn trackers_form(p: i64, n: i64) -> (i64, i64, i64) {
+    let mut q = p
+    let mut m = n
+    let mut kind = 0
+    if m >= 2 and get8(q) == 64 and get8(q + 1) == 64 {
+        kind = 1
+        q = q + 2
+        m = m - 2
+    }
+    let mut bars = 0
+    while bars < 2 and m > 0 and get8(q) == 124 {
+        bars = bars + 1
+        q = q + 1
+        m = m - 1
+    }
+    if bars == 0 and kind == 0 { return (0, p, n) }
+    let mut k = 0
+    while k < m and get8(q + k) != 94 { k = k + 1 }
+    if k == m or bars == 0 { return (-1, q, 0) }
+    let mut rest = m - k - 1
+    let mut r = q + k + 1
+    // "|" after it: the name ends here, which it does for us anyway
+    if rest > 0 and get8(r) == 124 {
+        r = r + 1
+        rest = rest - 1
+    }
+    // "$important" is about which of two lines wins
+    let important = rest == 10 and trackers_same(r, [36, 105, 109, 112, 111, 114, 116, 97, 110, 116])
+    if kind == 1 { return if rest == 0 or important { (if bars == 2 { 1 } else { 3 }, q, k) } else { (-1, q, 0) } }
+    // "|name^" is that name alone, without those under it
+    if bars != 2 { return (-1, q, 0) }
+    if rest == 0 or important { return (0, q, k) }
+    if rest == 10 and trackers_same(r, [36, 98, 97, 100, 102, 105, 108, 116, 101, 114]) { return (2, q, k) }
+    return (-1, q, 0)
+}
+
+// Reads the names of a hosts file, a plain list or a filter list for name servers into
+// `out` as hashes: the names to block from the start of it, what else the list says (see
+// trackers_spare) from its end. Returns (how many names, how many of the others), or
+// (-1, 0) when there are more than `most` together.
+@capabilities(ffi)
+fn trackers_parse(buf: i64, size: i64, out: i64, most: i64) -> (i64, i64) {
+    // "localhost.localdomain" is in most hosts files and is not a tracker.
+    let own = "localhost.localdomain"
+    let own_hash = rule_hash(rule_ptr(own), len(own))
+    let mut count = 0
+    let mut extra = 0
+    let mut i = 0
+    if size >= 3 and get8(buf) == 239 and get8(buf + 1) == 187 and get8(buf + 2) == 191 { i = 3 }
+    while i < size {
+        // one line: up to four kinds of blank, words, and a # comment; a filter list
+        // has comments that start with "!"
+        let mut word = 0
+        let mut hosts_line = false
+        let mut done = false
+        while i < size and not done {
+            let c = read_i8(buf + i) & 255
+            if c == 10 {
+                done = true
+                i = i + 1
+            } elif c == 32 or c == 9 or c == 13 {
+                i = i + 1
+            } elif c == 35 or (c == 33 and word == 0) {
+                while i < size and get8(buf + i) != 10 { i = i + 1 }
+            } else {
+                let start = i
+                let mut more = true
+                while more {
+                    i = i + 1
+                    if i >= size {
+                        more = false
+                    } else {
+                        let d = read_i8(buf + i) & 255
+                        more = d != 32 and d != 9 and d != 13 and d != 10 and d != 35
+                    }
+                }
+                if word == 0 and trackers_sink(buf + start, i - start) {
+                    hosts_line = true
+                } elif word == 0 or hosts_line {
+                    let (kind, p, length) = if word == 0 { trackers_form(buf + start, i - start) } else { (0, buf + start, i - start) }
+                    let mut n = length
+                    if n > 0 and get8(p + n - 1) == 46 { n = n - 1 }
+                    if kind >= 0 and n > 0 {
+                        let hash = trackers_name(p, n)
+                        if hash != 0 and hash != own_hash {
+                            if count + extra >= most { return (-1, 0) }
+                            if kind == 0 {
+                                write_i64(out + count * 8, hash)
+                                count = count + 1
+                            } else {
+                                extra = extra + 1
+                                write_i64(out + (most - extra) * 8, if kind == 1 { trackers_spare(hash) } elif kind == 3 { trackers_only(hash) } else { trackers_gone(hash) })
+                            }
+                        }
+                    }
+                }
+                word = word + 1
+                // in a plain list, or a line about a real address, the rest is ignored
+                if not hosts_line {
+                    while i < size and get8(buf + i) != 10 { i = i + 1 }
+                }
+            }
+        }
+    }
+    return (count, extra)
+}
+
+// Puts a hash into a table that has room. True when it was not there.
+@capabilities(ffi)
+fn trackers_put(table: i64, mask: i64, hash: i64) -> bool {
+    let mut slot = hash & mask
+    let mut v = read_i64(table + slot * 8)
+    while v != 0 and v != hash {
+        slot = (slot + 1) & mask
+        v = read_i64(table + slot * 8)
+    }
+    if v == 0 { write_i64(table + slot * 8, hash) }
+    return v == 0
+}
+
+@capabilities(ffi)
+fn trackers_in(table: i64, mask: i64, hash: i64) -> bool {
+    let mut slot = hash & mask
+    let mut v = read_i64(table + slot * 8)
+    while v != 0 and v != hash {
+        slot = (slot + 1) & mask
+        v = read_i64(table + slot * 8)
+    }
+    return v == hash
+}
+
+// Replaces the list with the names in the file and returns how many there are.
+// -1: not readable, over 32 MB or over 786,432 names. 0: no names in it. In
+// both cases the list in use stays.
+@capabilities(ffi, fs:read)
+fn trackers_load(path: str) -> i64 {
+    if file_exists(path) != 1 { return -1 }
+    let size = file_size(path)
+    if size < 0 or size > 33554432 { return -1 }
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 { return -1 }
+    let buf = alloc(size + 1)
+    let mut got = 0
+    let mut n = 1
+    while n > 0 and got < size {
+        n = kryos_file_read(fd, buf + got, size - got)
+        if n > 0 { got = got + n }
+    }
+    kryos_file_close(fd)
+    let most = 786432
+    let hashes = alloc(most * 8)
+    let (found, extra) = trackers_parse(buf, got, hashes, most)
+    free_bytes(buf, size + 1)
+    if n < 0 or found <= 0 {
+        free_bytes(hashes, most * 8)
+        if n < 0 or found < 0 { return -1 }
+        return 0
+    }
+    let mut slots = 1024
+    while slots < (found + extra) * 2 and slots < 1048576 { slots = slots * 2 }
+    let table = alloc(slots * 8)
+    kryos_mem_zero(table, slots * 8)
+    let mask = slots - 1
+    let mut unique = 0
+    let mut i = 0
+    while i < found {
+        if trackers_put(table, mask, read_i64(hashes + i * 8)) { unique = unique + 1 }
+        i = i + 1
+    }
+    // what else the list says is not counted as a name, and a name it took back is not either
+    i = 1
+    while i <= extra {
+        let hash = read_i64(hashes + (most - i) * 8)
+        if trackers_put(table, mask, hash) and trackers_in(table, mask, trackers_gone(hash)) { unique = unique - 1 }
+        i = i + 1
+    }
+    free_bytes(hashes, most * 8)
+    // a list that takes every one of its names back blocks nothing: the one in use stays
+    if unique <= 0 {
+        free_bytes(table, slots * 8)
+        return 0
+    }
+    // Built aside and swapped under the lock: a lookup sees the old list or the
+    // new one, and nobody is still reading the old one when it is freed.
+    let h = RULE_H
+    lock_take(RULE_L)
+    let old = read_i64(h + 16)
+    let old_slots = read_i64(h + 24)
+    write_i64(h + 16, table)
+    write_i64(h + 24, slots)
+    write_i64(h + 32, unique)
+    lock_give(RULE_L)
+    if old != 0 { free_bytes(old, old_slots * 8) }
+    return unique
+}
+
+// On from the start: a loaded list blocks until it is turned off.
+@capabilities(ffi)
+fn trackers_on(on: bool) {
+    write_i64(RULE_H + 40, if on { 0 } else { 1 })
+}
+
+// True when the host or a parent of it is listed and the list is on.
+@capabilities(ffi)
+fn trackers_has(host: str) -> bool {
+    let (p, n, is_ip) = rule_trim(host)
+    if is_ip { return false }
+    let mut listed = false
+    lock_take(RULE_L)
+    if read_i64(RULE_H + 40) == 0 {
+        let (rule, on_list) = rule_walk(p, n, false, false, true)
+        listed = on_list
+    }
+    lock_give(RULE_L)
+    return listed
+}
+
+@capabilities(ffi)
+fn trackers_count() -> i64 { return read_i64(RULE_H + 32) }
+
+// Connections rule_decide has blocked because of the list.
+@capabilities(ffi)
+fn trackers_blocked() -> i64 { return read_i64(RULE_H + 48) }

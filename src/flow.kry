@@ -1,0 +1,952 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// One connection from a program to a site: rules, tunnel or direct, copying,
+// counting. Nothing here goes direct because the tunnel does not work.
+//
+// Kinds of handle: 1 TCP, 2 TLS, 3 UDP. Every connection has an entry that owns
+// its handles: whoever swaps one out of the entry closes it, so each is closed
+// exactly once, by the copying threads or by a close from outside.
+use mem
+use addr
+use wire
+use rules
+use stats
+use exit
+use pool
+use dns
+use around
+use link
+use std::ffi::{read_i64, write_i64, cstr}
+
+extern {
+    fn kryos_net_resolve(host: i64, host_len: i64, out: i64, max: i64) -> i64
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tcp_finish(fd: i64) -> i64
+    fn kryos_tcp_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    fn kryos_tls_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tls_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_tls_finish(fd: i64) -> i64
+    fn kryos_tls_tune(fd: i64, send_limit_ms: i64, keepalive_s: i64) -> i64
+    fn kryos_tls_close(fd: i64) -> i32
+    fn kryos_udp_open(addr: i64, port: i64) -> i64
+    fn kryos_udp_send(fd: i64, addr: i64, port: i64, data: i64, len: i64) -> i64
+    fn kryos_udp_recv(fd: i64, buf: i64, room: i64, from: i64, ms: i64) -> i64
+    fn kryos_udp_close(fd: i64) -> i32
+}
+
+struct Flow { row: i64, kind: i64, fd: i64, status: i64, says: str, host: str, port: i64, ref: i64 }
+
+// Entry offsets
+let FLOW_GEN = 0
+let FLOW_LIVE = 8
+let FLOW_STOP = 16
+let FLOW_CKIND = 24
+let FLOW_CFD = 32
+let FLOW_RKIND = 40
+let FLOW_RFD = 48
+let FLOW_ROW = 56
+let FLOW_TUNNEL = 64
+let FLOW_LAST = 72
+let FLOW_EXITED = 80
+let FLOW_DONE = 88
+let FLOW_ENDED = 96
+let FLOW_NOTED = 104
+let FLOW_EXIT = 112
+let FLOW_UP = 128
+let FLOW_UPLEFT = 136
+let FLOW_GIVEN = 144
+let FLOW_SERVER = 152
+let FLOW_SIZE = 160
+
+let FLOW_MAX = 4096
+let FLOW_BUF = 32768
+
+// header: lock, free count, then the free list, then the entries
+let FLOW_H_FREE = 8
+let FLOW_H_LIST = 64
+let FLOW_H_ENTRIES = 32832
+
+let FLOW: i64 = flow_new()
+
+// Slots in the shared block
+let FLOW_G_LAN = 480
+let FLOW_G_ONLY = 481
+let FLOW_G_ALL = 482
+let FLOW_G_OWNS = 483
+let FLOW_G_OWN = 484
+let FLOW_G_AFTER = 485
+let FLOW_G_UDP = 486
+
+@capabilities(ffi, net)
+fn flow_new() -> i64 {
+    let room = FLOW_H_ENTRIES + FLOW_MAX * FLOW_SIZE
+    let f = mem_new(room)
+    write_i64(f, lock_new())
+    write_i64(f + FLOW_H_FREE, FLOW_MAX)
+    let mut i = 0
+    while i < FLOW_MAX {
+        write_i64(f + FLOW_H_LIST + i * 8, FLOW_MAX - 1 - i)
+        i = i + 1
+    }
+    g_set(FLOW_G_OWN, mem_new(1024))
+    return f
+}
+
+fn flow_says(status: i64) -> str {
+    if status == 8 { return "The tunnel is down, so the connection was not made. Nothing was sent around it." }
+    if status == 9 { return "Blocked by a rule or the tracker list." }
+    return wire_says(status)
+}
+
+@capabilities(ffi, net)
+fn flow_set(lan: i64, only_generated: bool, everything: bool) {
+    g_set(FLOW_G_LAN, lan)
+    g_set(FLOW_G_ONLY, if only_generated { 1 } else { 0 })
+    g_set(FLOW_G_ALL, if everything { 1 } else { 0 })
+}
+
+@capabilities(ffi, net)
+fn flow_own(addrs: i64, count: i64) {
+    let mut n = count
+    if n > 64 { n = 64 }
+    if n < 0 { n = 0 }
+    g_set(FLOW_G_OWNS, 0)
+    if n > 0 { mem_copy(g_get(FLOW_G_OWN), addrs, n * 16) }
+    g_set(FLOW_G_OWNS, n)
+}
+
+// --- handles -----------------------------------------------------------------
+
+@capabilities(ffi, net)
+fn flow_close(kind: i64, fd: i64) {
+    if fd <= 0 { return }
+    if kind == 1 {
+        tcp_close(fd)
+    } elif kind == 2 {
+        kryos_tls_close(fd)
+    } elif kind == 3 {
+        kryos_udp_close(fd)
+    }
+}
+
+@capabilities(ffi, net)
+fn flow_recv(kind: i64, fd: i64, buf: i64, n: i64, ms: i64) -> i64 {
+    if kind == 2 { return kryos_tls_recv_within(fd, buf, n, ms) }
+    return kryos_tcp_recv_within(fd, buf, n, ms)
+}
+
+@capabilities(ffi, net)
+fn flow_send(kind: i64, fd: i64, buf: i64, n: i64) -> bool {
+    if kind == 2 { return kryos_tls_send(fd, buf, n) == n }
+    return kryos_tcp_send(fd, buf, n) == n
+}
+
+@capabilities(ffi, net)
+fn flow_finish(kind: i64, fd: i64) {
+    if kind == 2 { kryos_tls_finish(fd) } else { kryos_tcp_finish(fd) }
+}
+
+// --- entries -----------------------------------------------------------------
+
+@capabilities(ffi, net)
+fn flow_lock() { lock_take(read_i64(FLOW)) }
+@capabilities(ffi, net)
+fn flow_unlock() { lock_give(read_i64(FLOW)) }
+
+fn flow_ref(index: i64, gen: i64) -> i64 { return gen * 65536 + index }
+
+// The entry of a ref while it is still that connection's, or 0. Lock held.
+@capabilities(ffi, net)
+fn flow_entry(ref: i64) -> i64 {
+    let i = ref % 65536
+    if ref < 65536 or i >= FLOW_MAX { return 0 }
+    let e = FLOW + FLOW_H_ENTRIES + i * FLOW_SIZE
+    if read_i64(e + FLOW_LIVE) == 0 or read_i64(e + FLOW_GEN) != ref / 65536 { return 0 }
+    return e
+}
+
+// The entry's address for its owner, who is the only one that frees it.
+@capabilities(ffi, net)
+fn flow_at(ref: i64) -> i64 { return FLOW + FLOW_H_ENTRIES + (ref % 65536) * FLOW_SIZE }
+
+// A ref, or 0 when all are in use.
+@capabilities(ffi, net)
+fn flow_alloc(row: i64) -> i64 {
+    flow_lock()
+    let free = read_i64(FLOW + FLOW_H_FREE)
+    let mut ref = 0
+    if free > 0 {
+        let i = read_i64(FLOW + FLOW_H_LIST + (free - 1) * 8)
+        write_i64(FLOW + FLOW_H_FREE, free - 1)
+        let e = FLOW + FLOW_H_ENTRIES + i * FLOW_SIZE
+        let gen = read_i64(e + FLOW_GEN) + 1
+        mem_zero(e, FLOW_SIZE)
+        write_i64(e + FLOW_GEN, gen)
+        write_i64(e + FLOW_ROW, row)
+        write_i64(e + FLOW_UPLEFT, -1)
+        write_i64(e + FLOW_LAST, mem_ms())
+        write_i64(e + FLOW_LIVE, 1)
+        ref = flow_ref(i, gen)
+    }
+    flow_unlock()
+    return ref
+}
+
+// Hands a handle to the entry (side 0 program, 1 site). False when the
+// connection is to end: the handle is then closed here.
+@capabilities(ffi, net)
+fn flow_hand(ref: i64, side: i64, kind: i64, fd: i64) -> bool {
+    flow_lock()
+    let e = flow_entry(ref)
+    let ok = e != 0 and read_i64(e + FLOW_STOP) == 0
+    if ok {
+        let at = if side == 0 { FLOW_CKIND } else { FLOW_RKIND }
+        write_i64(e + at, kind)
+        write_i64(e + at + 8, fd)
+    }
+    flow_unlock()
+    if not ok { flow_close(kind, fd) }
+    return ok
+}
+
+// Ends the connection from either side: both handles are closed, which wakes
+// whoever is waiting on them.
+@capabilities(ffi, net)
+fn flow_drop(ref: i64) {
+    flow_lock()
+    let e = flow_entry(ref)
+    let mut ck = 0
+    let mut cfd = 0
+    let mut rk = 0
+    let mut rfd = 0
+    if e != 0 {
+        write_i64(e + FLOW_STOP, 1)
+        ck = read_i64(e + FLOW_CKIND)
+        cfd = read_i64(e + FLOW_CFD)
+        rk = read_i64(e + FLOW_RKIND)
+        rfd = read_i64(e + FLOW_RFD)
+        write_i64(e + FLOW_CFD, 0)
+        write_i64(e + FLOW_RFD, 0)
+    }
+    flow_unlock()
+    flow_close(ck, cfd)
+    flow_close(rk, rfd)
+}
+
+@capabilities(ffi, net)
+fn flow_stopped(ref: i64) -> bool {
+    flow_lock()
+    let e = flow_entry(ref)
+    let stop = e == 0 or read_i64(e + FLOW_STOP) != 0
+    flow_unlock()
+    return stop
+}
+
+// The one stats_end of a row: true for whoever asks first.
+@capabilities(ffi, net)
+fn flow_claim_end(ref: i64) -> i64 {
+    flow_lock()
+    let e = flow_entry(ref)
+    let mut row = 0
+    if e != 0 and read_i64(e + FLOW_ENDED) == 0 {
+        write_i64(e + FLOW_ENDED, 1)
+        row = read_i64(e + FLOW_ROW)
+    }
+    flow_unlock()
+    return row
+}
+
+@capabilities(ffi, net)
+fn flow_row_end(ref: i64, state: str, says: str) {
+    let row = flow_claim_end(ref)
+    if row != 0 {
+        if len(state) > 0 { stats_state(row, state, says) }
+        stats_end(row, says)
+    }
+}
+
+// The last act of a connection's owner.
+@capabilities(ffi, net, crypto)
+fn flow_free(ref: i64, host: str) {
+    flow_drop(ref)
+    flow_row_end(ref, "", "")
+    let e = flow_at(ref)
+    if read_i64(e + FLOW_NOTED) != 0 { exit_done(host, e + FLOW_EXIT) }
+    flow_lock()
+    write_i64(e + FLOW_LIVE, 0)
+    let free = read_i64(FLOW + FLOW_H_FREE)
+    write_i64(FLOW + FLOW_H_LIST + free * 8, ref % 65536)
+    write_i64(FLOW + FLOW_H_FREE, free + 1)
+    flow_unlock()
+}
+
+// --- closing from outside ----------------------------------------------------
+
+@capabilities(ffi, net)
+fn flow_stop_one(ref: i64) {
+    flow_lock()
+    let e = flow_entry(ref)
+    // still being opened: its owner is stuck waiting, so the row ends now
+    let opening = e != 0 and read_i64(e + FLOW_RKIND) == 0
+    flow_unlock()
+    if e == 0 { return }
+    flow_drop(ref)
+    if opening { flow_row_end(ref, "failed", "You closed this connection.") }
+}
+
+// By the id in the window's list.
+@capabilities(ffi, net)
+fn flow_end(id: i64) -> bool {
+    let out = mem_new(64)
+    let n = stats_take_sockets(id, out)
+    let mut found = false
+    let mut i = 0
+    while i < n {
+        if read_i64(out + i * 16) == 9 {
+            flow_stop_one(read_i64(out + i * 16 + 8))
+            found = true
+        }
+        i = i + 1
+    }
+    free_bytes(out, 64)
+    return found
+}
+
+@capabilities(ffi, net)
+fn flow_end_every(tunnel_only: bool) {
+    let mut i = 0
+    while i < FLOW_MAX {
+        let e = FLOW + FLOW_H_ENTRIES + i * FLOW_SIZE
+        if read_i64(e + FLOW_LIVE) != 0 and (not tunnel_only or read_i64(e + FLOW_TUNNEL) != 0) {
+            flow_stop_one(flow_ref(i, read_i64(e + FLOW_GEN)))
+        }
+        i = i + 1
+    }
+}
+
+@capabilities(ffi, net)
+fn flow_end_all() { flow_end_every(false) }
+
+@capabilities(ffi, net)
+fn flow_end_tunnel() { flow_end_every(true) }
+
+// Was this connection made through a server the pool has since left?
+@capabilities(ffi, net)
+fn flow_left(e: i64) -> bool {
+    return read_i64(e + FLOW_TUNNEL) != 0 and read_i64(e + FLOW_SERVER) != pool_server()
+}
+
+// No limit on sending: the other side may stop reading for as long as it likes,
+// and keepalive finds one that is gone.
+@capabilities(ffi, net)
+fn flow_patient(kind: i64, fd: i64) {
+    if kind == 1 { kryos_tcp_tune(fd, 0, 30) }
+    if kind == 2 { kryos_tls_tune(fd, 0, 30) }
+}
+
+// --- where a destination belongs ---------------------------------------------
+
+// Lower case without a final dot. host has passed host_valid, so it is ASCII.
+fn flow_plain(host: str) -> str {
+    let s = to_lower(host)
+    if ends_with(s, ".") { return substr(s, 0, len(s) - 1) }
+    return s
+}
+
+@capabilities(ffi, net)
+fn flow_has_dot(s: str) -> bool {
+    let p = str_to_ptr(s)
+    let mut i = 0
+    while i < len(s) {
+        let c = get8(p + i)
+        if c == 46 or c == 58 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// An address this PC holds: only those can be bound. 127.x is judged by
+// addr_loopback.
+@capabilities(ffi, net)
+fn flow_mine(a: i64) -> bool {
+    if addr_is4(a) and get8(a + 12) == 127 { return false }
+    let u = kryos_udp_open(a, 0)
+    if u <= 0 { return false }
+    kryos_udp_close(u)
+    return true
+}
+
+@capabilities(ffi, net)
+fn flow_nowhere(a: i64) -> bool {
+    return addr_none(a) or addr_loopback(a) or (addr_is4(a) and get8(a + 12) == 0)
+}
+
+// The user's local network, by its private or its public addresses.
+@capabilities(ffi, net)
+fn flow_home(a: i64) -> bool { return addr_private(a) or around_home(a) }
+
+// What a destination is: 0 anywhere, 1 the local network, 2 this PC.
+@capabilities(ffi, net)
+fn flow_class(host: str) -> i64 {
+    let a = mem_new(16)
+    let mut class = 0
+    if addr_read(host, a) {
+        if flow_home(a) { class = 1 }
+        if flow_nowhere(a) or flow_mine(a) { class = 2 }
+    } else {
+        let s = flow_plain(host)
+        if s == "localhost" or ends_with(s, ".localhost") {
+            class = 2
+        } elif not flow_has_dot(s) or ends_with(s, ".local") or ends_with(s, ".lan") or ends_with(s, ".home.arpa") {
+            class = 1
+        }
+    }
+    free_bytes(a, 16)
+    return class
+}
+
+// May a direct connection go to this address? A local name must give an
+// address at home; any other must not lead to this PC.
+@capabilities(ffi, net)
+fn flow_fits(a: i64, local: bool, lan: bool) -> bool {
+    if flow_nowhere(a) or flow_mine(a) { return false }
+    if local { return flow_home(a) }
+    return lan or not flow_home(a)
+}
+
+// (status, count) with up to 16 addresses at out that a direct connection to
+// host may use.
+@capabilities(ffi, net, crypto)
+fn flow_addresses(host: str, local: bool, out: i64) -> (i64, i64) {
+    let mut n = 0
+    if addr_read(host, out) {
+        n = 1
+    } elif g_get(FLOW_G_ALL) == 1 {
+        n = link_lookup(host, out, 16)
+    } else {
+        n = kryos_net_resolve(cstr(host), len(host), out, 16)
+    }
+    if n <= 0 { return (2, 0) }
+    if n > 16 { n = 16 }
+    let lan = g_get(FLOW_G_LAN) == 1
+    let mut kept = 0
+    let mut i = 0
+    while i < n {
+        if flow_fits(out + i * 16, local, lan) {
+            addr_copy(out + kept * 16, out + i * 16)
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    if kept == 0 { return (3, 0) }
+    return (0, kept)
+}
+
+// The source for a direct connection: true with src filled, 0 meaning any.
+@capabilities(ffi, net)
+fn flow_source(dest: i64, src: i64) -> bool {
+    mem_zero(src, 16)
+    if g_get(FLOW_G_ALL) != 1 { return true }
+    return around_source(dest, src)
+}
+
+// (status, TCP handle). IPv6 first, 4 seconds each, 12 in all.
+@capabilities(ffi, net, crypto)
+fn flow_direct(host: str, port: i64, local: bool, ref: i64) -> (i64, i64) {
+    let list = mem_new(256)
+    let (found, n) = flow_addresses(host, local, list)
+    let mut status = found
+    let mut fd = 0
+    let src = mem_new(16)
+    let deadline = mem_ms() + 12000
+    let mut pass = 0
+    while pass < 2 and fd <= 0 {
+        let mut i = 0
+        while i < n and fd <= 0 {
+            let a = list + i * 16
+            if addr_is4(a) == (pass == 1) {
+                let mut left = deadline - mem_ms()
+                if left > 4000 { left = 4000 }
+                if left <= 0 or flow_stopped(ref) { break }
+                status = 1
+                if flow_source(a, src) {
+                    let from = if addr_none(src) { 0 } else { src }
+                    let got = kryos_tcp_connect_addr(a, port, from, left)
+                    if got > 0 {
+                        fd = got
+                        status = 0
+                    } elif got == -2 {
+                        status = 4
+                    }
+                }
+            }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+    free_bytes(list, 256)
+    free_bytes(src, 16)
+    if fd <= 0 { fd = 0 }
+    return (status, fd)
+}
+
+// --- opening -----------------------------------------------------------------
+
+// (action, why) for a name, or for the address when no rule knows the name.
+@capabilities(ffi, net)
+fn flow_rules(program: str, shown: str, host: str) -> (i64, str) {
+    let (action, why) = rule_decide(program, shown)
+    if len(why) == 0 and shown != host {
+        let (a2, w2) = rule_decide(program, host)
+        return (a2, w2)
+    }
+    return (action, why)
+}
+
+// Only the address of a connection is known, and other sites may have the same
+// one: was it also asked under a name that may not go direct?
+@capabilities(ffi, net)
+fn flow_shared(program: str, host: str) -> bool {
+    let a = mem_new(16)
+    let mut others = false
+    if addr_read(host, a) {
+        for name in dns_names_of(a) {
+            let (action, why) = flow_rules(program, name, host)
+            if action != 2 { others = true }
+        }
+    }
+    free_bytes(a, 16)
+    return others
+}
+
+// The server's side of a tunnel connection: (status, handle). The exit address
+// used is kept in the entry and noted.
+@capabilities(ffi, net, crypto)
+fn flow_tunnel(kind: i64, host: str, port: i64, shown: str, ref: i64) -> (i64, i64) {
+    let mut to_port = port
+    // exit 0..16, own choice 16.., local 32..48
+    let b = mem_new(48)
+    let now = time_now()
+    let made_in = exit_generation(now)
+    exit_for(shown, now, b)
+    let generated = not addr_none(b)
+    let owns = g_get(FLOW_G_OWNS)
+    if generated and owns > 0 {
+        // the practice server: always the same held address for the same made one
+        let mixed = (get32(b + 8) ^ get32(b + 12)) % owns
+        addr_copy(b, g_get(FLOW_G_OWN) + mixed * 16)
+    }
+    let mut family = 0
+    if generated and g_get(FLOW_G_ONLY) == 1 { family = 6 }
+    let mut target = host
+    if starts_with(host, "[") { target = substr(host, 1, len(host) - 1) }
+    let mut status = 0
+    let mut h = 0
+    if kind == 2 {
+        // datagrams carry their own destinations, so IPv4 is refused here
+        let a = mem_new(16)
+        if family == 6 and addr_read(target, a) and addr_is4(a) { status = 5 }
+        free_bytes(a, 16)
+        target = ""
+        to_port = 0
+    }
+    if status == 0 {
+        let (s, got) = pool_request(kind, b, family, target, to_port, b + 32)
+        status = s
+        h = got
+    }
+    if status == 0 {
+        let e = flow_at(ref)
+        addr_copy(e + FLOW_EXIT, b + 32)
+        // The address list holds made addresses only: a site without IPv6 is
+        // reached from the server's own address, whatever was asked for.
+        if generated and addr_same(b, b + 32) {
+            write_i64(e + FLOW_NOTED, 1)
+            exit_note_from(shown, e + FLOW_EXIT, time_now(), made_in)
+        }
+        stats_address(read_i64(e + FLOW_ROW), e + FLOW_EXIT)
+    }
+    free_bytes(b, 48)
+    return (status, h)
+}
+
+fn flow_failed(status: i64, says: str, shown: str, port: i64) -> Flow {
+    return Flow { row: -1, kind: 0, fd: -1, status: status, says: says, host: shown, port: port, ref: 0 }
+}
+
+// A connection that is not made still shows in the list.
+@capabilities(ffi, net)
+fn flow_refuse(program: str, shown: str, port: i64, why: str, status: i64, says: str) -> Flow {
+    let row = stats_open(program, shown, port, "blocked", why)
+    stats_state(row, "failed", says)
+    stats_end(row, says)
+    return flow_failed(status, says, shown, port)
+}
+
+// kind 1 TCP, 2 UDP. client is the program's TCP handle when the caller has it
+// already (0: flow_run brings it): a close from the window then reaches the
+// program while the connection is still being opened. After a failure it is the
+// caller's again, unless says is the "closed" sentence.
+@capabilities(ffi, net, crypto)
+fn flow_begin(kind: i64, program: str, host: str, port: i64, name: str, client: i64) -> Flow {
+    let mut who = program
+    let hidden = len(program) == 0
+    if hidden { who = "a program Windows hides" }
+    if not host_valid(host) or port < 1 or port > 65535 {
+        return flow_failed(7, "That is not a usable address.", "", port)
+    }
+    let mut shown = host
+    if len(name) > 0 and host_valid(name) { shown = name }
+    if not hidden { rule_seen(program) }
+    let mut class = flow_class(host)
+    let by_name = flow_class(shown)
+    if by_name == 2 { class = 2 }
+    // a name the adapter saw cannot make a public address local or the reverse
+    if class == 2 {
+        return flow_refuse(who, shown, port, "this PC", 3, "Connections to this PC itself are not carried.")
+    }
+    let local = class == 1
+    let lan = g_get(FLOW_G_LAN) == 1
+    if local and not lan {
+        return flow_refuse(who, shown, port, "the local network setting", 9, "Blocked: the local network is switched off in the settings.")
+    }
+    let (ruled, rule) = flow_rules(who, shown, host)
+    let mut action = ruled
+    let mut why = rule
+    if action == 2 and len(name) > 0 and flow_shared(who, host) {
+        action = 1
+        why = "another site has the same address"
+    }
+    if action == 3 {
+        return flow_refuse(who, shown, port, why, 9, flow_says(9))
+    }
+    let tunnel = action == 1 and not local
+    let via = if tunnel { "tunnel" } else { "direct" }
+    let because = if local and len(why) == 0 { "the local network" } else { why }
+    let row = stats_open(who, shown, port, via, because)
+    let ref = flow_alloc(row)
+    if ref == 0 {
+        stats_state(row, "failed", flow_says(6))
+        stats_end(row, "")
+        return flow_failed(6, "Too many connections are open. Close some and try again.", shown, port)
+    }
+    let e = flow_at(ref)
+    write_i64(e + FLOW_TUNNEL, if tunnel { 1 } else { 0 })
+    if client > 0 {
+        write_i64(e + FLOW_GIVEN, client)
+        flow_hand(ref, 0, 1, client)
+    }
+    // a close from the window finds us by this
+    stats_socket(row, 9, ref)
+
+    let mut status = 0
+    let mut fd = 0
+    let mut rkind = 1
+    if tunnel {
+        rkind = 2
+        write_i64(e + FLOW_SERVER, pool_server())
+        let (s, h) = flow_tunnel(kind, host, port, shown, ref)
+        status = s
+        fd = h
+    } elif kind == 1 {
+        let (s, h) = flow_direct(host, port, local, ref)
+        status = s
+        fd = h
+    } else {
+        let (s, h) = flow_udp_direct(host, local, ref)
+        status = s
+        fd = h
+        rkind = 3
+    }
+    let mut closed = false
+    if status == 0 {
+        closed = not flow_hand(ref, 1, rkind, fd)
+    } else {
+        closed = flow_stopped(ref)
+    }
+    if status == 0 and not closed and flow_left(e) { status = 8 }
+    let mut says = ""
+    if closed {
+        status = 1
+        says = "You closed this connection."
+    } elif status != 0 {
+        says = flow_says(status)
+    }
+    if status != 0 {
+        flow_row_end(ref, "failed", says)
+        // the program's handle stays the caller's after a failure
+        flow_lock()
+        if not closed { write_i64(e + FLOW_CFD, 0) }
+        flow_unlock()
+        flow_free(ref, shown)
+        let mut f = flow_failed(status, says, shown, port)
+        if closed and client > 0 { f = Flow { row: -1, kind: 0, fd: -1, status: status, says: says, host: shown, port: port, ref: -1 } }
+        return f
+    }
+    stats_state(row, "open", "")
+    return Flow { row: row, kind: rkind, fd: fd, status: 0, says: "", host: shown, port: port, ref: ref }
+}
+
+@capabilities(ffi, net, crypto)
+fn flow_open(program: str, host: str, port: i64, name: str) -> Flow {
+    return flow_begin(1, program, host, port, name, 0)
+}
+
+@capabilities(ffi, net, crypto)
+fn flow_open_for(program: str, host: str, port: i64, name: str, client: i64) -> Flow {
+    return flow_begin(1, program, host, port, name, client)
+}
+
+// --- copying -----------------------------------------------------------------
+
+// Has this connection sat for longer than allowed after its first end?
+@capabilities(ffi, net)
+fn flow_idle(e: i64) -> bool {
+    let mut after = g_get(FLOW_G_AFTER)
+    if after == 0 { after = 60000 }
+    return mem_ms() - read_i64(e + FLOW_LAST) > after
+}
+
+// One direction: program to site (up) or back. On a clean end the other side is
+// told and this thread stays until the other direction ends too or goes quiet.
+@capabilities(ffi, net)
+fn flow_pump(ref: i64, up: i64, from_kind: i64, from: i64, to_kind: i64, to: i64) {
+    let e = flow_at(ref)
+    let row = read_i64(e + FLOW_ROW)
+    let buf = alloc(FLOW_BUF)
+    let mut clean = false
+    loop {
+        if flow_left(e) { break }
+        let n = flow_recv(from_kind, from, buf, FLOW_BUF, 1000)
+        if n > 0 {
+            write_i64(e + FLOW_LAST, mem_ms())
+            let mut take = n
+            if up == 1 {
+                let left = read_i64(e + FLOW_UPLEFT)
+                if left >= 0 {
+                    if take > left { take = left }
+                    write_i64(e + FLOW_UPLEFT, left - take)
+                }
+            }
+            if take > 0 {
+                if not flow_send(to_kind, to, buf, take) { break }
+                if up == 1 { stats_moved(row, take, 0) } else { stats_moved(row, 0, take) }
+                write_i64(e + FLOW_LAST, mem_ms())
+            }
+        } elif n == 0 {
+            clean = true
+            break
+        } elif n != -2 or read_i64(e + FLOW_STOP) != 0 {
+            break
+        }
+    }
+    free_bytes(buf, FLOW_BUF)
+    if not clean {
+        flow_drop(ref)
+        return
+    }
+    write_i64(e + FLOW_LAST, mem_ms())
+    flow_finish(to_kind, to)
+    flow_lock()
+    let first = read_i64(e + FLOW_DONE) == 0
+    write_i64(e + FLOW_DONE, read_i64(e + FLOW_DONE) + 1)
+    flow_unlock()
+    if not first { return }
+    let mut wait = 1
+    while read_i64(e + FLOW_DONE) < 2 and read_i64(e + FLOW_STOP) == 0 {
+        if flow_idle(e) or flow_left(e) {
+            flow_drop(ref)
+            break
+        }
+        sleep(wait)
+        if wait < 50 { wait = wait * 2 }
+    }
+}
+
+@capabilities(ffi, net)
+fn flow_pump_side(ref: i64, up: i64, from_kind: i64, from: i64, to_kind: i64, to: i64) {
+    flow_pump(ref, up, from_kind, from, to_kind, to)
+    write_i64(flow_at(ref) + FLOW_EXITED, 1)
+}
+
+// Waits for the other thread to be gone.
+@capabilities(ffi, net)
+fn flow_join(ref: i64) {
+    let e = flow_at(ref)
+    let mut wait = 1
+    while read_i64(e + FLOW_EXITED) == 0 {
+        sleep(wait)
+        if wait < 20 { wait = wait + 1 }
+    }
+}
+
+// Sends n bytes the caller had already read from the program, before flow_run.
+// They count, and a limit set with flow_limit includes them.
+@capabilities(ffi, net)
+fn flow_first(f: Flow, buf: i64, n: i64) {
+    if f.kind == 0 or n <= 0 { return }
+    if flow_send(f.kind, f.fd, buf, n) { stats_moved(f.row, n, 0) } else { flow_drop(f.ref) }
+}
+
+// Only this many more bytes go from the program to the site; what comes after
+// is read and thrown away. -1: no limit.
+@capabilities(ffi, net)
+fn flow_limit(f: Flow, bytes: i64) {
+    if f.kind != 0 { write_i64(flow_at(f.ref) + FLOW_UPLEFT, bytes) }
+}
+
+// kind and fd are the program's side. Copies both ways until both are done,
+// closes both and ends the row.
+@capabilities(ffi, net, crypto)
+fn flow_run(f: Flow, kind: i64, fd: i64) {
+    if f.kind == 0 {
+        flow_close(kind, fd)
+        return
+    }
+    // flow_open_for has handed it over already; after a close from outside it
+    // is closed, and not to be closed again
+    let mut go = false
+    if read_i64(flow_at(f.ref) + FLOW_GIVEN) == fd {
+        go = not flow_stopped(f.ref)
+    } else {
+        go = flow_hand(f.ref, 0, kind, fd)
+    }
+    if go {
+        flow_patient(kind, fd)
+        flow_patient(f.kind, f.fd)
+        spawn flow_pump_side(f.ref, 1, kind, fd, f.kind, f.fd)
+        flow_pump(f.ref, 0, f.kind, f.fd, kind, fd)
+        flow_join(f.ref)
+    }
+    flow_free(f.ref, f.host)
+}
+
+// --- datagrams ---------------------------------------------------------------
+
+// (status, UDP handle) for a direct flow.
+@capabilities(ffi, net, crypto)
+fn flow_udp_direct(host: str, local: bool, ref: i64) -> (i64, i64) {
+    let list = mem_new(256)
+    let (status, n) = flow_addresses(host, local, list)
+    let mut fd = 0
+    let mut code = status
+    if code == 0 {
+        let src = mem_new(16)
+        if flow_source(list, src) {
+            let from = if addr_none(src) { 0 } else { src }
+            fd = kryos_udp_open(from, 0)
+        }
+        if fd <= 0 {
+            fd = 0
+            code = 1
+        }
+        free_bytes(src, 16)
+    }
+    free_bytes(list, 256)
+    return (code, fd)
+}
+
+// Reads exactly n bytes of a frame from the inner link. False when it ended or
+// the flow has been quiet too long.
+@capabilities(ffi, net)
+fn flow_udp_read(e: i64, kind: i64, fd: i64, buf: i64, n: i64, idle: i64) -> bool {
+    let mut got = 0
+    while got < n {
+        let r = flow_recv(kind, fd, buf + got, n - got, 1000)
+        if r > 0 {
+            got = got + r
+        } elif r != -2 or read_i64(e + FLOW_STOP) != 0 or mem_ms() - read_i64(e + FLOW_LAST) > idle {
+            return false
+        }
+    }
+    return true
+}
+
+@capabilities(ffi, net)
+fn flow_udp_idle() -> i64 {
+    let v = g_get(FLOW_G_UDP)
+    return if v == 0 { 120000 } else { v }
+}
+
+// Copies frames between the inner link and the server, or takes them apart for
+// a direct flow. up 1: from the program.
+@capabilities(ffi, net)
+fn flow_udp_pump(ref: i64, up: i64, kind: i64, fd: i64, rkind: i64, rfd: i64, dest: i64, port: i64) {
+    let e = flow_at(ref)
+    let row = read_i64(e + FLOW_ROW)
+    let idle = flow_udp_idle()
+    // frame head 20, payload up to 65535, from 24
+    let buf = alloc(65580)
+    let from = buf + 65556
+    loop {
+        if read_i64(e + FLOW_STOP) != 0 or flow_left(e) or mem_ms() - read_i64(e + FLOW_LAST) > idle { break }
+        let mut n = 0
+        if rkind == 2 {
+            let a = if up == 1 { fd } else { rfd }
+            let got = flow_recv(if up == 1 { kind } else { rkind }, a, buf, 65555, 1000)
+            if got == -2 { continue }
+            if got <= 0 or not flow_send(if up == 1 { rkind } else { kind }, if up == 1 { rfd } else { fd }, buf, got) { break }
+            n = got
+        } elif up == 1 {
+            if not flow_udp_read(e, kind, fd, buf, 20, idle) { break }
+            let len16 = get16(buf)
+            if len16 > 0 and not flow_udp_read(e, kind, fd, buf + 20, len16, idle) { break }
+            // only to where the rules were asked about
+            if not addr_same(buf + 2, dest) or get16(buf + 18) != port { continue }
+            kryos_udp_send(rfd, dest, port, buf + 20, len16)
+            n = len16
+        } else {
+            let got = kryos_udp_recv(rfd, buf + 20, 65535, from, 500)
+            if got == -2 { continue }
+            if got < 0 {
+                // an ICMP complaint or a too large datagram; closed is seen above
+                sleep(5)
+                continue
+            }
+            if not addr_same(from, dest) or read_i64(from + 16) != port { continue }
+            wire_frame_head(buf, got, from, port)
+            if not flow_send(kind, fd, buf, 20 + got) { break }
+            n = got
+        }
+        write_i64(e + FLOW_LAST, mem_ms())
+        if up == 1 { stats_moved(row, n, 0) } else { stats_moved(row, 0, n) }
+    }
+    free_bytes(buf, 65580)
+    flow_drop(ref)
+}
+
+@capabilities(ffi, net)
+fn flow_udp_side(ref: i64, up: i64, kind: i64, fd: i64, rkind: i64, rfd: i64, dest: i64, port: i64) {
+    flow_udp_pump(ref, up, kind, fd, rkind, rfd, dest, port)
+    write_i64(flow_at(ref) + FLOW_EXITED, 1)
+}
+
+// The inner link's UDP connection fd. Writes the status byte, then carries
+// frames until one side ends or 2 minutes without one; closes fd.
+@capabilities(ffi, net, crypto)
+fn flow_udp(program: str, fd: i64, addr: i64, port: i64) {
+    let host = addr_text(addr)
+    let name = dns_name_of(addr)
+    let f = flow_begin(2, program, host, port, name, 0)
+    let status = mem_new(32)
+    put8(status, f.status)
+    // the destination, kept past the caller's buffer
+    let dest = status + 16
+    addr_copy(dest, addr)
+    let sent = kryos_tcp_send(fd, status, 1) == 1
+    if f.kind == 0 {
+        tcp_close(fd)
+    } else {
+        if flow_hand(f.ref, 0, 1, fd) and sent {
+            if f.kind == 2 { flow_patient(2, f.fd) }
+            write_i64(flow_at(f.ref) + FLOW_LAST, mem_ms())
+            spawn flow_udp_side(f.ref, 1, 1, fd, f.kind, f.fd, dest, port)
+            flow_udp_pump(f.ref, 0, 1, fd, f.kind, f.fd, dest, port)
+            flow_join(f.ref)
+        }
+        flow_free(f.ref, f.host)
+    }
+    free_bytes(status, 32)
+}

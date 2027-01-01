@@ -1,0 +1,2940 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Layout: every element its box, every word its place, the way Chromium does it for
+// what app.css uses. All lengths are whole numbers in 1/64 px.
+//
+// A box gets its width from the one around it and works out its height (ly_box).
+// What is taken out of the flow is placed afterwards (ly_outside), and then what
+// sticks out of a box that clips is measured (ly_extent).
+use mem
+use doc
+use gfx
+use look
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+}
+
+// --- what a node gets --------------------------------------------------------------------
+// At these offsets from the node, in the part that starts at N_LAY. x and y from the
+// corner of the parent element's border box, scrolling left out.
+let L_X = 128
+let L_Y = 136
+let L_W = 144             // border box
+let L_H = 152
+let L_CX = 160            // the inside where content scrolls: padding box without the scrollbar
+let L_CY = 168
+let L_CW = 176
+let L_CH = 184
+let L_SW = 192            // the size of what is in it
+let L_SH = 200
+let L_LINES = 208         // 0, or the pieces that lie directly in this block
+let L_SKIP = 216          // 1: not drawn (display none, clipped away)
+// lay.kry's own
+let LY_STAMP = 224       // the drawing these are from (0: none)
+let LY_KEY = 232         // what it was last laid out with: width and imposed height,
+let LY_MEMO = 240        // (what ly_measure keeps) the height around it, its style
+let LY_CBH = 248
+let LY_BASE = 256        // baseline of the first line, from the top of the border box; -1 none
+let LY_LAST = 264        // of the last one
+let LY_TOP_P = 272       // the margin above, with those of children it has taken in:
+let LY_TOP_N = 280       //   the largest, and the most negative
+let LY_BOT_P = 288
+let LY_BOT_N = 296
+let LY_THROUGH = 304     // 1: empty, its margins above and below are one
+let LY_MIN = 312         // intrinsic widths, +1; 0: not asked yet
+let LY_MAX = 320
+let LY_SX = 328          // where it would stand, had it not been taken out of the flow
+let LY_SY = 336
+let LY_SEEN = 344        // the drawing LY_MIN and LY_MAX are from
+let L_BEFORE = 352       // ::before and ::after as boxes of their own: nodes, 0: none
+let L_AFTER = 360        // (look.kry has N_BEFORE and N_AFTER, their styles, behind these)
+let LY_OF = 392          // the style that goes with LY_STAMP,
+let LY_SEEN_OF = 400     // and the one with LY_SEEN: a container may give another within one drawing
+
+// A piece on a line: next; the words (a text node) with from and to in their bytes,
+// or the element of a box on the line; x and the baseline from the block's border
+// box, width, font, 1: "…" follows the text, and the line's top and height.
+let LN_NEXT = 0
+let LN_NODE = 8
+let LN_FROM = 16
+let LN_TO = 24
+let LN_X = 32
+let LN_Y = 40
+let LN_W = 48
+let LN_FONT = 56
+let LN_DOTS = 64
+let LN_TOP = 72
+let LN_H = 80
+let LN_REACH = 88        // where the whole line ends, cut or not
+let LN_SIZE = 96
+
+// --- the module's own -----------------------------------------------------------------------
+let LY_ROOM = 0          // pieces; the other room holds those of the drawing before
+let LY_OLD = 8
+let LY_TMP = 16          // what is only needed while laying out
+let LY_NOW = 24          // number of this drawing
+let LY_WIN_W = 32
+let LY_WIN_H = 40
+let LY_BAR = 48          // what ly_bars said
+
+// What a box came out as when it was last left to its own height.
+let ME_NODE = 0
+let ME_STAMP = 8
+let ME_W = 16
+let ME_CBH = 24
+let ME_H = 32
+let ME_BASE = 40
+let ME_CONTENT = 48      // the height of what is in it, borders and padding with it
+let ME_OF = 56           // the style
+let ME_SIZE = 64
+
+let LY: i64 = ly_new()
+
+@capabilities(ffi)
+fn ly_new() -> i64 {
+    let k = mem_new(64)
+    write_i64(k + LY_ROOM, ar_new())
+    write_i64(k + LY_OLD, ar_new())
+    write_i64(k + LY_TMP, ar_new())
+    write_i64(k + LY_BAR, 640)
+    return k
+}
+
+// The width of a scrollbar that comes when the content does not fit: 640 (10 px) in
+// the window, 0 for a browser that hides them. A gutter kept by scrollbar-gutter:
+// stable is there either way, as in that browser.
+@capabilities(ffi)
+fn ly_bars(width: i64) { write_i64(LY + LY_BAR, width) }
+
+@capabilities(ffi)
+fn ly_tmp(n: i64) -> i64 { return ar_take(read_i64(LY + LY_TMP), n) }
+
+@capabilities(ffi)
+fn ly_st(n: i64, what: i64) -> i64 { return read_i64(read_i64(n + N_STYLE) + what) }
+
+// A padding, border or margin in u; auto is nothing. cb is the width around.
+@capabilities(ffi)
+fn ly_side(s: i64, what: i64, cb: i64) -> i64 {
+    let v = read_i64(s + what)
+    return if v < L_EXPR { v } else { ln(v, cb) }
+}
+
+// Left and right (or top and bottom) padding and border together.
+@capabilities(ffi)
+fn ly_around_x(s: i64, cb: i64) -> i64 { return ly_side(s, S_PL, cb) + ly_side(s, S_PR, cb) + read_i64(s + S_BL) + read_i64(s + S_BR) }
+@capabilities(ffi)
+fn ly_around_y(s: i64, cb: i64) -> i64 { return ly_side(s, S_PT, cb) + ly_side(s, S_PB, cb) + read_i64(s + S_BT) + read_i64(s + S_BB) }
+
+// A size property in u, or -1 when it says nothing: auto, none, or a percentage of
+// something that is not known (basis -1).
+@capabilities(ffi)
+fn ly_given(s: i64, what: i64, basis: i64) -> i64 {
+    let v = read_i64(s + what)
+    if v < L_EXPR { return v }
+    if v >= L_AUTO or basis < 0 { return -1 }
+    return ln(v, basis)
+}
+
+@capabilities(ffi)
+fn ly_out(s: i64) -> bool {
+    let p = read_i64(s + S_POSITION)
+    return p == 2 or p == 3
+}
+
+@capabilities(ffi)
+fn ly_clips(s: i64) -> bool { return read_i64(s + S_OVER_X) != 0 or read_i64(s + S_OVER_Y) != 0 }
+
+@capabilities(ffi)
+fn ly_tag_is(n: i64, tag: str) -> bool { return read_i64(n + N_TAG) == d_id(tag) }
+
+// Boxes that are one thing to the line they are in.
+@capabilities(ffi)
+fn ly_replaced(n: i64) -> bool {
+    let t = read_i64(n + N_TAG)
+    return t == d_id("svg") or t == d_id("input") or t == d_id("select") or t == d_id("progress")
+}
+
+fn ly_clamp(v: i64, lo: i64, hi: i64) -> i64 {
+    let a = if hi >= 0 and v > hi { hi } else { v }
+    return if a < lo { lo } else { a }
+}
+
+// The next child that takes part in the flow around it, from c on: words, or an
+// element that is shown and not taken out. Elements passed over are dealt with.
+@capabilities(ffi)
+fn ly_shown(c: i64) -> bool {
+    if read_i64(c) != 1 { return true }
+    return read_i64(read_i64(c + N_STYLE) + S_DISPLAY) != D_NONE
+}
+
+@capabilities(ffi)
+fn ly_hide(n: i64) {
+    kryos_mem_zero(n + L_X, 96)
+    write_i64(n + L_SKIP, 1)
+    write_i64(n + L_BEFORE, 0)
+    write_i64(n + L_AFTER, 0)
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 { ly_hide(c) }
+        c = read_i64(c + N_NEXT)
+    }
+}
+
+// Is this a text of nothing but white space?
+@capabilities(ffi)
+fn ly_blank(n: i64) -> bool {
+    let p = read_i64(n + N_TEXT)
+    let size = read_i64(n + N_TEXT_N)
+    let mut i = 0
+    while i < size {
+        let c = ptr_byte_at(p, i) & 255
+        if c != 32 and c != 10 and c != 9 and c != 13 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+@capabilities(ffi)
+fn ly_font(s: i64) -> i64 {
+    return gt_font(read_i64(s + S_SIZE), read_i64(s + S_WEIGHT), read_i64(s + S_SPACING), read_i64(s + S_TABULAR))
+}
+
+// The height of a line of this style, and how far its baseline is below the top.
+@capabilities(ffi)
+fn ly_line_of(s: i64, font: i64, asc: i64, desc: i64) {
+    let up = gt_up(font)
+    let down = gt_down(font)
+    let line = read_i64(s + S_LINE)
+    if line == L_NORMAL {
+        write_i64(asc, up)
+        write_i64(desc, down)
+        return
+    }
+    // half of what is left over goes above, cut to whole px
+    let half = (line - up - down) / 2
+    let whole = if half >= 0 { half / 64 * 64 } else { 0 - ((63 - half) / 64 * 64) }
+    write_i64(asc, up + whole)
+    write_i64(desc, line - up - whole)
+}
+
+// --- the atoms of a line ------------------------------------------------------------------
+// The content of a run of inline things, flattened: stretches of text that are never
+// cut (but for overflow-wrap), boxes, and where inline elements start and end.
+// Widths are in 1/1024 px.
+let AT_NEXT = 0
+let AT_KIND = 8          // 1 text, 2 box, 3 an inline element starts, 4 ends, 5 one taken out
+let AT_NODE = 16
+let AT_W = 24
+let AT_SPACE = 32        // the space after it, when it has one
+let AT_BREAK = 40        // 1: a line may end after it, 2: it has to
+let AT_RUN = 48
+let AT_FIRST = 56        // clusters of the run
+let AT_END = 64
+let AT_X = 72            // where it came to stand
+let AT_WRAP = 80         // 1: lines may be broken here
+let AT_SIZE = 88
+
+// A run of atoms being gathered: first, last, the atom that may take a space (0:
+// spaces are dropped here).
+let AL_FIRST = 0
+let AL_LAST = 8
+let AL_OPEN = 16
+
+@capabilities(ffi)
+fn ly_atom(list: i64, kind: i64, node: i64) -> i64 {
+    let a = ly_tmp(AT_SIZE)
+    write_i64(a + AT_KIND, kind)
+    write_i64(a + AT_NODE, node)
+    let last = read_i64(list + AL_LAST)
+    if last == 0 { write_i64(list + AL_FIRST, a) } else { write_i64(last + AT_NEXT, a) }
+    write_i64(list + AL_LAST, a)
+    return a
+}
+
+// Edge kerns across elements: where the words of two nodes in one font meet without
+// a space, the pair between them counts in the width of the first.
+@capabilities(ffi)
+fn ly_kern(list: i64, n: i64, font: i64, run: i64) {
+    let mut a = read_i64(list + AL_FIRST)
+    let mut left = 0
+    while a != 0 {
+        let kind = read_i64(a + AT_KIND)
+        if kind == 1 { left = a }
+        elif kind == 2 or read_i64(a + AT_W) != 0 { left = 0 }
+        a = read_i64(a + AT_NEXT)
+    }
+    if left == 0 or read_i64(left + AT_SPACE) != 0 or read_i64(left + AT_END) == 0 { return }
+    let other = read_i64(left + AT_NODE)
+    if other == n or ly_font(read_i64(other + N_STYLE)) != font { return }
+    let before = read_i64(left + AT_RUN)
+    let from = gt_at(before, read_i64(left + AT_END) - 1)
+    let size = gt_at(before, read_i64(left + AT_END)) - from
+    let more = gt_at(run, 1)
+    let pair = ly_tmp(size + more)
+    kryos_mem_copy(pair, read_i64(other + N_TEXT) + from, size)
+    kryos_mem_copy(pair + size, read_i64(n + N_TEXT), more)
+    let both = gt_run(font, pair, size + more)
+    let alone = gt_x(before, read_i64(left + AT_END)) - gt_x(before, read_i64(left + AT_END) - 1) + gt_x(run, 1)
+    write_i64(left + AT_W, read_i64(left + AT_W) + gt_x(both, gt_count(both)) - alone)
+}
+
+// The words of one text node.
+@capabilities(ffi)
+fn ly_words(list: i64, n: i64, s: i64) {
+    let p = read_i64(n + N_TEXT)
+    let size = read_i64(n + N_TEXT_N)
+    let font = ly_font(s)
+    let run = gt_run(font, p, size)
+    let count = gt_count(run)
+    let wrap = if read_i64(s + S_WHITE) == 0 { 1 } else { 0 }
+    if count > 0 and (gt_flag(run, 0) & 1) == 0 { ly_kern(list, n, font, run) }
+    let mut i = 0
+    while i < count {
+        if (gt_flag(run, i) & 1) != 0 {
+            // white space: one space, after whatever stands before it
+            let open = read_i64(list + AL_OPEN)
+            let mut e = i + 1
+            while e < count and (gt_flag(run, e) & 1) != 0 { e = e + 1 }
+            if open != 0 {
+                let mut before = open
+                if read_i64(open + AT_KIND) != 1 or read_i64(open + AT_NODE) != n {
+                    before = ly_atom(list, 1, n)
+                    write_i64(before + AT_RUN, run)
+                    write_i64(before + AT_FIRST, i)
+                    write_i64(before + AT_END, i)
+                }
+                write_i64(before + AT_SPACE, gt_x(run, i + 1) - gt_x(run, i))
+                write_i64(before + AT_WRAP, wrap)
+                if wrap == 1 { write_i64(before + AT_BREAK, 1) }
+                write_i64(list + AL_OPEN, 0)
+            }
+            i = e
+            continue
+        }
+        let mut e = i
+        while e < count {
+            let f = gt_flag(run, e)
+            if (f & 1) != 0 { break }
+            e = e + 1
+            if (f & 2) != 0 and wrap == 1 and not (e < count and (gt_flag(run, e) & 1) != 0) { break }
+        }
+        let a = ly_atom(list, 1, n)
+        write_i64(a + AT_RUN, run)
+        write_i64(a + AT_FIRST, i)
+        write_i64(a + AT_END, e)
+        write_i64(a + AT_W, gt_x(run, e) - gt_x(run, i))
+        write_i64(a + AT_WRAP, wrap)
+        if e < count and wrap == 1 and (gt_flag(run, e) & 1) == 0 { write_i64(a + AT_BREAK, 1) }
+        write_i64(list + AL_OPEN, a)
+        i = e
+    }
+}
+
+// A block inside an inline element (span.next): a line of its own, as wide as the
+// block around.
+@capabilities(ffi)
+fn ly_block_atom(list: i64, c: i64, cbw: i64, how: i64) {
+    let cs = read_i64(c + N_STYLE)
+    let margins = ly_side(cs, S_ML, cbw) + ly_side(cs, S_MR, cbw)
+    let mut a = read_i64(list + AL_FIRST)
+    while a != 0 {
+        if read_i64(a + AT_NEXT) == 0 { write_i64(a + AT_BREAK, 2) }
+        a = read_i64(a + AT_NEXT)
+    }
+    let block = ly_atom(list, 6, c)
+    if how == 0 { ly_box(c, ly_fit_block(c, cbw), -1, -1) }
+    write_i64(block + AT_W, if how == 0 { cbw * 16 } else { (ly_intr(c, how == 2) + margins) * 16 })
+    write_i64(block + AT_BREAK, 2)
+    write_i64(list + AL_OPEN, 0)
+}
+
+// Gathers the atoms of node c (words or an inline thing) into the list. cbw is the
+// width of the block; boxes are measured by `how`: 0 laid out, 1 smallest, 2 widest.
+@capabilities(ffi)
+fn ly_gather(list: i64, c: i64, s: i64, cbw: i64, how: i64) {
+    if read_i64(c) == 2 {
+        ly_words(list, c, s)
+        return
+    }
+    let cs = read_i64(c + N_STYLE)
+    let d = read_i64(cs + S_DISPLAY)
+    if d == D_NONE {
+        ly_hide(c)
+        return
+    }
+    if ly_out(cs) {
+        ly_atom(list, 5, c)
+        return
+    }
+    if d == D_INLINE and not ly_replaced(c) {
+        let open = ly_atom(list, 3, c)
+        write_i64(open + AT_W, (ly_side(cs, S_ML, cbw) + ly_side(cs, S_PL, cbw) + read_i64(cs + S_BL)) * 16)
+        let mut k = read_i64(c + N_FIRST)
+        while k != 0 {
+            ly_gather(list, k, cs, cbw, how)
+            k = read_i64(k + N_NEXT)
+        }
+        let close = ly_atom(list, 4, c)
+        write_i64(close + AT_W, (ly_side(cs, S_MR, cbw) + ly_side(cs, S_PR, cbw) + read_i64(cs + S_BR)) * 16)
+        return
+    }
+    if d != D_INLINE and d != D_INLINE_BLOCK and d != D_INLINE_FLEX {
+        ly_block_atom(list, c, cbw, how)
+        return
+    }
+    let a = ly_atom(list, 2, c)
+    let margins = ly_side(cs, S_ML, cbw) + ly_side(cs, S_MR, cbw)
+    let w = if how == 0 { ly_fit(c, cbw, cbw - margins) } else { ly_intr(c, how == 2) }
+    if how == 0 { ly_box(c, w, -1, -1) }
+    write_i64(a + AT_W, (w + margins) * 16)
+    let wrap = if read_i64(s + S_WHITE) == 0 { 1 } else { 0 }
+    write_i64(a + AT_WRAP, wrap)
+    write_i64(a + AT_BREAK, wrap)
+    // a line may also end before a box
+    let mut before = read_i64(list + AL_FIRST)
+    while before != a and read_i64(before + AT_NEXT) != a { before = read_i64(before + AT_NEXT) }
+    if before != a and wrap == 1 and read_i64(before + AT_KIND) != 3 and read_i64(before + AT_BREAK) == 0 { write_i64(before + AT_BREAK, 1) }
+    write_i64(list + AL_OPEN, a)
+}
+
+@capabilities(ffi)
+fn ly_atoms(first: i64, end: i64, s: i64, cbw: i64, how: i64) -> i64 {
+    let list = ly_tmp(24)
+    let mut c = first
+    while c != end {
+        ly_gather(list, c, s, cbw, how)
+        c = read_i64(c + N_NEXT)
+    }
+    return list
+}
+
+// The smallest and the widest a run of atoms can be, in 1/1024 px.
+@capabilities(ffi)
+fn ly_extent_of(list: i64, s: i64, want_max: bool) -> i64 {
+    let mut a = read_i64(list + AL_FIRST)
+    let mut word = 0
+    let mut line = 0
+    let mut best = 0
+    let mut space = 0
+    while a != 0 {
+        let kind = read_i64(a + AT_KIND)
+        if kind != 5 {
+            let w = read_i64(a + AT_W)
+            if want_max {
+                line = line + space + w
+                space = read_i64(a + AT_SPACE)
+                best = max(best, line)
+                if read_i64(a + AT_BREAK) == 2 {
+                    line = 0
+                    space = 0
+                }
+            } else {
+                let mut piece = w
+                if kind == 1 and read_i64(s + S_ANYWHERE) == 1 {
+                    let run = read_i64(a + AT_RUN)
+                    let mut i = read_i64(a + AT_FIRST)
+                    piece = 0
+                    while i < read_i64(a + AT_END) {
+                        best = max(best, word + gt_x(run, i + 1) - gt_x(run, i))
+                        word = 0
+                        i = i + 1
+                    }
+                }
+                word = word + piece
+                best = max(best, word)
+                if read_i64(a + AT_BREAK) != 0 { word = 0 }
+                elif read_i64(a + AT_SPACE) > 0 { word = word + read_i64(a + AT_SPACE) }
+            }
+        }
+        a = read_i64(a + AT_NEXT)
+    }
+    return best
+}
+
+// Cuts a text atom before the cluster where it gets wider than `room`; the rest
+// follows it. At least one cluster stays.
+@capabilities(ffi)
+fn ly_cut(a: i64, room: i64) {
+    let run = read_i64(a + AT_RUN)
+    let first = read_i64(a + AT_FIRST)
+    let end = read_i64(a + AT_END)
+    let x0 = gt_x(run, first)
+    let mut i = first + 1
+    while i < end and gt_x(run, i + 1) - x0 <= room + 16 { i = i + 1 }
+    if i >= end { return }
+    let rest = ly_tmp(AT_SIZE)
+    kryos_mem_copy(rest, a, AT_SIZE)
+    write_i64(rest + AT_FIRST, i)
+    write_i64(rest + AT_W, gt_x(run, end) - gt_x(run, i))
+    write_i64(a + AT_END, i)
+    write_i64(a + AT_W, gt_x(run, i) - x0)
+    write_i64(a + AT_SPACE, 0)
+    write_i64(a + AT_BREAK, 1)
+    write_i64(a + AT_NEXT, rest)
+}
+
+// Where the line that starts at `a` ends (the first atom of the next one), with
+// `room` to fill. `wide` gets the width of what is on it.
+@capabilities(ffi)
+fn ly_break(a: i64, s: i64, room: i64, wide: i64) -> i64 {
+    let mut at = a
+    // a line may be 1/64 px longer than its room, as in Chromium
+    let fits = room + 16
+    let mut used = 0
+    let mut space = 0
+    let mut any = false
+    while at != 0 {
+        // one word: up to a place where the line may end
+        let mut e = at
+        let mut w = 0
+        let mut gap = 0
+        loop {
+            w = w + gap + read_i64(e + AT_W)
+            gap = read_i64(e + AT_SPACE)
+            if read_i64(e + AT_BREAK) != 0 or read_i64(e + AT_NEXT) == 0 { break }
+            e = read_i64(e + AT_NEXT)
+        }
+        if any and used + space + w > fits { break }
+        if not any and w > fits and read_i64(s + S_ANYWHERE) == 1 and read_i64(s + S_WHITE) == 0 {
+            // too long for a line of its own: cut it where the line is full
+            let mut c = at
+            let mut have = 0
+            while c != 0 and have + read_i64(c + AT_W) <= fits {
+                have = have + read_i64(c + AT_W) + read_i64(c + AT_SPACE)
+                c = read_i64(c + AT_NEXT)
+            }
+            if c != 0 and read_i64(c + AT_KIND) == 1 {
+                ly_cut(c, room - have)
+                write_i64(wide, have + read_i64(c + AT_W))
+                return read_i64(c + AT_NEXT)
+            }
+        }
+        used = used + space + w
+        space = gap
+        if w > 0 or read_i64(e + AT_KIND) == 2 { any = true }
+        at = read_i64(e + AT_NEXT)
+        if read_i64(e + AT_BREAK) == 2 { break }
+    }
+    write_i64(wide, used)
+    return at
+}
+
+// How many lines the list takes in `room`. `last` gets the number of words (places
+// where a line could have ended) on the last one, and its width.
+@capabilities(ffi)
+fn ly_count_lines(list: i64, s: i64, room: i64, last: i64) -> i64 {
+    let wide = ly_tmp(8)
+    let mut a = read_i64(list + AL_FIRST)
+    let mut n = 0
+    while a != 0 {
+        let next = ly_break(a, s, room, wide)
+        let mut words = 1
+        while a != next {
+            if read_i64(a + AT_BREAK) == 1 and read_i64(a + AT_NEXT) != next { words = words + 1 }
+            a = read_i64(a + AT_NEXT)
+        }
+        write_i64(last, words)
+        write_i64(last + 8, read_i64(wide))
+        n = n + 1
+    }
+    return n
+}
+
+// The longest stretch without a place to break.
+@capabilities(ffi)
+fn ly_longest(list: i64) -> i64 {
+    let mut a = read_i64(list + AL_FIRST)
+    let mut word = 0
+    let mut most = 0
+    while a != 0 {
+        word = word + read_i64(a + AT_W)
+        most = max(most, word)
+        word = if read_i64(a + AT_BREAK) != 0 { 0 } else { word + read_i64(a + AT_SPACE) }
+        a = read_i64(a + AT_NEXT)
+    }
+    return most
+}
+
+// text-wrap: balance: the narrowest width that needs no more lines. Words that have
+// to be cut leave the lines as they are.
+@capabilities(ffi)
+fn ly_balance(list: i64, s: i64, room: i64) -> i64 {
+    let last = ly_tmp(16)
+    let lines = ly_count_lines(list, s, room, last)
+    let longest = ly_longest(list)
+    if lines < 2 or lines > 6 or longest > room { return room }
+    let mut lo = longest - 1
+    let mut hi = room
+    while hi - lo > 16 {
+        let mid = (lo + hi) / 2
+        if ly_count_lines(list, s, mid, last) > lines { lo = mid } else { hi = mid }
+    }
+    return hi
+}
+
+// text-wrap: pretty: no word alone on the last line, unless it fills a third of it. The
+// lines are made narrower until a second one has moved down, if that takes no line more.
+@capabilities(ffi)
+fn ly_pretty(list: i64, s: i64, room: i64) -> i64 {
+    let last = ly_tmp(16)
+    let lines = ly_count_lines(list, s, room, last)
+    let longest = ly_longest(list)
+    if lines < 2 or read_i64(last) != 1 or read_i64(last + 8) * 3 >= room or longest > room { return room }
+    let mut narrow = room - 1024
+    while narrow >= longest {
+        if ly_count_lines(list, s, narrow, last) > lines { break }
+        if read_i64(last) > 1 { return narrow }
+        narrow = narrow - 1024
+    }
+    return room
+}
+
+// --- lines -----------------------------------------------------------------------------------
+// What a line has collected about its height: above and below the baseline.
+let LH_ASC = 0
+let LH_DESC = 8
+let LH_TOP_H = 16        // the tallest box aligned to the top
+
+@capabilities(ffi)
+fn ly_tall(h: i64, asc: i64, desc: i64) {
+    write_i64(h + LH_ASC, max(read_i64(h + LH_ASC), asc))
+    write_i64(h + LH_DESC, max(read_i64(h + LH_DESC), desc))
+}
+
+// How far the baseline of a box on a line lies below the top of its margin box.
+@capabilities(ffi)
+fn ly_box_base(c: i64, cbw: i64) -> i64 {
+    let cs = read_i64(c + N_STYLE)
+    let l = c
+    let mt = ly_side(cs, S_MT, cbw)
+    let mb = ly_side(cs, S_MB, cbw)
+    let d = read_i64(cs + S_DISPLAY)
+    let t = read_i64(c + N_TAG)
+    let base = if t == d_id("input") or t == d_id("select") { read_i64(l + LY_BASE) }
+        elif ly_replaced(c) { -1 }
+        elif ly_clips(cs) and d != D_INLINE_FLEX and not ly_tag_is(c, "button") { -1 }
+        elif d == D_INLINE_FLEX { read_i64(l + LY_BASE) }
+        else { read_i64(l + LY_LAST) }
+    return if base < 0 { mt + read_i64(l + L_H) + mb } else { mt + base }
+}
+
+// Lays the atoms of one run out in lines: from (x0, y0) in the block n, `cw` wide.
+// Gives the height. first/last baselines are written to `bases` (-1: no line).
+@capabilities(ffi)
+fn ly_lines(n: i64, list: i64, x0: i64, y0: i64, cw: i64, bases: i64) -> i64 {
+    let s = read_i64(n + N_STYLE)
+    let font = ly_font(s)
+    let strut = ly_tmp(16)
+    ly_line_of(s, font, strut, strut + 8)
+    let mut room = cw * 16
+    if read_i64(s + S_WRAP) == 1 { room = ly_balance(list, s, room) }
+    elif read_i64(s + S_WRAP) == 2 { room = ly_pretty(list, s, room) }
+    let wide = ly_tmp(8)
+    let h = ly_tmp(24)
+    let mut a = read_i64(list + AL_FIRST)
+    let mut y = y0
+    write_i64(bases, -1)
+    write_i64(bases + 8, -1)
+    // inline elements that are still open where a line ends
+    let open = ly_tmp(8 * 32)
+    let mut depth = 0
+    while a != 0 {
+        let next = ly_break(a, s, room, wide)
+        // does anything on it show?
+        let mut c = a
+        let mut shows = false
+        while c != next {
+            let kind = read_i64(c + AT_KIND)
+            if kind == 2 or kind == 6 or (kind == 1 and read_i64(c + AT_END) > read_i64(c + AT_FIRST)) or ((kind == 3 or kind == 4) and read_i64(c + AT_W) != 0) { shows = true }
+            c = read_i64(c + AT_NEXT)
+        }
+        // how tall it is
+        write_i64(h + LH_ASC, read_i64(strut))
+        write_i64(h + LH_DESC, read_i64(strut + 8))
+        write_i64(h + LH_TOP_H, 0)
+        let mut i = 0
+        while i < depth {
+            ly_tall_of(h, read_i64(open + i * 8), font)
+            i = i + 1
+        }
+        c = a
+        while c != next {
+            let kind = read_i64(c + AT_KIND)
+            let node = read_i64(c + AT_NODE)
+            if kind == 3 { ly_tall_of(h, node, font) }
+            elif kind == 2 {
+                let cs = read_i64(node + N_STYLE)
+                let high = read_i64(node + L_H) + ly_side(cs, S_MT, cw) + ly_side(cs, S_MB, cw)
+                let va = read_i64(cs + S_VALIGN)
+                if va == 2 { write_i64(h + LH_TOP_H, max(read_i64(h + LH_TOP_H), high)) }
+                elif va == 1 {
+                    let mid = gt_mid(font)
+                    ly_tall(h, high / 2 + mid, high - high / 2 - mid)
+                } else {
+                    let base = ly_box_base(node, cw) + read_i64(cs + S_VSHIFT)
+                    ly_tall(h, base, high - base)
+                }
+            }
+            c = read_i64(c + AT_NEXT)
+        }
+        // a block is its line
+        if read_i64(a + AT_KIND) == 6 {
+            let node = read_i64(a + AT_NODE)
+            let cs = read_i64(node + N_STYLE)
+            let outer = read_i64(node + L_H) + ly_side(cs, S_MT, cw) + ly_side(cs, S_MB, cw)
+            let base = ly_box_base(node, cw)
+            write_i64(h + LH_ASC, base)
+            write_i64(h + LH_DESC, outer - base)
+            write_i64(h + LH_TOP_H, 0)
+        }
+        let asc = read_i64(h + LH_ASC)
+        let high = if shows { max(asc + read_i64(h + LH_DESC), read_i64(h + LH_TOP_H)) } else { 0 }
+        let base = y + asc
+        // across: where each thing stands
+        let width = (read_i64(wide) + 15) / 16
+        let left = cw - width
+        let align = read_i64(s + S_ALIGN)
+        let shift = if left <= 0 { 0 } elif align == 1 { left / 2 } elif align == 2 { left } else { 0 }
+        // an ellipsis takes its room from the end of what is too long
+        let mut limit = -1
+        let mut dots = 0
+        if read_i64(s + S_ELLIPSIS) == 1 and ly_clips(s) and read_i64(wide) > cw * 16 {
+            dots = gt_x(gt_run(font, str_to_ptr("…"), 3), 1)
+            limit = cw * 16 - dots
+        }
+        let mut x = (x0 + shift) * 16
+        c = a
+        let mut piece = 0
+        while c != next {
+            let kind = read_i64(c + AT_KIND)
+            let node = read_i64(c + AT_NODE)
+            write_i64(c + AT_X, x / 16)
+            if kind == 1 {
+                let run = read_i64(c + AT_RUN)
+                let first = read_i64(c + AT_FIRST)
+                let end = read_i64(c + AT_END)
+                // the space behind it is on the line when more follows
+                let space = if read_i64(c + AT_NEXT) != next { read_i64(c + AT_SPACE) } else { 0 }
+                if end > first or space > 0 {
+                    if piece == 0 or read_i64(piece + LN_NODE) != node {
+                        piece = ly_piece(n, node, gt_at(run, first), 0, x / 16, base, y, high)
+                        write_i64(piece + LN_FONT, ly_font(read_i64(read_i64(node + N_PARENT) + N_STYLE)))
+                        write_i64(piece + LN_REACH, x0 + shift + width)
+                    }
+                    if limit >= 0 and x - x0 * 16 + read_i64(c + AT_W) + space > limit {
+                        // as many letters as there is room for, then the dots
+                        let mut k = first
+                        while k < end and x - x0 * 16 + gt_x(run, k + 1) - gt_x(run, first) <= limit { k = k + 1 }
+                        write_i64(piece + LN_TO, gt_at(run, k))
+                        write_i64(piece + LN_DOTS, 1)
+                        x = x + gt_x(run, k) - gt_x(run, first)
+                        write_i64(piece + LN_W, (x - read_i64(piece + LN_X) * 16 + 15) / 16)
+                        break
+                    }
+                    x = x + read_i64(c + AT_W) + space
+                    write_i64(piece + LN_TO, gt_at(run, if space > 0 { end + 1 } else { end }))
+                    write_i64(piece + LN_W, (x - read_i64(piece + LN_X) * 16 + 15) / 16)
+                }
+            } else {
+                if kind == 6 {
+                    ly_put_box(node, c, x0, y, base, high, font, cw)
+                    x = x + read_i64(c + AT_W)
+                }
+                elif kind == 2 {
+                    ly_put_box(node, c, x / 16, y, base, high, font, cw)
+                    let on_line = ly_piece(n, node, 0, 0, x / 16, base, y, high)
+                    write_i64(on_line + LN_W, (read_i64(c + AT_W) + 15) / 16)
+                    write_i64(on_line + LN_FONT, font)
+                    x = x + read_i64(c + AT_W)
+                    if read_i64(c + AT_NEXT) != next { x = x + read_i64(c + AT_SPACE) }
+                }
+                elif kind == 5 {
+                    write_i64(node + LY_SX, x / 16)
+                    write_i64(node + LY_SY, y)
+                }
+                else {
+                    if kind == 3 {
+                        ly_inline_start(node, (x + ly_side(read_i64(node + N_STYLE), S_ML, cw) * 16) / 16, base)
+                        x = x + read_i64(c + AT_W)
+                        if depth < 32 {
+                            write_i64(open + depth * 8, node)
+                            depth = depth + 1
+                        }
+                    } else {
+                        x = x + read_i64(c + AT_W)
+                        ly_inline_end(node, (x - ly_side(read_i64(node + N_STYLE), S_MR, cw) * 16 + 15) / 16)
+                        if depth > 0 { depth = depth - 1 }
+                    }
+                    piece = 0
+                }
+            }
+            c = read_i64(c + AT_NEXT)
+        }
+        // what goes on to the next line ends its box here
+        i = 0
+        while i < depth {
+            ly_inline_end(read_i64(open + i * 8), (x + 15) / 16)
+            i = i + 1
+        }
+        if shows {
+            if read_i64(bases) < 0 { write_i64(bases, base) }
+            write_i64(bases + 8, base)
+            y = y + high
+        }
+        a = next
+    }
+    return y - y0
+}
+
+// An inline element's own line height counts in the line it is on.
+@capabilities(ffi)
+fn ly_tall_of(h: i64, node: i64, parent_font: i64) {
+    let s = read_i64(node + N_STYLE)
+    let font = ly_font(s)
+    let both = ly_tmp(16)
+    ly_line_of(s, font, both, both + 8)
+    ly_tall(h, read_i64(both), read_i64(both + 8))
+}
+
+@capabilities(ffi)
+fn ly_piece(n: i64, node: i64, from: i64, to: i64, x: i64, y: i64, top: i64, high: i64) -> i64 {
+    let p = ar_take(read_i64(LY + LY_ROOM), LN_SIZE)
+    write_i64(p + LN_NODE, node)
+    write_i64(p + LN_FROM, from)
+    write_i64(p + LN_TO, to)
+    write_i64(p + LN_X, x)
+    write_i64(p + LN_Y, y)
+    write_i64(p + LN_TOP, top)
+    write_i64(p + LN_H, high)
+    let slot = n + L_LINES
+    let mut last = read_i64(slot)
+    if last == 0 { write_i64(slot, p) }
+    else {
+        while read_i64(last) != 0 { last = read_i64(last) }
+        write_i64(last, p)
+    }
+    return p
+}
+
+// A box on a line: its place in the block (made the parent's when all is done).
+@capabilities(ffi)
+fn ly_put_box(node: i64, atom: i64, x: i64, top: i64, base: i64, high: i64, font: i64, cw: i64) {
+    let cs = read_i64(node + N_STYLE)
+    let l = node
+    let mt = ly_side(cs, S_MT, cw)
+    let outer = read_i64(l + L_H) + mt + ly_side(cs, S_MB, cw)
+    let va = read_i64(cs + S_VALIGN)
+    let y = if va == 2 { top + mt }
+        elif va == 1 { base - gt_mid(font) - outer / 2 + mt }
+        else { base - ly_box_base(node, cw) - read_i64(cs + S_VSHIFT) + mt }
+    write_i64(l + L_X, x + ly_side(cs, S_ML, cw))
+    write_i64(l + L_Y, y)
+}
+
+// The box of an inline element reaches from its start to its end, as high as its
+// font (and its padding), on every line it is on.
+@capabilities(ffi)
+fn ly_inline_start(node: i64, x: i64, base: i64) {
+    let s = read_i64(node + N_STYLE)
+    let l = node
+    let font = ly_font(s)
+    let top = base - gt_up(font) - ly_side(s, S_PT, 0) - read_i64(s + S_BT)
+    write_i64(l + L_X, x)
+    write_i64(l + L_Y, top)
+    write_i64(l + L_H, gt_up(font) + gt_down(font) + ly_around_y(s, 0))
+    write_i64(l + L_W, -1)
+    write_i64(l + L_SKIP, 0)
+    write_i64(l + L_LINES, 0)
+}
+
+// The box of an inline element is that of its first line's part.
+@capabilities(ffi)
+fn ly_inline_end(node: i64, x: i64) {
+    if read_i64(node + L_W) < 0 { write_i64(node + L_W, x - read_i64(node + L_X)) }
+}
+
+// Boxes placed on lines have places in the block; give those inside inline elements
+// places in their parent instead.
+@capabilities(ffi)
+fn ly_to_parent(n: i64, x: i64, y: i64) {
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) {
+            let cs = read_i64(c + N_STYLE)
+            if not ly_out(cs) {
+                let l = c
+                let cx = read_i64(l + L_X)
+                let cy = read_i64(l + L_Y)
+                if read_i64(cs + S_DISPLAY) == D_INLINE and not ly_replaced(c) { ly_to_parent(c, cx, cy) }
+                write_i64(l + L_X, cx - x)
+                write_i64(l + L_Y, cy - y)
+            }
+        }
+        c = read_i64(c + N_NEXT)
+    }
+}
+
+// One run of inline things, from `first` up to `end`, as lines in the block n.
+@capabilities(ffi)
+fn ly_run(n: i64, first: i64, end: i64, x: i64, y: i64, cw: i64, bases: i64) -> i64 {
+    let list = ly_atoms(first, end, read_i64(n + N_STYLE), cw, 0)
+    let h = ly_lines(n, list, x, y, cw, bases)
+    let mut c = first
+    while c != end {
+        if read_i64(c) == 1 and ly_shown(c) {
+            let cs = read_i64(c + N_STYLE)
+            if read_i64(cs + S_DISPLAY) == D_INLINE and not ly_replaced(c) and not ly_out(cs) {
+                let l = c
+                ly_to_parent(c, read_i64(l + L_X), read_i64(l + L_Y))
+            }
+        }
+        c = read_i64(c + N_NEXT)
+    }
+    return h
+}
+
+// --- widths -------------------------------------------------------------------------------------
+// The width of a box that is as wide as it says, or else as wide as its content
+// wants within `room` (all border box). cbw: the width percentages count from.
+@capabilities(ffi)
+fn ly_fit(n: i64, cbw: i64, room: i64) -> i64 {
+    let s = read_i64(n + N_STYLE)
+    let v = read_i64(s + S_WIDTH)
+    let mut w = 0
+    if v == L_MAX { w = ly_intr(n, true) }
+    elif v == L_AUTO or (v >= L_EXPR and cbw < 0) {
+        if ly_replaced(n) { w = ly_intr(n, true) }
+        else { w = max(ly_intr(n, false), min(ly_intr(n, true), room)) }
+    }
+    else { w = ln(v, cbw) }
+    return ly_limit_w(n, w, cbw)
+}
+
+// min-width and max-width.
+@capabilities(ffi)
+fn ly_limit_w(n: i64, w: i64, cbw: i64) -> i64 {
+    let s = read_i64(n + N_STYLE)
+    let hi = ly_given(s, S_MAX_W, cbw)
+    let lo = if read_i64(s + S_MIN_W) == L_MAX { ly_intr(n, true) } else { ly_given(s, S_MIN_W, cbw) }
+    let least = ly_around_x(s, max(cbw, 0))
+    return max(ly_clamp(w, max(lo, 0), hi), least)
+}
+
+// The smallest (or widest) border box width the content of n asks for.
+@capabilities(ffi)
+fn ly_intr(n: i64, want_max: bool) -> i64 {
+    let l = n
+    let now = read_i64(LY + LY_NOW)
+    let s = read_i64(n + N_STYLE)
+    if read_i64(l + LY_SEEN) != now or read_i64(l + LY_SEEN_OF) != s {
+        write_i64(l + LY_SEEN, now)
+        write_i64(l + LY_SEEN_OF, s)
+        write_i64(l + LY_MIN, 0)
+        write_i64(l + LY_MAX, 0)
+    }
+    let slot = l + (if want_max { LY_MAX } else { LY_MIN })
+    if read_i64(slot) != 0 { return read_i64(slot) - 1 }
+    let around = ly_around_x(s, 0)
+    let given = read_i64(s + S_WIDTH)
+    let mut w = 0
+    if given < L_EXPR { w = max(given, around) }
+    elif read_i64(s + S_CONTAINER) == 1 { w = around }
+    else { w = ly_content_width(n, s, want_max) + around }
+    let hi = ly_given(s, S_MAX_W, -1)
+    let lo = ly_given(s, S_MIN_W, -1)
+    w = ly_clamp(w, max(lo, 0), hi)
+    write_i64(slot, w + 1)
+    return w
+}
+
+@capabilities(ffi)
+fn ly_content_width(n: i64, s: i64, want_max: bool) -> i64 {
+    let t = read_i64(n + N_TAG)
+    if t == d_id("svg") { return ly_attr_px(n, "width", 300) }
+    if t == d_id("input") {
+        // Chromium's text field, twenty letters wide: 178 px at the 13 px of this font
+        return read_i64(s + S_SIZE) * 178 / 13
+    }
+    if t == d_id("select") {
+        let font = ly_font(s)
+        let mut most = 0
+        let mut c = read_i64(n + N_FIRST)
+        while c != 0 {
+            if read_i64(c) == 1 and read_i64(c + N_FIRST) != 0 {
+                let words = read_i64(c + N_FIRST)
+                most = max(most, gt_wide(gt_run(font, read_i64(words + N_TEXT), read_i64(words + N_TEXT_N))))
+            }
+            c = read_i64(c + N_NEXT)
+        }
+        // whole px, and room for the arrow
+        return (most + 63) / 64 * 64 + 20 * 64
+    }
+    if t == d_id("progress") { return read_i64(s + S_SIZE) * 10 }
+    let d = read_i64(s + S_DISPLAY)
+    if d == D_FLEX or d == D_INLINE_FLEX { return ly_flex_width(n, s, want_max) }
+    if d == D_GRID { return ly_grid_width(n, s, want_max) }
+    if d == D_TABLE { return ly_table_width(n, want_max) }
+    // blocks: the widest child, or the widest run of words
+    let mut most = 0
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if ly_is_block(c) {
+            let cs = read_i64(c + N_STYLE)
+            most = max(most, ly_intr(c, want_max) + ly_side(cs, S_ML, 0) + ly_side(cs, S_MR, 0))
+            c = read_i64(c + N_NEXT)
+        }
+        elif read_i64(c) == 1 and (not ly_shown(c) or ly_out(read_i64(c + N_STYLE))) { c = read_i64(c + N_NEXT) }
+        else {
+            let end = ly_run_end(c)
+            let list = ly_atoms(c, end, s, 0, if want_max { 2 } else { 1 })
+            most = max(most, (ly_extent_of(list, s, want_max) + 15) / 16)
+            c = end
+        }
+    }
+    return most
+}
+
+@capabilities(ffi)
+fn ly_attr_px(n: i64, name: str, other: i64) -> i64 {
+    let a = d_attr_find(n, d_id(name))
+    if a == 0 { return other * 64 }
+    let p = read_i64(a + 16)
+    let size = read_i64(a + 24)
+    let mut v = 0
+    let mut i = 0
+    while i < size and ptr_byte_at(p, i) >= 48 and ptr_byte_at(p, i) <= 57 {
+        v = v * 10 + ptr_byte_at(p, i) - 48
+        i = i + 1
+    }
+    return v * 64
+}
+
+// A child that is a box of its own in a block (not part of a line).
+@capabilities(ffi)
+fn ly_is_block(c: i64) -> bool {
+    if read_i64(c) != 1 { return false }
+    let cs = read_i64(c + N_STYLE)
+    if ly_out(cs) { return false }
+    let d = read_i64(cs + S_DISPLAY)
+    return d == D_BLOCK or d == D_FLEX or d == D_GRID or d == D_TABLE or d == D_ITEM or d == D_CAPTION
+}
+
+// Where the run of inline things that starts at c ends.
+@capabilities(ffi)
+fn ly_run_end(c: i64) -> i64 {
+    let mut at = c
+    while at != 0 and not ly_is_block(at) { at = read_i64(at + N_NEXT) }
+    return at
+}
+
+// --- a box ----------------------------------------------------------------------------------------
+// Lays n out `w` wide (border box). `force` is the height it is to have (-1: its
+// own), `cbh` the height inside the box around it (-1: not known). Gives its height.
+@capabilities(ffi)
+fn ly_box(n: i64, w: i64, force: i64, around_h: i64) -> i64 {
+    let k = LY
+    let l = n
+    let s = read_i64(n + N_STYLE)
+    let cbh = ly_counts_from(s, around_h)
+    let now = read_i64(k + LY_NOW)
+    let key = w * 4294967296 + force + 1
+    if read_i64(l + LY_STAMP) == now and read_i64(l + LY_OF) == s and read_i64(l + LY_KEY) / 4294967296 == w {
+        let was = read_i64(l + LY_KEY) % 4294967296 - 1
+        let high = read_i64(l + L_H)
+        // an imposed height that is the box's own changes nothing
+        if was == force and (force >= 0 or read_i64(l + LY_CBH) == cbh) { return high }
+        if was < 0 and force == high { return high }
+        if force < 0 and ly_kept(n, s, w, cbh) and read_i64(read_i64(l + LY_MEMO) + ME_H) == high { return high }
+    }
+    write_i64(l + LY_STAMP, now)
+    write_i64(l + LY_OF, s)
+    write_i64(l + LY_KEY, key)
+    write_i64(l + LY_CBH, cbh)
+    write_i64(l + L_W, w)
+    write_i64(l + L_SKIP, 0)
+
+    let bt = read_i64(s + S_BT)
+    let br = read_i64(s + S_BR)
+    let bb = read_i64(s + S_BB)
+    let bl = read_i64(s + S_BL)
+    let pt = ly_side(s, S_PT, w)
+    let pr = ly_side(s, S_PR, w)
+    let pb = ly_side(s, S_PB, w)
+    let pl = ly_side(s, S_PL, w)
+    let around = pt + pb + bt + bb
+    let cr = if force >= 0 { -1 } else { cbh }
+    // the height it has to have, the least and the most
+    let mut fixed = force
+    if fixed < 0 {
+        let h = ly_given(s, S_HEIGHT, cr)
+        if h >= 0 { fixed = max(h, around) }
+    }
+    let mut lo = 0
+    let mut hi = -1
+    if force < 0 {
+        lo = max(ly_given(s, S_MIN_H, cbh), 0)
+        hi = ly_given(s, S_MAX_H, cbh)
+        if fixed >= 0 { fixed = max(ly_clamp(fixed, lo, hi), around) }
+    }
+
+    let oy = read_i64(s + S_OVER_Y)
+    let mut bar = if oy == 2 and read_i64(s + S_GUTTER) == 1 { 640 } else { 0 }
+    let mut high = ly_inside(n, s, w - bl - br - pl - pr - bar, fixed, lo, hi, around, pt, pl)
+    if oy == 2 and bar == 0 {
+        // a scrollbar comes only when the content does not fit
+        let room = if fixed >= 0 { fixed } elif hi >= 0 { hi } else { -1 }
+        // (in whole px, as Chromium decides it)
+        if room >= 0 and (high + around + 32) / 64 > (room + 32) / 64 {
+            bar = read_i64(k + LY_BAR)
+            high = ly_inside(n, s, w - bl - br - pl - pr - bar, fixed, lo, hi, around, pt, pl)
+        }
+    }
+    let total = if fixed >= 0 { fixed } else { max(ly_clamp(high + around, lo, hi), around) }
+    write_i64(l + L_H, total)
+    // of a field the inside is what its text may use
+    let field = ly_tag_is(n, "input") or ly_tag_is(n, "select")
+    write_i64(l + L_CX, if field { bl + pl } else { bl })
+    write_i64(l + L_CY, if field { bt + pt } else { bt })
+    write_i64(l + L_CW, w - bl - br - bar - (if field { pl + pr } else { 0 }))
+    write_i64(l + L_CH, total - bt - bb - (if field { pt + pb } else { 0 }))
+    write_i64(l + L_SH, high + pt + pb)
+    if read_i64(s + S_CLIPPED) == 1 { write_i64(l + L_SKIP, 1) }
+    if force < 0 {
+        let me = ly_tmp(ME_SIZE)
+        write_i64(me + ME_NODE, n)
+        write_i64(me + ME_STAMP, now)
+        write_i64(me + ME_OF, s)
+        write_i64(me + ME_W, w)
+        write_i64(me + ME_CBH, cbh)
+        write_i64(me + ME_H, total)
+        write_i64(me + ME_BASE, read_i64(l + LY_BASE))
+        write_i64(me + ME_CONTENT, high + pt + pb + bt + bb)
+        write_i64(l + LY_MEMO, me)
+    }
+    return total
+}
+
+// The height around a box, where one of its own heights is a percentage of it.
+@capabilities(ffi)
+fn ly_counts_from(s: i64, cbh: i64) -> i64 {
+    return if lk_expr(read_i64(s + S_HEIGHT)) or lk_expr(read_i64(s + S_MIN_H)) or lk_expr(read_i64(s + S_MAX_H)) { cbh } else { -1 }
+}
+
+@capabilities(ffi)
+fn ly_kept(n: i64, s: i64, w: i64, cbh: i64) -> bool {
+    let me = read_i64(n + LY_MEMO)
+    return me != 0 and read_i64(me + ME_NODE) == n and read_i64(me + ME_STAMP) == read_i64(LY + LY_NOW) and read_i64(me + ME_OF) == s and read_i64(me + ME_W) == w and read_i64(me + ME_CBH) == cbh
+}
+
+// The same, without laying n out again where that is known. Only for a box that is
+// given a height afterwards: what is in it may stand as another height left it.
+@capabilities(ffi)
+fn ly_measure(n: i64, w: i64, around_h: i64) -> i64 {
+    let s = read_i64(n + N_STYLE)
+    let cbh = ly_counts_from(s, around_h)
+    if not ly_kept(n, s, w, cbh) {
+        // laid out with a height of its own, whatever stood there
+        write_i64(n + LY_STAMP, 0)
+        ly_box(n, w, -1, cbh)
+    }
+    return read_i64(n + LY_MEMO)
+}
+
+// The content of n, `cw` wide. Writes the baselines, gives the height it takes.
+@capabilities(ffi)
+fn ly_inside(n: i64, s: i64, cw: i64, fixed: i64, lo: i64, hi: i64, around: i64, top: i64, left: i64) -> i64 {
+    let l = n
+    write_i64(l + L_LINES, 0)
+    write_i64(l + LY_BASE, -1)
+    write_i64(l + LY_LAST, -1)
+    write_i64(l + LY_TOP_P, 0)
+    write_i64(l + LY_TOP_N, 0)
+    write_i64(l + LY_BOT_P, 0)
+    write_i64(l + LY_BOT_N, 0)
+    write_i64(l + LY_THROUGH, 0)
+    let cx = left + read_i64(s + S_BL)
+    let cy = top + read_i64(s + S_BT)
+    let inner = if fixed >= 0 { max(fixed - around, 0) } else { -1 }
+    let least = max(lo - around, 0)
+    let most = if hi >= 0 { max(hi - around, 0) } else { -1 }
+    if read_i64(s + S_CONTAINER) == 1 { lk_container(n, cw) }
+
+    let t = read_i64(n + N_TAG)
+    // what is inside a drawing is the painter's
+    if t == d_id("svg") { return ly_attr_px(n, "height", 150) }
+    if t == d_id("input") or t == d_id("select") or t == d_id("progress") {
+        // one line of text in the middle; the painter writes it
+        let font = ly_font(s)
+        let line = gt_up(font) + gt_down(font)
+        let h = if inner >= 0 { inner } else { line }
+        write_i64(l + LY_BASE, cy + (h - line) / 2 + gt_up(font))
+        write_i64(l + LY_LAST, cy + (h - line) / 2 + gt_up(font))
+        let mut c = read_i64(n + N_FIRST)
+        while c != 0 {
+            if read_i64(c) == 1 { ly_hide(c) }
+            c = read_i64(c + N_NEXT)
+        }
+        return if t == d_id("progress") { read_i64(s + S_SIZE) } else { line }
+    }
+    let d = read_i64(s + S_DISPLAY)
+    if d == D_FLEX or d == D_INLINE_FLEX { return ly_flex(n, s, cx, cy, cw, inner, least, most) }
+    if d == D_GRID { return ly_grid(n, s, cx, cy, cw, inner, least, most) }
+    if d == D_TABLE { return ly_table(n, s, cx, cy, cw, inner) }
+    if read_i64(s + S_COLUMN_W) < L_EXPR { return ly_columns(n, s, cx, cy, cw) }
+    let height = ly_blocks(n, s, cx, cy, cw, inner)
+    // a button holds its content in the middle
+    if t == d_id("button") {
+        let h = if inner >= 0 { inner } else { ly_clamp(height, least, most) }
+        let shift = (h - height) / 2
+        if shift != 0 { ly_move_all(n, shift) }
+    }
+    return height
+}
+
+// Moves all the content of n down.
+@capabilities(ffi)
+fn ly_move_all(n: i64, by: i64) {
+    let l = n
+    let mut p = read_i64(l + L_LINES)
+    while p != 0 {
+        write_i64(p + LN_Y, read_i64(p + LN_Y) + by)
+        write_i64(p + LN_TOP, read_i64(p + LN_TOP) + by)
+        p = read_i64(p)
+    }
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) {
+            let cl = c
+            if ly_out(read_i64(c + N_STYLE)) { write_i64(cl + LY_SY, read_i64(cl + LY_SY) + by) }
+            else { write_i64(cl + L_Y, read_i64(cl + L_Y) + by) }
+        }
+        c = read_i64(c + N_NEXT)
+    }
+    if read_i64(l + LY_BASE) >= 0 {
+        write_i64(l + LY_BASE, read_i64(l + LY_BASE) + by)
+        write_i64(l + LY_LAST, read_i64(l + LY_LAST) + by)
+    }
+}
+
+// --- blocks ------------------------------------------------------------------------------------
+// Does the margin of a child pass through the edge of this box?
+@capabilities(ffi)
+fn ly_open(n: i64, s: i64) -> bool {
+    let d = read_i64(s + S_DISPLAY)
+    if (d != D_BLOCK and d != D_ITEM) or ly_clips(s) or ly_out(s) or ly_tag_is(n, "button") { return false }
+    let p = read_i64(n + N_PARENT)
+    if p == 0 { return false }
+    let pd = read_i64(read_i64(p + N_STYLE) + S_DISPLAY)
+    return pd != D_FLEX and pd != D_INLINE_FLEX and pd != D_GRID
+}
+
+// The children of a block, one under the other. cx, cy: where its content starts.
+@capabilities(ffi)
+fn ly_blocks(n: i64, s: i64, cx: i64, cy: i64, cw: i64, inner: i64) -> i64 {
+    let l = n
+    let open_top = ly_open(n, s) and read_i64(s + S_BT) == 0 and ly_side(s, S_PT, cw) == 0
+    let open_bottom = ly_open(n, s) and read_i64(s + S_BB) == 0 and ly_side(s, S_PB, cw) == 0 and read_i64(s + S_HEIGHT) == L_AUTO
+    let bases = ly_tmp(16)
+    let mut y = 0
+    let mut pos = 0
+    let mut neg = 0
+    let mut at_top = true
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if ly_is_block(c) {
+            let cs = read_i64(c + N_STYLE)
+            let ml = read_i64(cs + S_ML)
+            let mr = read_i64(cs + S_MR)
+            let used = ly_side(cs, S_ML, cw) + ly_side(cs, S_MR, cw)
+            let mut w = 0
+            if read_i64(cs + S_WIDTH) != L_AUTO or read_i64(cs + S_DISPLAY) == D_TABLE or ly_replaced(c) { w = ly_fit(c, cw, cw - used) }
+            else { w = ly_limit_w(c, cw - used, cw) }
+            let high = ly_box(c, w, -1, inner)
+            let left = max(cw - w - used, 0)
+            let x = if ml == L_AUTO and mr == L_AUTO { left / 2 }
+                elif ml == L_AUTO { left }
+                else { ly_side(cs, S_ML, cw) }
+            let cl = c
+            let mt = ly_side(cs, S_MT, cw)
+            let mb = ly_side(cs, S_MB, cw)
+            let tp = max(max(mt, 0), read_i64(cl + LY_TOP_P))
+            let tn = min(min(mt, 0), read_i64(cl + LY_TOP_N))
+            let bp = max(max(mb, 0), read_i64(cl + LY_BOT_P))
+            let bn = min(min(mb, 0), read_i64(cl + LY_BOT_N))
+            write_i64(cl + L_X, cx + x)
+            if read_i64(cl + LY_THROUGH) == 1 {
+                pos = max(pos, max(tp, bp))
+                neg = min(neg, min(tn, bn))
+                write_i64(cl + L_Y, cy + y + (if at_top and open_top { 0 } else { pos + neg }))
+            } else {
+                pos = max(pos, tp)
+                neg = min(neg, tn)
+                if at_top and open_top {
+                    write_i64(l + LY_TOP_P, pos)
+                    write_i64(l + LY_TOP_N, neg)
+                }
+                else { y = y + pos + neg }
+                write_i64(cl + L_Y, cy + y)
+                if read_i64(l + LY_BASE) < 0 and read_i64(cl + LY_BASE) >= 0 { write_i64(l + LY_BASE, cy + y + read_i64(cl + LY_BASE)) }
+                if read_i64(cl + LY_LAST) >= 0 { write_i64(l + LY_LAST, cy + y + read_i64(cl + LY_LAST)) }
+                y = y + high
+                pos = bp
+                neg = bn
+                at_top = false
+            }
+            c = read_i64(c + N_NEXT)
+        }
+        elif read_i64(c) == 1 and not ly_shown(c) {
+            ly_hide(c)
+            c = read_i64(c + N_NEXT)
+        }
+        elif read_i64(c) == 1 and ly_out(read_i64(c + N_STYLE)) {
+            write_i64(c + LY_SX, cx)
+            write_i64(c + LY_SY, cy + y + pos + neg)
+            c = read_i64(c + N_NEXT)
+        }
+        else {
+            let end = ly_run_end(c)
+            // nothing but white space between blocks is nothing
+            let mut b = c
+            while b != end and read_i64(b) == 2 and ly_blank(b) { b = read_i64(b + N_NEXT) }
+            if b != end {
+                let high = ly_run(n, c, end, cx, cy + y + pos + neg, cw, bases)
+                if read_i64(bases) >= 0 {
+                    y = y + pos + neg + high
+                    pos = 0
+                    neg = 0
+                    at_top = false
+                    if read_i64(l + LY_BASE) < 0 { write_i64(l + LY_BASE, read_i64(bases)) }
+                    write_i64(l + LY_LAST, read_i64(bases + 8))
+                }
+            }
+            c = end
+        }
+    }
+    if at_top and open_top and open_bottom and y == 0 and ly_given(s, S_MIN_H, -1) <= 0 {
+        write_i64(l + LY_THROUGH, 1)
+        write_i64(l + LY_TOP_P, pos)
+        write_i64(l + LY_TOP_N, neg)
+        return 0
+    }
+    if open_bottom {
+        write_i64(l + LY_BOT_P, pos)
+        write_i64(l + LY_BOT_N, neg)
+        return y
+    }
+    return y + pos + neg
+}
+
+// columns: 190px: read down, then across. The boxes are as low as they can be while
+// they still fit in the columns there are.
+@capabilities(ffi)
+fn ly_columns(n: i64, s: i64, cx: i64, cy: i64, cw: i64) -> i64 {
+    let gap = if read_i64(s + S_GAP_X) == L_NORMAL { read_i64(s + S_SIZE) } else { read_i64(s + S_GAP_X) }
+    let count = max(1, (cw + gap) / (read_i64(s + S_COLUMN_W) + gap))
+    let w = (cw - (count - 1) * gap) / count
+    let mut total = 0
+    let mut tallest = 0
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) {
+            let cs = read_i64(c + N_STYLE)
+            let high = ly_box(c, ly_fit_block(c, w), -1, -1) + ly_side(cs, S_MT, w) + ly_side(cs, S_MB, w)
+            total = total + high
+            tallest = max(tallest, high)
+        }
+        elif read_i64(c) == 1 { ly_hide(c) }
+        c = read_i64(c + N_NEXT)
+    }
+    let mut limit = max(tallest, (total + count - 1) / count)
+    loop {
+        // how many columns does this height take, and how much was missing?
+        let mut used = 1
+        let mut y = 0
+        let mut over = 1000000000
+        c = read_i64(n + N_FIRST)
+        while c != 0 {
+            if read_i64(c) == 1 and ly_shown(c) {
+                let cs = read_i64(c + N_STYLE)
+                let high = read_i64(c + L_H) + ly_side(cs, S_MT, w) + ly_side(cs, S_MB, w)
+                if y + high > limit and y > 0 {
+                    over = min(over, y + high - limit)
+                    used = used + 1
+                    y = 0
+                }
+                y = y + high
+            }
+            c = read_i64(c + N_NEXT)
+        }
+        if used <= count or over == 1000000000 { break }
+        limit = limit + over
+    }
+    let mut column = 0
+    let mut y = 0
+    let mut most = 0
+    c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) {
+            let cs = read_i64(c + N_STYLE)
+            let cl = c
+            let high = read_i64(cl + L_H) + ly_side(cs, S_MT, w) + ly_side(cs, S_MB, w)
+            if y + high > limit and y > 0 {
+                column = column + 1
+                y = 0
+            }
+            write_i64(cl + L_X, cx + column * (w + gap) + ly_side(cs, S_ML, w))
+            write_i64(cl + L_Y, cy + y + ly_side(cs, S_MT, w))
+            y = y + high
+            most = max(most, y)
+        }
+        c = read_i64(c + N_NEXT)
+    }
+    return most
+}
+
+// The width of a box that fills `room` unless it says otherwise.
+@capabilities(ffi)
+fn ly_fit_block(n: i64, room: i64) -> i64 {
+    let s = read_i64(n + N_STYLE)
+    let used = ly_side(s, S_ML, room) + ly_side(s, S_MR, room)
+    if read_i64(s + S_WIDTH) != L_AUTO { return ly_fit(n, room, room - used) }
+    return ly_limit_w(n, room - used, room)
+}
+
+// --- flex --------------------------------------------------------------------------------------
+// An item: an element, or a stretch of words (node 0: from `first` up to `end`).
+let FI_NODE = 0
+let FI_FIRST = 8
+let FI_END = 16
+let FI_BASE = 24         // flex base size, border box, along the main axis
+let FI_MAIN = 32
+let FI_LO = 40
+let FI_HI = 48           // -1: none
+let FI_GROW = 56
+let FI_SHRINK = 64
+let FI_FROZEN = 72
+let FI_M1 = 80           // margins: main start, main end, cross start, cross end
+let FI_M2 = 88
+let FI_C1 = 96
+let FI_C2 = 104
+let FI_AUTO = 112        // bits: which of these four are auto
+let FI_CROSS = 120       // cross size
+let FI_ALIGN = 128
+let FI_POS = 136         // along the main axis
+let FI_UP = 144          // baseline from the top of the margin box
+let FI_PAD = 152         // padding and border along the main axis
+let FI_SIZE = 160
+
+// The items of a flex container: the list (count, then the records).
+@capabilities(ffi)
+fn ly_items(n: i64, column: bool, cw: i64) -> i64 {
+    let s = read_i64(n + N_STYLE)
+    let mut count = 0
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        count = count + 1
+        c = read_i64(c + N_NEXT)
+    }
+    let list = ly_tmp(8 + count * 8)
+    let align = read_i64(s + S_ALIGN_ITEMS)
+    let mut k = 0
+    c = read_i64(n + N_FIRST)
+    while c != 0 {
+        let mut next = read_i64(c + N_NEXT)
+        if read_i64(c) == 2 {
+            while next != 0 and read_i64(next) == 2 { next = read_i64(next + N_NEXT) }
+            let mut b = c
+            while b != next and ly_blank(b) { b = read_i64(b + N_NEXT) }
+            if b != next {
+                let it = ly_tmp(FI_SIZE)
+                write_i64(it + FI_FIRST, c)
+                write_i64(it + FI_END, next)
+                write_i64(it + FI_SHRINK, 1000)
+                write_i64(it + FI_HI, -1)
+                write_i64(it + FI_ALIGN, align)
+                k = k + 1
+                write_i64(list + k * 8, it)
+            }
+        }
+        elif not ly_shown(c) { ly_hide(c) }
+        elif not ly_out(read_i64(c + N_STYLE)) {
+            let cs = read_i64(c + N_STYLE)
+            let it = ly_tmp(FI_SIZE)
+            write_i64(it + FI_NODE, c)
+            write_i64(it + FI_GROW, read_i64(cs + S_GROW))
+            write_i64(it + FI_SHRINK, read_i64(cs + S_SHRINK))
+            let own = read_i64(cs + S_ALIGN_SELF)
+            write_i64(it + FI_ALIGN, if own == A_NORMAL { align } else { own })
+            let m1 = if column { S_MT } else { S_ML }
+            let m2 = if column { S_MB } else { S_MR }
+            let c1 = if column { S_ML } else { S_MT }
+            let c2 = if column { S_MR } else { S_MB }
+            let autos = (if read_i64(cs + m1) == L_AUTO { 1 } else { 0 }) | (if read_i64(cs + m2) == L_AUTO { 2 } else { 0 }) | (if read_i64(cs + c1) == L_AUTO { 4 } else { 0 }) | (if read_i64(cs + c2) == L_AUTO { 8 } else { 0 })
+            write_i64(it + FI_AUTO, autos)
+            write_i64(it + FI_M1, ly_side(cs, m1, cw))
+            write_i64(it + FI_M2, ly_side(cs, m2, cw))
+            write_i64(it + FI_C1, ly_side(cs, c1, cw))
+            write_i64(it + FI_C2, ly_side(cs, c2, cw))
+            write_i64(it + FI_PAD, if column { ly_around_y(cs, cw) } else { ly_around_x(cs, cw) })
+            k = k + 1
+            write_i64(list + k * 8, it)
+        }
+        c = next
+    }
+    write_i64(list, k)
+    return list
+}
+
+// The sizes along the main axis: grown or shrunk to fill `room` (CSS "resolving
+// flexible lengths"). The items from a to b make one line.
+@capabilities(ffi)
+fn ly_flexible(list: i64, a: i64, b: i64, room: i64, gap: i64) {
+    let mut sum = gap * (b - a)
+    let mut i = a
+    while i <= b {
+        let it = read_i64(list + i * 8)
+        sum = sum + ly_clamp(read_i64(it + FI_BASE), read_i64(it + FI_LO), read_i64(it + FI_HI)) + read_i64(it + FI_M1) + read_i64(it + FI_M2)
+        i = i + 1
+    }
+    let grow = sum < room
+    i = a
+    while i <= b {
+        let it = read_i64(list + i * 8)
+        let base = read_i64(it + FI_BASE)
+        let hypo = ly_clamp(base, read_i64(it + FI_LO), read_i64(it + FI_HI))
+        let factor = read_i64(it + (if grow { FI_GROW } else { FI_SHRINK }))
+        let still = factor == 0 or (grow and base > hypo) or (not grow and base < hypo)
+        write_i64(it + FI_FROZEN, if still { 1 } else { 0 })
+        write_i64(it + FI_MAIN, if still { hypo } else { base })
+        i = i + 1
+    }
+    let mut round = 0
+    while round <= b - a + 1 {
+        let mut left = room - gap * (b - a)
+        let mut weight = 0
+        let mut factors = 0
+        i = a
+        while i <= b {
+            let it = read_i64(list + i * 8)
+            left = left - read_i64(it + FI_M1) - read_i64(it + FI_M2)
+            if read_i64(it + FI_FROZEN) == 1 { left = left - read_i64(it + FI_MAIN) }
+            else {
+                left = left - read_i64(it + FI_BASE)
+                factors = factors + read_i64(it + (if grow { FI_GROW } else { FI_SHRINK }))
+                weight = weight + (if grow { read_i64(it + FI_GROW) } else { read_i64(it + FI_SHRINK) * (read_i64(it + FI_BASE) - read_i64(it + FI_PAD)) / 1000 })
+            }
+            i = i + 1
+        }
+        if factors == 0 { return }
+        if factors < 1000 { left = left * factors / 1000 }
+        let mut over = 0
+        let mut spread = 0
+        let mut done = 0
+        i = a
+        while i <= b {
+            let it = read_i64(list + i * 8)
+            if read_i64(it + FI_FROZEN) == 0 {
+                let part = if grow { read_i64(it + FI_GROW) } else { read_i64(it + FI_SHRINK) * (read_i64(it + FI_BASE) - read_i64(it + FI_PAD)) / 1000 }
+                // what is cut off goes to the ones after, so that the line is full
+                done = done + part
+                let so_far = if weight > 0 { left * done / weight } else { 0 }
+                let size = read_i64(it + FI_BASE) + so_far - spread
+                spread = so_far
+                let kept = ly_clamp(size, read_i64(it + FI_LO), read_i64(it + FI_HI))
+                write_i64(it + FI_MAIN, kept)
+                write_i64(it + FI_CROSS, kept - size)
+                over = over + kept - size
+            }
+            i = i + 1
+        }
+        i = a
+        while i <= b {
+            let it = read_i64(list + i * 8)
+            if read_i64(it + FI_FROZEN) == 0 {
+                let off = read_i64(it + FI_CROSS)
+                if over == 0 or (over > 0 and off > 0) or (over < 0 and off < 0) { write_i64(it + FI_FROZEN, 1) }
+            }
+            i = i + 1
+        }
+        if over == 0 { return }
+        round = round + 1
+    }
+}
+
+// Where the items of a line stand along the main axis, from 0.
+@capabilities(ffi)
+fn ly_justify(list: i64, a: i64, b: i64, room: i64, gap: i64, how: i64) {
+    let mut left = room - gap * (b - a)
+    let mut autos = 0
+    let mut i = a
+    while i <= b {
+        let it = read_i64(list + i * 8)
+        left = left - read_i64(it + FI_MAIN) - read_i64(it + FI_M1) - read_i64(it + FI_M2)
+        let bits = read_i64(it + FI_AUTO)
+        autos = autos + (bits & 1) + ((bits >> 1) & 1)
+        i = i + 1
+    }
+    let each = if autos > 0 and left > 0 { left / autos } else { 0 }
+    let mut y = 0
+    let mut between = gap
+    if autos == 0 {
+        if how == A_CENTER { y = left / 2 }
+        elif how == A_END or how == A_FLEX_END { y = left }
+        elif how == A_BETWEEN and left > 0 and b > a { between = gap + left / (b - a) }
+    }
+    i = a
+    while i <= b {
+        let it = read_i64(list + i * 8)
+        let bits = read_i64(it + FI_AUTO)
+        y = y + read_i64(it + FI_M1) + (if (bits & 1) != 0 { each } else { 0 })
+        write_i64(it + FI_POS, y)
+        y = y + read_i64(it + FI_MAIN) + read_i64(it + FI_M2) + (if (bits & 2) != 0 { each } else { 0 }) + between
+        i = i + 1
+    }
+}
+
+@capabilities(ffi)
+fn ly_gap(s: i64, what: i64, basis: i64) -> i64 {
+    let v = read_i64(s + what)
+    return if v == L_NORMAL { 0 } else { ln(v, max(basis, 0)) }
+}
+
+@capabilities(ffi)
+fn ly_flex(n: i64, s: i64, cx: i64, cy: i64, cw: i64, inner: i64, least: i64, most: i64) -> i64 {
+    let column = read_i64(s + S_FLEX_DIR) == 1
+    let list = ly_items(n, column, cw)
+    let height = if column { ly_column(n, s, list, cx, cy, cw, inner, least, most) } else { ly_row(n, s, list, cx, cy, cw, inner, least, most) }
+    // what is taken out of the flow would stand as if it were the only item
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) and ly_out(read_i64(c + N_STYLE)) {
+            write_i64(c + LY_SX, cx)
+            write_i64(c + LY_SY, cy)
+        }
+        c = read_i64(c + N_NEXT)
+    }
+    return height
+}
+
+// The smallest a row item may get: min-width, or what its content needs.
+@capabilities(ffi)
+fn ly_least_w(c: i64, cw: i64) -> i64 {
+    let s = read_i64(c + N_STYLE)
+    let v = read_i64(s + S_MIN_W)
+    if v != L_AUTO { return if v == L_MAX { ly_intr(c, true) } else { max(ly_given(s, S_MIN_W, cw), 0) } }
+    if ly_clips(s) { return 0 }
+    let mut least = ly_intr_content(c)
+    let given = ly_given(s, S_WIDTH, cw)
+    if given >= 0 { least = min(least, given) }
+    let hi = ly_given(s, S_MAX_W, cw)
+    if hi >= 0 { least = min(least, hi) }
+    return least
+}
+
+// The min-content width, whatever width is set.
+@capabilities(ffi)
+fn ly_intr_content(c: i64) -> i64 {
+    let s = read_i64(c + N_STYLE)
+    if read_i64(s + S_WIDTH) >= L_EXPR { return ly_intr(c, false) }
+    if read_i64(s + S_CONTAINER) == 1 { return ly_around_x(s, 0) }
+    return ly_content_width(c, s, false) + ly_around_x(s, 0)
+}
+
+// The atoms of a stretch of words in a flex container.
+@capabilities(ffi)
+fn ly_item_words(n: i64, it: i64, how: i64) -> i64 {
+    return ly_atoms(read_i64(it + FI_FIRST), read_i64(it + FI_END), read_i64(n + N_STYLE), 0, how)
+}
+
+@capabilities(ffi)
+fn ly_row(n: i64, s: i64, list: i64, cx: i64, cy: i64, cw: i64, inner: i64, least: i64, most: i64) -> i64 {
+    let count = read_i64(list)
+    let gap = ly_gap(s, S_GAP_X, cw)
+    let gap_y = ly_gap(s, S_GAP_Y, inner)
+    let wraps = read_i64(s + S_FLEX_WRAP) == 1
+    let l = n
+    let mut i = 1
+    while i <= count {
+        let it = read_i64(list + i * 8)
+        let c = read_i64(it + FI_NODE)
+        if c == 0 {
+            let w = (ly_extent_of(ly_item_words(n, it, 2), s, true) + 15) / 16
+            write_i64(it + FI_BASE, w)
+            write_i64(it + FI_LO, min(w, (ly_extent_of(ly_item_words(n, it, 1), s, false) + 15) / 16))
+        } else {
+            let cs = read_i64(c + N_STYLE)
+            let basis = ly_given(cs, S_BASIS, cw)
+            let base = if basis >= 0 { max(basis, ly_around_x(cs, cw)) }
+                elif read_i64(cs + S_WIDTH) == L_AUTO or read_i64(cs + S_WIDTH) == L_MAX { ly_intr(c, true) }
+                else { max(ly_given(cs, S_WIDTH, cw), ly_around_x(cs, cw)) }
+            write_i64(it + FI_BASE, base)
+            write_i64(it + FI_LO, max(ly_least_w(c, cw), ly_around_x(cs, cw)))
+            write_i64(it + FI_HI, ly_given(cs, S_MAX_W, cw))
+        }
+        i = i + 1
+    }
+    // the lines, their sizes and their heights
+    let line_from = ly_tmp((count + 2) * 8)
+    let line_high = ly_tmp((count + 2) * 8)
+    let line_up = ly_tmp((count + 2) * 8)
+    let mut lines = 0
+    let mut a = 1
+    while a <= count {
+        let mut b = a
+        let mut sum = 0
+        while b <= count {
+            let it = read_i64(list + b * 8)
+            let outer = ly_clamp(read_i64(it + FI_BASE), read_i64(it + FI_LO), read_i64(it + FI_HI)) + read_i64(it + FI_M1) + read_i64(it + FI_M2)
+            if wraps and b > a and sum + gap + outer > cw { break }
+            sum = sum + outer + (if b > a { gap } else { 0 })
+            b = b + 1
+        }
+        let last = b - 1
+        ly_flexible(list, a, last, cw, gap)
+        let mut high = 0
+        let mut up = 0
+        let mut down = 0
+        i = a
+        while i <= last {
+            let it = read_i64(list + i * 8)
+            let c = read_i64(it + FI_NODE)
+            let margins = read_i64(it + FI_C1) + read_i64(it + FI_C2)
+            let mut h = 0
+            let mut base = -1
+            if c == 0 {
+                // words: their lines, at the width they got
+                let bases = ly_tmp(16)
+                h = ly_measure_words(n, it, read_i64(it + FI_MAIN), bases)
+                base = read_i64(bases)
+            } else {
+                let cs = read_i64(c + N_STYLE)
+                if ly_stretched(c, cs, read_i64(it + FI_ALIGN), read_i64(it + FI_AUTO)) {
+                    let kept = ly_measure(c, read_i64(it + FI_MAIN), inner)
+                    h = read_i64(kept + ME_H)
+                    base = read_i64(kept + ME_BASE)
+                } else {
+                    h = ly_box(c, read_i64(it + FI_MAIN), -1, inner)
+                    base = read_i64(c + LY_BASE)
+                }
+            }
+            write_i64(it + FI_CROSS, h)
+            let from_top = read_i64(it + FI_C1) + (if base < 0 { h } else { base })
+            write_i64(it + FI_UP, from_top)
+            if read_i64(it + FI_ALIGN) == A_BASELINE {
+                up = max(up, from_top)
+                down = max(down, h + margins - from_top)
+            }
+            else { high = max(high, h + margins) }
+            i = i + 1
+        }
+        high = max(high, up + down)
+        lines = lines + 1
+        write_i64(line_from + lines * 8, a)
+        write_i64(line_high + lines * 8, high)
+        write_i64(line_up + lines * 8, up)
+        a = last + 1
+    }
+    write_i64(line_from + (lines + 1) * 8, count + 1)
+    // one line takes the whole height there is; several share what is left
+    let mut total = gap_y * max(lines - 1, 0)
+    i = 1
+    while i <= lines {
+        total = total + read_i64(line_high + i * 8)
+        i = i + 1
+    }
+    let room = if inner >= 0 { inner } else { ly_clamp(total, least, most) }
+    if not wraps and lines == 1 { write_i64(line_high + 8, room) }
+    elif wraps and lines > 0 and room > total {
+        let how = read_i64(s + S_ALIGN_CONTENT)
+        if how == A_NORMAL or how == A_STRETCH {
+            i = 1
+            while i <= lines {
+                write_i64(line_high + i * 8, read_i64(line_high + i * 8) + (room - total) / lines)
+                i = i + 1
+            }
+        }
+    }
+    let justify = read_i64(s + S_JUSTIFY)
+    let mut y = 0
+    let mut line = 1
+    while line <= lines {
+        let first = read_i64(line_from + line * 8)
+        let last = read_i64(line_from + (line + 1) * 8) - 1
+        let high = read_i64(line_high + line * 8)
+        ly_justify(list, first, last, cw, gap, justify)
+        i = first
+        while i <= last {
+            let it = read_i64(list + i * 8)
+            let c = read_i64(it + FI_NODE)
+            let bits = read_i64(it + FI_AUTO)
+            let margins = read_i64(it + FI_C1) + read_i64(it + FI_C2)
+            let align = read_i64(it + FI_ALIGN)
+            let mut h = read_i64(it + FI_CROSS)
+            let x = cx + read_i64(it + FI_POS)
+            if c != 0 and ly_stretched(c, read_i64(c + N_STYLE), align, bits) {
+                let cs = read_i64(c + N_STYLE)
+                let hi = ly_given(cs, S_MAX_H, inner)
+                let lo = max(ly_given(cs, S_MIN_H, inner), 0)
+                h = ly_box(c, read_i64(it + FI_MAIN), max(ly_clamp(high - margins, lo, hi), ly_around_y(cs, cw)), inner)
+            }
+            let spare = high - h - margins
+            let top = if (bits & 12) == 12 { max(spare, 0) / 2 }
+                elif (bits & 4) != 0 { max(spare, 0) }
+                elif align == A_CENTER { spare / 2 }
+                elif align == A_END or align == A_FLEX_END { spare }
+                elif align == A_BASELINE { read_i64(line_up + line * 8) - read_i64(it + FI_UP) }
+                else { 0 }
+            let py = cy + y + read_i64(it + FI_C1) + top
+            if c == 0 {
+                let bases = ly_tmp(16)
+                ly_run(n, read_i64(it + FI_FIRST), read_i64(it + FI_END), x, py, read_i64(it + FI_MAIN), bases)
+                ly_note_base(l, read_i64(bases), 0, align)
+            } else {
+                let cl = c
+                write_i64(cl + L_X, x)
+                write_i64(cl + L_Y, py)
+                ly_note_base(l, read_i64(cl + LY_BASE), py, align)
+            }
+            i = i + 1
+        }
+        y = y + high + gap_y
+        line = line + 1
+    }
+    // without a baseline of its own the first item's bottom edge stands in
+    if read_i64(l + LY_BASE) < 0 and count > 0 {
+        let c = read_i64(read_i64(list + 8) + FI_NODE)
+        if c != 0 { write_i64(l + LY_BASE, read_i64(c + L_Y) + read_i64(c + L_H)) }
+    }
+    write_i64(l + LY_LAST, read_i64(l + LY_BASE))
+    return if lines == 0 { 0 } else { y - gap_y }
+}
+
+// Will a flex row give this item the line's height?
+@capabilities(ffi)
+fn ly_stretched(c: i64, cs: i64, align: i64, auto_margins: i64) -> bool {
+    return (align == A_NORMAL or align == A_STRETCH) and (auto_margins & 12) == 0 and read_i64(cs + S_HEIGHT) == L_AUTO and not ly_tag_is(c, "svg")
+}
+
+// The baseline of a flex container: of its first item that has one, or of the first
+// one that is aligned by it.
+@capabilities(ffi)
+fn ly_note_base(l: i64, base: i64, top: i64, align: i64) {
+    if base >= 0 and (read_i64(l + LY_BASE) < 0) { write_i64(l + LY_BASE, top + base) }
+}
+
+@capabilities(ffi)
+fn ly_measure_words(n: i64, it: i64, width: i64, bases: i64) -> i64 {
+    // the pieces made here are thrown away: ly_run lays them again where they belong
+    let l = n
+    let had = read_i64(l + L_LINES)
+    write_i64(l + L_LINES, 0)
+    let h = ly_run(n, read_i64(it + FI_FIRST), read_i64(it + FI_END), 0, 0, width, bases)
+    write_i64(l + L_LINES, had)
+    return h
+}
+
+@capabilities(ffi)
+fn ly_column(n: i64, s: i64, list: i64, cx: i64, cy: i64, cw: i64, inner: i64, least: i64, most: i64) -> i64 {
+    let count = read_i64(list)
+    let gap = ly_gap(s, S_GAP_Y, inner)
+    let l = n
+    let mut sum = gap * max(count - 1, 0)
+    let mut i = 1
+    while i <= count {
+        let it = read_i64(list + i * 8)
+        let c = read_i64(it + FI_NODE)
+        let margins = read_i64(it + FI_C1) + read_i64(it + FI_C2)
+        let align = read_i64(it + FI_ALIGN)
+        let stretch = (align == A_NORMAL or align == A_STRETCH) and (read_i64(it + FI_AUTO) & 12) == 0
+        let mut w = 0
+        let mut high = 0
+        if c == 0 {
+            let wide = (ly_extent_of(ly_item_words(n, it, 2), s, true) + 15) / 16
+            w = if stretch { cw } else { min(wide, cw) }
+            let bases = ly_tmp(16)
+            high = ly_measure_words(n, it, w, bases)
+            write_i64(it + FI_BASE, high)
+            write_i64(it + FI_LO, high)
+        } else {
+            let cs = read_i64(c + N_STYLE)
+            if stretch and read_i64(cs + S_WIDTH) == L_AUTO and not ly_tag_is(c, "svg") { w = ly_limit_w(c, cw - margins, cw) }
+            else { w = ly_fit(c, cw, cw - margins) }
+            let around = ly_around_y(cs, cw)
+            // a percentage of a height nobody knows says nothing: the content does
+            let basis = ly_given(cs, S_BASIS, inner)
+            let own = ly_given(cs, S_HEIGHT, inner)
+            let given = if basis >= 0 { basis } elif read_i64(cs + S_BASIS) == L_AUTO { own } else { -1 }
+            let least_is_content = read_i64(cs + S_MIN_H) == L_AUTO and not ly_clips(cs)
+            let kept = if given < 0 or least_is_content { ly_measure(c, w, inner) } else { 0 }
+            let base = if given >= 0 { max(given, around) } else { read_i64(kept + ME_H) }
+            write_i64(it + FI_BASE, base)
+            let mut lo = ly_given(cs, S_MIN_H, inner)
+            if read_i64(cs + S_MIN_H) == L_AUTO { lo = 0 }
+            if least_is_content {
+                lo = read_i64(kept + ME_CONTENT)
+                if own >= 0 { lo = min(lo, own) }
+            }
+            let hi = ly_given(cs, S_MAX_H, inner)
+            if hi >= 0 { lo = min(lo, hi) }
+            write_i64(it + FI_LO, max(lo, around))
+            write_i64(it + FI_HI, hi)
+        }
+        write_i64(it + FI_CROSS, 0)
+        write_i64(it + FI_UP, w)
+        sum = sum + ly_clamp(read_i64(it + FI_BASE), read_i64(it + FI_LO), read_i64(it + FI_HI)) + read_i64(it + FI_M1) + read_i64(it + FI_M2)
+        i = i + 1
+    }
+    let room = if inner >= 0 { inner } else { ly_clamp(sum, least, most) }
+    if count > 0 { ly_flexible(list, 1, count, room, gap) }
+    if count > 0 { ly_justify(list, 1, count, room, gap, read_i64(s + S_JUSTIFY)) }
+    i = 1
+    while i <= count {
+        let it = read_i64(list + i * 8)
+        let c = read_i64(it + FI_NODE)
+        let w = read_i64(it + FI_UP)
+        let bits = read_i64(it + FI_AUTO)
+        let align = read_i64(it + FI_ALIGN)
+        let spare = cw - w - read_i64(it + FI_C1) - read_i64(it + FI_C2)
+        let side = if (bits & 12) == 12 { max(spare, 0) / 2 }
+            elif (bits & 4) != 0 { max(spare, 0) }
+            elif align == A_CENTER { spare / 2 }
+            elif align == A_END or align == A_FLEX_END { spare }
+            else { 0 }
+        let x = cx + read_i64(it + FI_C1) + side
+        let y = cy + read_i64(it + FI_POS)
+        if c == 0 {
+            let bases = ly_tmp(16)
+            ly_run(n, read_i64(it + FI_FIRST), read_i64(it + FI_END), x, y, w, bases)
+            ly_note_base(l, read_i64(bases), 0, align)
+        } else {
+            ly_box(c, w, read_i64(it + FI_MAIN), read_i64(it + FI_MAIN))
+            let cl = c
+            write_i64(cl + L_X, x)
+            write_i64(cl + L_Y, y)
+            ly_note_base(l, read_i64(cl + LY_BASE), y, align)
+        }
+        i = i + 1
+    }
+    write_i64(l + LY_LAST, read_i64(l + LY_BASE))
+    let mut high = gap * max(count - 1, 0)
+    i = 1
+    while i <= count {
+        let it = read_i64(list + i * 8)
+        high = high + read_i64(it + FI_MAIN) + read_i64(it + FI_M1) + read_i64(it + FI_M2)
+        i = i + 1
+    }
+    return high
+}
+
+// The height of n when nothing but its width is imposed on it.
+// The height its content wants (its min-content height).
+@capabilities(ffi)
+fn ly_flex_width(n: i64, s: i64, want_max: bool) -> i64 {
+    let column = read_i64(s + S_FLEX_DIR) == 1
+    let list = ly_items(n, column, 0)
+    let count = read_i64(list)
+    let wraps = read_i64(s + S_FLEX_WRAP) == 1
+    let gap = ly_gap(s, S_GAP_X, 0)
+    let mut sum = 0
+    let mut most = 0
+    let mut i = 1
+    while i <= count {
+        let it = read_i64(list + i * 8)
+        let c = read_i64(it + FI_NODE)
+        let mut w = 0
+        if c == 0 { w = (ly_extent_of(ly_item_words(n, it, if want_max { 2 } else { 1 }), s, want_max) + 15) / 16 }
+        else {
+            let cs = read_i64(c + N_STYLE)
+            w = ly_intr(c, want_max)
+            // an item that neither grows nor shrinks keeps its basis
+            let basis = read_i64(cs + S_BASIS)
+            if not column and basis < L_EXPR {
+                if read_i64(cs + S_SHRINK) == 0 { w = max(w, basis) }
+                if read_i64(cs + S_GROW) == 0 and want_max { w = min(w, basis) }
+            }
+            if not column and read_i64(cs + S_SHRINK) > 0 and not want_max { w = max(max(ly_least_w(c, -1), ly_given(cs, S_WIDTH, -1)), 0) }
+            w = w + ly_side(cs, S_ML, 0) + ly_side(cs, S_MR, 0)
+        }
+        sum = sum + w + (if i > 1 { gap } else { 0 })
+        most = max(most, w)
+        i = i + 1
+    }
+    return if column or (wraps and not want_max) { most } else { sum }
+}
+
+// --- grid ----------------------------------------------------------------------------------------
+// A track: kind and value of its smallest and largest size, then base, limit, place.
+let TR_MIN = 0
+let TR_MIN_V = 8
+let TR_MAX = 16
+let TR_MAX_V = 24
+let TR_BASE = 32
+let TR_LIMIT = 40
+let TR_AT = 48
+let LY_TRACK = 56
+
+// The tracks of one direction: count, then the records. `list` is S_COLS or S_ROWS;
+// more are added as auto when the items need them.
+@capabilities(ffi)
+fn ly_tracks(list: i64, need: i64, room: i64, gap: i64) -> i64 {
+    let mut count = 0
+    let mut repeat = 1
+    if list != 0 {
+        count = read_i64(list)
+        if read_i64(list + 8) == 1 {
+            // auto-fill: as many as fit at their smallest
+            let size = read_i64(list + 24)
+            repeat = max(1, (max(room, 0) + gap) / (max(size, 64) + gap))
+            count = repeat
+        }
+    }
+    let total = max(count, need)
+    let out = ly_tmp(8 + total * LY_TRACK)
+    write_i64(out, total)
+    let mut i = 0
+    while i < total {
+        let t = out + 8 + i * LY_TRACK
+        if list != 0 and i < count { kryos_mem_copy(t, list + 16 + (if read_i64(list + 8) == 1 { 0 } else { i * 32 }), 32) }
+        else {
+            write_i64(t + TR_MIN, T_AUTO)
+            write_i64(t + TR_MAX, T_AUTO)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Sizes the tracks. Each entry of `asks` (count, then: from, span, min, max) is
+// what an item needs. `room` -1: not limited.
+@capabilities(ffi)
+fn ly_size_tracks(tracks: i64, asks: i64, room: i64, gap: i64, stretch: bool) {
+    let count = read_i64(tracks)
+    let mut i = 0
+    while i < count {
+        let t = tracks + 8 + i * LY_TRACK
+        let lo = read_i64(t + TR_MIN)
+        let hi = read_i64(t + TR_MAX)
+        let base = if lo == T_PX { read_i64(t + TR_MIN_V) } else { 0 }
+        write_i64(t + TR_BASE, base)
+        write_i64(t + TR_LIMIT, if hi == T_PX { max(read_i64(t + TR_MAX_V), base) } else { base })
+        i = i + 1
+    }
+    // what the items need: first those in one track, then those over several
+    let n = read_i64(asks)
+    let mut pass = 0
+    while pass < 2 {
+        let mut a = 0
+        while a < n {
+            let ask = asks + 8 + a * 32
+            let from = read_i64(ask)
+            let span = read_i64(ask + 8)
+            if (span == 1) == (pass == 0) {
+                let small = read_i64(ask + 16)
+                let large = read_i64(ask + 24)
+                // what the fixed tracks give already, and how many can grow
+                let mut have = gap * (span - 1)
+                let mut wide = gap * (span - 1)
+                let mut takers = 0
+                let mut flexible = false
+                i = from
+                while i < from + span and i < count {
+                    let t = tracks + 8 + i * LY_TRACK
+                    have = have + read_i64(t + TR_BASE)
+                    wide = wide + read_i64(t + TR_LIMIT)
+                    if read_i64(t + TR_MIN) == T_AUTO or read_i64(t + TR_MIN) == T_MAX { takers = takers + 1 }
+                    if read_i64(t + TR_MAX) == T_FR { flexible = true }
+                    i = i + 1
+                }
+                if takers > 0 and (span == 1 or not flexible) {
+                    let more = max(small - have, 0)
+                    let most = max(large - max(wide, have), 0)
+                    i = from
+                    while i < from + span and i < count {
+                        let t = tracks + 8 + i * LY_TRACK
+                        let lo = read_i64(t + TR_MIN)
+                        let hi = read_i64(t + TR_MAX)
+                        if lo == T_AUTO or lo == T_MAX {
+                            let add = if lo == T_MAX { max(large - have, 0) / takers } else { more / takers }
+                            write_i64(t + TR_BASE, max(read_i64(t + TR_BASE), read_i64(t + TR_BASE) * (if span == 1 { 0 } else { 1 }) + add))
+                            if hi == T_AUTO or hi == T_MAX { write_i64(t + TR_LIMIT, max(read_i64(t + TR_LIMIT), if span == 1 { large } else { read_i64(t + TR_BASE) + most / takers })) }
+                        }
+                        i = i + 1
+                    }
+                }
+            }
+            a = a + 1
+        }
+        pass = pass + 1
+    }
+    let mut used = gap * max(count - 1, 0)
+    let mut frs = 0
+    i = 0
+    while i < count {
+        let t = tracks + 8 + i * LY_TRACK
+        if read_i64(t + TR_LIMIT) < read_i64(t + TR_BASE) { write_i64(t + TR_LIMIT, read_i64(t + TR_BASE)) }
+        used = used + read_i64(t + TR_BASE)
+        if read_i64(t + TR_MAX) == T_FR { frs = frs + read_i64(t + TR_MAX_V) }
+        i = i + 1
+    }
+    // grow up to the limits, evenly
+    let mut free = if room < 0 { 1000000000 } else { room - used }
+    while free > 0 {
+        let mut open = 0
+        let mut step = free
+        i = 0
+        while i < count {
+            let t = tracks + 8 + i * LY_TRACK
+            let left = read_i64(t + TR_LIMIT) - read_i64(t + TR_BASE)
+            if left > 0 {
+                open = open + 1
+                step = min(step, left)
+            }
+            i = i + 1
+        }
+        if open == 0 { break }
+        let each = min(step, free / open)
+        if each <= 0 { break }
+        i = 0
+        while i < count {
+            let t = tracks + 8 + i * LY_TRACK
+            if read_i64(t + TR_LIMIT) > read_i64(t + TR_BASE) {
+                write_i64(t + TR_BASE, read_i64(t + TR_BASE) + each)
+                free = free - each
+            }
+            i = i + 1
+        }
+    }
+    if frs > 0 {
+        ly_fractions(tracks, asks, room, gap)
+    }
+    elif stretch and room >= 0 {
+        used = gap * max(count - 1, 0)
+        let mut autos = 0
+        i = 0
+        while i < count {
+            let t = tracks + 8 + i * LY_TRACK
+            used = used + read_i64(t + TR_BASE)
+            if read_i64(t + TR_MAX) == T_AUTO { autos = autos + 1 }
+            i = i + 1
+        }
+        if autos > 0 and room > used {
+            i = 0
+            while i < count {
+                let t = tracks + 8 + i * LY_TRACK
+                if read_i64(t + TR_MAX) == T_AUTO { write_i64(t + TR_BASE, read_i64(t + TR_BASE) + (room - used) / autos) }
+                i = i + 1
+            }
+        }
+    }
+    let mut at = 0
+    i = 0
+    while i < count {
+        let t = tracks + 8 + i * LY_TRACK
+        write_i64(t + TR_AT, at)
+        at = at + read_i64(t + TR_BASE) + gap
+        i = i + 1
+    }
+}
+
+// The fr tracks share what the others leave; one that needs more than its share
+// keeps what it needs.
+@capabilities(ffi)
+fn ly_fractions(tracks: i64, asks: i64, room: i64, gap: i64) {
+    let count = read_i64(tracks)
+    let mut one = 0         // what one fr is, in 1/1024 u
+    if room < 0 {
+        // without a limit: large enough for every item's content
+        let mut i = 0
+        while i < count {
+            let t = tracks + 8 + i * LY_TRACK
+            if read_i64(t + TR_MAX) == T_FR {
+                let fr = max(read_i64(t + TR_MAX_V), 1000)
+                one = max(one, read_i64(t + TR_BASE) * 1024000 / fr)
+                let mut a = 0
+                while a < read_i64(asks) {
+                    let ask = asks + 8 + a * 32
+                    if read_i64(ask) == i and read_i64(ask + 8) == 1 { one = max(one, read_i64(ask + 24) * 1024000 / fr) }
+                    a = a + 1
+                }
+            }
+            i = i + 1
+        }
+    } else {
+        let done = ly_tmp(count * 8)
+        loop {
+            let mut left = room - gap * max(count - 1, 0)
+            let mut frs = 0
+            let mut i = 0
+            while i < count {
+                let t = tracks + 8 + i * LY_TRACK
+                if read_i64(t + TR_MAX) == T_FR and read_i64(done + i * 8) == 0 { frs = frs + read_i64(t + TR_MAX_V) }
+                else { left = left - read_i64(t + TR_BASE) }
+                i = i + 1
+            }
+            if frs == 0 { break }
+            one = max(left, 0) * 1024000 / max(frs, 1000)
+            let mut again = false
+            i = 0
+            while i < count {
+                let t = tracks + 8 + i * LY_TRACK
+                if read_i64(t + TR_MAX) == T_FR and read_i64(done + i * 8) == 0 and one * read_i64(t + TR_MAX_V) / 1024000 < read_i64(t + TR_BASE) {
+                    write_i64(done + i * 8, 1)
+                    again = true
+                }
+                i = i + 1
+            }
+            if not again { break }
+        }
+    }
+    let mut i = 0
+    while i < count {
+        let t = tracks + 8 + i * LY_TRACK
+        if read_i64(t + TR_MAX) == T_FR { write_i64(t + TR_BASE, max(read_i64(t + TR_BASE), one * read_i64(t + TR_MAX_V) / 1024000)) }
+        i = i + 1
+    }
+}
+
+// Which cells the items of a grid take: count, then: node, column, span, row, span.
+@capabilities(ffi)
+fn ly_place(n: i64, cols: i64, rows: i64) -> i64 {
+    let mut count = 0
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 { count = count + 1 }
+        c = read_i64(c + N_NEXT)
+    }
+    let out = ly_tmp(16 + count * 40)
+    // rows of 64 cells; what lies further down is not looked at
+    let most = max(64, min(512, rows + count * 2))
+    let taken = ly_tmp(most * 512)
+    let mut k = 0
+    let mut row = 0
+    let mut col = 0
+    let mut height = rows
+    // what has a place of its own first, then the rest in the order they come
+    let mut pass = 0
+    while pass < 2 {
+        c = read_i64(n + N_FIRST)
+        while c != 0 {
+            if read_i64(c) == 1 and ly_shown(c) and not ly_out(read_i64(c + N_STYLE)) {
+                let cs = read_i64(c + N_STYLE)
+                let cf = read_i64(cs + S_COL_FROM)
+                let ct = read_i64(cs + S_COL_TO)
+                let rf = read_i64(cs + S_ROW_FROM)
+                let rt = read_i64(cs + S_ROW_TO)
+                let placed = cf != 0 and rf != 0
+                if placed == (pass == 0) {
+                    let mut x = if cf > 0 { cf - 1 } else { 0 }
+                    let span = max(1, min(cols, if ct < 0 { cols + ct + 1 - x + 1 - 1 } elif ct > 0 { ct - 1 - x } else { read_i64(cs + S_COL_SPAN) }))
+                    let mut y = if rf > 0 { rf - 1 } else { 0 }
+                    let tall = max(1, if rt < 0 { rows + rt + 1 - y } elif rt > 0 { rt - 1 - y } else { read_i64(cs + S_ROW_SPAN) })
+                    if not placed {
+                        // the next free place from where the last one went
+                        y = row
+                        if cf == 0 { x = col }
+                        elif x < col { y = y + 1 }
+                        loop {
+                            if cf == 0 and x + span > cols {
+                                x = 0
+                                y = y + 1
+                                continue
+                            }
+                            let mut free = true
+                            let mut j = 0
+                            while j < span {
+                                if y < most and read_i64(taken + (y * 64 + x + j) * 8) != 0 { free = false }
+                                j = j + 1
+                            }
+                            if free { break }
+                            if cf == 0 { x = x + 1 } else { y = y + 1 }
+                        }
+                        row = y
+                        col = x + span
+                    }
+                    let mut j = 0
+                    while j < span * tall {
+                        let cell = (y + j / span) * 64 + x + j % span
+                        if cell < most * 64 { write_i64(taken + cell * 8, 1) }
+                        j = j + 1
+                    }
+                    let e = out + 16 + k * 40
+                    write_i64(e, c)
+                    write_i64(e + 8, x)
+                    write_i64(e + 16, span)
+                    write_i64(e + 24, y)
+                    write_i64(e + 32, tall)
+                    height = max(height, y + tall)
+                    k = k + 1
+                }
+            }
+            elif pass == 0 and read_i64(c) == 1 and not ly_shown(c) { ly_hide(c) }
+            c = read_i64(c + N_NEXT)
+        }
+        pass = pass + 1
+    }
+    write_i64(out, k)
+    write_i64(out + 8, height)
+    return out
+}
+
+@capabilities(ffi)
+fn ly_column_count(list: i64, room: i64, gap: i64) -> i64 {
+    if list == 0 { return 1 }
+    if read_i64(list + 8) == 1 { return max(1, (max(room, 0) + gap) / (max(read_i64(list + 24), 64) + gap)) }
+    return read_i64(list)
+}
+
+// The widths the columns ask of the items.
+// Does any of these tracks take its size from what is in it? (`definite`: the room
+// there is to share among fr tracks is known)
+@capabilities(ffi)
+fn ly_asks(tracks: i64, from: i64, span: i64, definite: bool) -> bool {
+    let mut i = from
+    while i < from + span and i < read_i64(tracks) {
+        let t = tracks + 8 + i * LY_TRACK
+        let hi = read_i64(t + TR_MAX)
+        if read_i64(t + TR_MIN) != T_PX or hi == T_AUTO or hi == T_MAX or (hi == T_FR and not definite) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+@capabilities(ffi)
+fn ly_width_asks(items: i64, tracks: i64, definite: bool) -> i64 {
+    let count = read_i64(items)
+    let asks = ly_tmp(8 + count * 32)
+    write_i64(asks, count)
+    let mut i = 0
+    while i < count {
+        let e = items + 16 + i * 40
+        let c = read_i64(e)
+        let cs = read_i64(c + N_STYLE)
+        let margins = ly_side(cs, S_ML, 0) + ly_side(cs, S_MR, 0)
+        let ask = asks + 8 + i * 32
+        write_i64(ask, read_i64(e + 8))
+        write_i64(ask + 8, read_i64(e + 16))
+        if ly_asks(tracks, read_i64(e + 8), read_i64(e + 16), definite) {
+            write_i64(ask + 16, (if ly_clips(cs) or read_i64(cs + S_MIN_W) < L_EXPR { max(ly_given(cs, S_MIN_W, -1), 0) } else { ly_intr(c, false) }) + margins)
+            write_i64(ask + 24, ly_intr(c, true) + margins)
+        }
+        i = i + 1
+    }
+    return asks
+}
+
+@capabilities(ffi)
+fn ly_grid_width(n: i64, s: i64, want_max: bool) -> i64 {
+    let list = read_i64(s + S_COLS)
+    let gap = ly_gap(s, S_GAP_X, 0)
+    let cols = ly_column_count(list, 0, gap)
+    let items = ly_place(n, cols, 0)
+    let tracks = ly_tracks(list, cols, 0, gap)
+    let asks = ly_width_asks(items, tracks, false)
+    ly_size_tracks(tracks, asks, if want_max { -1 } else { 0 }, gap, false)
+    let mut sum = gap * max(read_i64(tracks) - 1, 0)
+    let mut i = 0
+    while i < read_i64(tracks) {
+        sum = sum + read_i64(tracks + 8 + i * LY_TRACK + TR_BASE)
+        i = i + 1
+    }
+    return sum
+}
+
+@capabilities(ffi)
+fn ly_grid_stretched(c: i64, cs: i64, align: i64) -> bool {
+    return (align == A_NORMAL or align == A_STRETCH) and read_i64(cs + S_HEIGHT) == L_AUTO and not ly_replaced(c)
+}
+
+@capabilities(ffi)
+fn ly_grid(n: i64, s: i64, cx: i64, cy: i64, cw: i64, inner: i64, least: i64, most: i64) -> i64 {
+    let gap_x = ly_gap(s, S_GAP_X, cw)
+    let gap_y = ly_gap(s, S_GAP_Y, inner)
+    let col_list = read_i64(s + S_COLS)
+    let row_list = read_i64(s + S_ROWS)
+    let cols = ly_column_count(col_list, cw, gap_x)
+    let explicit = if row_list == 0 { 0 } else { read_i64(row_list) }
+    let items = ly_place(n, cols, explicit)
+    let count = read_i64(items)
+    let across = ly_tracks(col_list, cols, cw, gap_x)
+    let justify = read_i64(s + S_JUSTIFY)
+    ly_size_tracks(across, ly_width_asks(items, across, true), cw, gap_x, justify == A_NORMAL)
+    // tracks that do not fill the grid stand where justify-content says
+    let last = across + 8 + (read_i64(across) - 1) * LY_TRACK
+    let over = cw - read_i64(last + TR_AT) - read_i64(last + TR_BASE)
+    let start = if justify == A_END or justify == A_FLEX_END { over } elif justify == A_CENTER { over / 2 } else { 0 }
+    let justify_items = read_i64(s + S_JUSTIFY_ITEMS)
+    let align_items = read_i64(s + S_ALIGN_ITEMS)
+    // widths, then what each row needs
+    let rows = read_i64(items + 8)
+    let down = ly_tracks(row_list, rows, inner, gap_y)
+    let asks = ly_tmp(8 + count * 32)
+    write_i64(asks, count)
+    let widths = ly_tmp(count * 8 + 8)
+    let mut i = 0
+    while i < count {
+        let e = items + 16 + i * 40
+        let c = read_i64(e)
+        let cs = read_i64(c + N_STYLE)
+        let from = read_i64(e + 8)
+        let last = from + read_i64(e + 16) - 1
+        let t1 = across + 8 + from * LY_TRACK
+        let t2 = across + 8 + last * LY_TRACK
+        let area = read_i64(t2 + TR_AT) + read_i64(t2 + TR_BASE) - read_i64(t1 + TR_AT)
+        let margins = ly_side(cs, S_ML, area) + ly_side(cs, S_MR, area)
+        let w = if (justify_items == A_NORMAL or justify_items == A_STRETCH) and read_i64(cs + S_WIDTH) == L_AUTO and not ly_replaced(c) { ly_limit_w(c, area - margins, area) }
+            else { ly_fit(c, area, area - margins) }
+        write_i64(widths + i * 8, w)
+        let ask = asks + 8 + i * 32
+        write_i64(ask, read_i64(e + 24))
+        write_i64(ask + 8, read_i64(e + 32))
+        if ly_asks(down, read_i64(e + 24), read_i64(e + 32), inner >= 0) {
+            let self_align = read_i64(cs + S_ALIGN_SELF)
+            let stretched = ly_grid_stretched(c, cs, if self_align == A_NORMAL { align_items } else { self_align })
+            let natural = if stretched { read_i64(ly_measure(c, w, -1) + ME_H) } else { ly_box(c, w, -1, -1) }
+            let outer = natural + ly_side(cs, S_MT, area) + ly_side(cs, S_MB, area)
+            write_i64(ask + 16, if ly_clips(cs) or read_i64(cs + S_MIN_H) < L_EXPR { max(ly_given(cs, S_MIN_H, -1), 0) } else { outer })
+            write_i64(ask + 24, outer)
+        }
+        i = i + 1
+    }
+    let stretch_rows = read_i64(s + S_ALIGN_CONTENT) == A_NORMAL or read_i64(s + S_ALIGN_CONTENT) == A_STRETCH
+    let mut room = inner
+    ly_size_tracks(down, asks, room, gap_y, stretch_rows)
+    let mut total = gap_y * max(rows - 1, 0)
+    i = 0
+    while i < rows {
+        total = total + read_i64(down + 8 + i * LY_TRACK + TR_BASE)
+        i = i + 1
+    }
+    if room < 0 and (total < least or (most >= 0 and total > most)) {
+        room = ly_clamp(total, least, most)
+        ly_size_tracks(down, asks, room, gap_y, stretch_rows)
+        total = room
+    }
+    let l = n
+    i = 0
+    while i < count {
+        let e = items + 16 + i * 40
+        let c = read_i64(e)
+        let cs = read_i64(c + N_STYLE)
+        let from = read_i64(e + 8)
+        let t1 = across + 8 + from * LY_TRACK
+        let t2 = across + 8 + (from + read_i64(e + 16) - 1) * LY_TRACK
+        let area = read_i64(t2 + TR_AT) + read_i64(t2 + TR_BASE) - read_i64(t1 + TR_AT)
+        let r1 = down + 8 + read_i64(e + 24) * LY_TRACK
+        let r2 = down + 8 + (read_i64(e + 24) + read_i64(e + 32) - 1) * LY_TRACK
+        let tall = read_i64(r2 + TR_AT) + read_i64(r2 + TR_BASE) - read_i64(r1 + TR_AT)
+        let w = read_i64(widths + i * 8)
+        let mt = ly_side(cs, S_MT, area)
+        let mb = ly_side(cs, S_MB, area)
+        let own = read_i64(cs + S_ALIGN_SELF)
+        let align = if own == A_NORMAL { align_items } else { own }
+        let mut h = 0
+        if ly_grid_stretched(c, cs, align) {
+            let hi = ly_given(cs, S_MAX_H, tall)
+            let lo = max(ly_given(cs, S_MIN_H, tall), 0)
+            h = ly_box(c, w, max(ly_clamp(tall - mt - mb, lo, hi), ly_around_y(cs, area)), tall)
+        }
+        else { h = ly_box(c, w, -1, tall) }
+        let spare = tall - h - mt - mb
+        let top = if align == A_CENTER { spare / 2 } elif align == A_END or align == A_FLEX_END { spare } else { 0 }
+        let side = area - w - ly_side(cs, S_ML, area) - ly_side(cs, S_MR, area)
+        let left = if justify_items == A_CENTER { side / 2 } elif read_i64(cs + S_ML) == L_AUTO and read_i64(cs + S_MR) == L_AUTO { max(side, 0) / 2 } elif read_i64(cs + S_ML) == L_AUTO { max(side, 0) } else { 0 }
+        let cl = c
+        write_i64(cl + L_X, cx + start + read_i64(t1 + TR_AT) + ly_side(cs, S_ML, area) + left)
+        write_i64(cl + L_Y, cy + read_i64(r1 + TR_AT) + mt + top)
+        ly_note_base(l, read_i64(cl + LY_BASE), read_i64(cl + L_Y), align)
+        i = i + 1
+    }
+    write_i64(l + LY_LAST, read_i64(l + LY_BASE))
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) and ly_out(read_i64(c + N_STYLE)) {
+            write_i64(c + LY_SX, cx)
+            write_i64(c + LY_SY, cy)
+        }
+        c = read_i64(c + N_NEXT)
+    }
+    return total
+}
+
+// --- tables ----------------------------------------------------------------------------------------
+// The rows of a table (count, then the nodes); captions are taken out of the flow.
+@capabilities(ffi)
+fn ly_rows(n: i64) -> i64 {
+    let mut count = 0
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) and ly_st(c, S_DISPLAY) == D_ROW { count = count + 1 }
+        c = read_i64(c + N_NEXT)
+    }
+    let out = ly_tmp(8 + count * 8)
+    let mut k = 0
+    c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 {
+            if not ly_shown(c) { ly_hide(c) }
+            elif ly_st(c, S_DISPLAY) == D_ROW {
+                k = k + 1
+                write_i64(out + k * 8, c)
+            }
+        }
+        c = read_i64(c + N_NEXT)
+    }
+    write_i64(out, k)
+    return out
+}
+
+@capabilities(ffi)
+fn ly_cell(row: i64, i: i64) -> i64 {
+    let mut c = read_i64(row + N_FIRST)
+    let mut k = 0
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) {
+            if k == i { return c }
+            k = k + 1
+        }
+        c = read_i64(c + N_NEXT)
+    }
+    return 0
+}
+
+@capabilities(ffi)
+fn ly_cells(rows: i64) -> i64 {
+    let mut most = 0
+    let mut r = 1
+    while r <= read_i64(rows) {
+        let mut k = 0
+        while ly_cell(read_i64(rows + r * 8), k) != 0 { k = k + 1 }
+        most = max(most, k)
+        r = r + 1
+    }
+    return most
+}
+
+// Collapsed borders are shared: half of each line belongs to the cell. A cell's
+// own style says its bottom line; the one above gives its top.
+@capabilities(ffi)
+fn ly_shared_line(rows: i64, r: i64, col: i64) -> i64 {
+    if r < 1 { return 0 }
+    let c = ly_cell(read_i64(rows + r * 8), col)
+    return if c == 0 { 0 } else { ly_st(c, S_BB) }
+}
+
+// Per column: smallest, widest, fixed width (-1), percent (-1, in millionths).
+@capabilities(ffi)
+fn ly_table_columns(rows: i64, cols: i64) -> i64 {
+    let out = ly_tmp(cols * 32 + 32)
+    let mut k = 0
+    while k < cols {
+        let col = out + k * 32
+        write_i64(col + 16, -1)
+        write_i64(col + 24, -1)
+        let mut r = 1
+        while r <= read_i64(rows) {
+            let c = ly_cell(read_i64(rows + r * 8), k)
+            if c != 0 {
+                let cs = read_i64(c + N_STYLE)
+                write_i64(col, max(read_i64(col), ly_intr_content(c)))
+                write_i64(col + 8, max(read_i64(col + 8), ly_content_width(c, cs, true) + ly_around_x(cs, 0)))
+                let w = read_i64(cs + S_WIDTH)
+                if w < L_EXPR { write_i64(col + 16, max(read_i64(col + 16), max(w, ly_around_x(cs, 0)))) }
+                elif w < L_AUTO { write_i64(col + 24, max(read_i64(col + 24), ln(w, 1000000))) }
+            }
+            r = r + 1
+        }
+        if read_i64(col + 16) >= 0 {
+            write_i64(col + 16, max(read_i64(col + 16), read_i64(col)))
+            write_i64(col + 8, read_i64(col + 16))
+        }
+        k = k + 1
+    }
+    return out
+}
+
+@capabilities(ffi)
+fn ly_table_width(n: i64, want_max: bool) -> i64 {
+    let rows = ly_rows(n)
+    let cols = ly_cells(rows)
+    let info = ly_table_columns(rows, cols)
+    let mut sum = 0
+    let mut k = 0
+    while k < cols {
+        sum = sum + read_i64(info + k * 32 + (if want_max { 8 } else { 0 }))
+        k = k + 1
+    }
+    return sum
+}
+
+// The widths of the columns when the table is `width` wide (Chromium's automatic
+// layout: from the smallest towards percentages, fixed widths and the widest).
+@capabilities(ffi)
+fn ly_column_widths(info: i64, cols: i64, width: i64) -> i64 {
+    let out = ly_tmp(cols * 8 + 8)
+    // what every column has at each step: smallest, percent, fixed, widest
+    let steps = ly_tmp(cols * 32 + 32)
+    let sums = ly_tmp(32)
+    let mut k = 0
+    while k < cols {
+        let col = info + k * 32
+        let lo = read_i64(col)
+        let fixed = read_i64(col + 16)
+        let pct = read_i64(col + 24)
+        let at_pct = if pct >= 0 { max(lo, width * (pct / 1000) / 1000) } else { lo }
+        let at_fixed = if pct >= 0 { at_pct } elif fixed >= 0 { fixed } else { lo }
+        let at_max = if pct >= 0 { at_pct } elif fixed >= 0 { fixed } else { read_i64(col + 8) }
+        write_i64(steps + k * 32, lo)
+        write_i64(steps + k * 32 + 8, at_pct)
+        write_i64(steps + k * 32 + 16, at_fixed)
+        write_i64(steps + k * 32 + 24, at_max)
+        let mut i = 0
+        while i < 4 {
+            write_i64(sums + i * 8, read_i64(sums + i * 8) + read_i64(steps + k * 32 + i * 8))
+            i = i + 1
+        }
+        k = k + 1
+    }
+    let mut step = 0
+    while step < 4 and read_i64(sums + step * 8) < width { step = step + 1 }
+    k = 0
+    let mut given = 0
+    let mut seen = 0
+    if step == 0 {
+        while k < cols {
+            write_i64(out + k * 8, read_i64(steps + k * 32))
+            k = k + 1
+        }
+    }
+    elif step < 4 {
+        // between two steps: every column gets its share of the way
+        let way = read_i64(sums + step * 8) - read_i64(sums + (step - 1) * 8)
+        let gone = width - read_i64(sums + (step - 1) * 8)
+        while k < cols {
+            let a = read_i64(steps + k * 32 + (step - 1) * 8)
+            let b = read_i64(steps + k * 32 + step * 8)
+            seen = seen + (b - a)
+            let so_far = if way > 0 { gone * seen / way } else { 0 }
+            write_i64(out + k * 8, a + so_far - given)
+            given = so_far
+            k = k + 1
+        }
+    }
+    else {
+        // more than the widest: what is left goes to the columns without a width of
+        // their own, by how wide they are
+        let extra = width - read_i64(sums + 24)
+        let mut weight = 0
+        let mut free = 0
+        while k < cols {
+            if read_i64(info + k * 32 + 16) < 0 and read_i64(info + k * 32 + 24) < 0 {
+                weight = weight + read_i64(steps + k * 32 + 24)
+                free = free + 1
+            }
+            k = k + 1
+        }
+        k = 0
+        while k < cols {
+            let mine = read_i64(steps + k * 32 + 24)
+            let open = read_i64(info + k * 32 + 16) < 0 and read_i64(info + k * 32 + 24) < 0
+            let part = if free > 0 { if not open { 0 } elif weight > 0 { mine } else { 1 } } else { mine }
+            let all = if free > 0 { if weight > 0 { weight } else { free } } else { read_i64(sums + 24) }
+            seen = seen + part
+            let so_far = if all > 0 { extra * seen / all } else { 0 }
+            write_i64(out + k * 8, mine + so_far - given)
+            given = so_far
+            k = k + 1
+        }
+    }
+    return out
+}
+
+@capabilities(ffi)
+fn ly_table(n: i64, s: i64, cx: i64, cy: i64, cw: i64, inner: i64) -> i64 {
+    let rows = ly_rows(n)
+    let cols = ly_cells(rows)
+    let info = ly_table_columns(rows, cols)
+    let widths = ly_column_widths(info, cols, cw)
+    let collapse = read_i64(s + S_COLLAPSE) == 1
+    let count = read_i64(rows)
+    // what of the collapsed lines lies outside the cells belongs to the table
+    let mut y = 0
+    let mut r = 1
+    while r <= count {
+        let row = read_i64(rows + r * 8)
+        let mut high = 0
+        let mut base = 0
+        let mut k = 0
+        while k < cols {
+            let c = ly_cell(row, k)
+            if c != 0 {
+                let above = ly_shared_line(rows, r - 1, k)
+                let below = ly_st(c, S_BB)
+                // half of the line above and half of the one below are the cell's
+                let lines = if collapse { above / 2 + below / 2 } else { below }
+                let cs = read_i64(c + N_STYLE)
+                let h = ly_box(c, read_i64(widths + k * 8), -1, -1) - read_i64(cs + S_BT) - read_i64(cs + S_BB) + lines
+                high = max(high, h)
+            }
+            k = k + 1
+        }
+        let mut x = 0
+        k = 0
+        while k < cols {
+            let c = ly_cell(row, k)
+            if c != 0 {
+                let w = read_i64(widths + k * 8)
+                let cs = read_i64(c + N_STYLE)
+                let above = ly_shared_line(rows, r - 1, k)
+                let lines = if collapse { above / 2 + ly_st(c, S_BB) / 2 } else { ly_st(c, S_BB) }
+                let natural = ly_box(c, w, -1, -1) - read_i64(cs + S_BT) - read_i64(cs + S_BB) + lines
+                let cl = c
+                let shift = if read_i64(cs + S_VALIGN) == 1 { (high - natural) / 2 } else { 0 }
+                let down = shift + (if collapse { above / 2 } else { 0 })
+                if down != 0 { ly_move_all(c, down) }
+                write_i64(cl + LY_STAMP, 0)
+                write_i64(cl + L_H, high)
+                write_i64(cl + L_CH, high)
+                write_i64(cl + L_X, x)
+                write_i64(cl + L_Y, 0)
+                x = x + w
+            }
+            k = k + 1
+        }
+        kryos_mem_zero(row + L_X, 96)
+        write_i64(row + L_X, cx)
+        write_i64(row + L_Y, cy + y)
+        write_i64(row + L_W, x)
+        write_i64(row + L_H, high)
+        y = y + high
+        r = r + 1
+    }
+    // captions are out of the flow here
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) and ly_out(read_i64(c + N_STYLE)) {
+            write_i64(c + LY_SX, cx)
+            write_i64(c + LY_SY, cy)
+        }
+        c = read_i64(c + N_NEXT)
+    }
+    return y
+}
+
+// --- ::before and ::after ------------------------------------------------------------------------
+// A node for the box of a part, with its words; it is not in the tree's child lists.
+// app.css takes both out of the flow, which is all that is done with them.
+@capabilities(ffi)
+fn ly_part(n: i64, s: i64) -> i64 {
+    if s == 0 or read_i64(s + S_DISPLAY) == D_NONE or not ly_out(s) { return 0 }
+    let room = read_i64(LY + LY_ROOM)
+    let part = ar_take(room, N_SIZE)
+    write_i64(part + N_KIND, 1)
+    write_i64(part + N_PARENT, n)
+    write_i64(part + N_STYLE, s)
+    let size = read_i64(s + S_CONTENT_N)
+    if size > 0 {
+        let words = ar_take(room, N_SIZE)
+        write_i64(words + N_KIND, 2)
+        write_i64(words + N_PARENT, part)
+        write_i64(words + N_STYLE, s)
+        write_i64(words + N_TEXT, read_i64(s + S_CONTENT))
+        write_i64(words + N_TEXT_N, size)
+        write_i64(part + N_FIRST, words)
+        write_i64(part + N_LAST, words)
+    }
+    return part
+}
+
+// --- what is out of the flow ------------------------------------------------------------------------
+// Places everything absolute and fixed. (ox, oy) is where n stands in the window,
+// (bx, by, bw, bh) the box that percentages and left/top count from.
+@capabilities(ffi)
+fn ly_outside(n: i64, ox: i64, oy: i64, bx: i64, by: i64, bw: i64, bh: i64) {
+    let l = n
+    let s = read_i64(n + N_STYLE)
+    let mut cbx = bx
+    let mut cby = by
+    let mut cbw = bw
+    let mut cbh = bh
+    if read_i64(s + S_POSITION) != 0 {
+        let bt = read_i64(s + S_BT)
+        let bl = read_i64(s + S_BL)
+        cbx = ox + bl
+        cby = oy + bt
+        cbw = read_i64(l + L_W) - bl - read_i64(s + S_BR)
+        cbh = read_i64(l + L_H) - bt - read_i64(s + S_BB)
+    }
+    let before = ly_part(n, read_i64(n + N_BEFORE))
+    let after = ly_part(n, read_i64(n + N_AFTER))
+    write_i64(n + L_BEFORE, before)
+    write_i64(n + L_AFTER, after)
+    if before != 0 { ly_absolute(before, ox, oy, cbx, cby, cbw, cbh) }
+    if after != 0 { ly_absolute(after, ox, oy, cbx, cby, cbw, cbh) }
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) {
+            let cs = read_i64(c + N_STYLE)
+            let cl = c
+            let pos = read_i64(cs + S_POSITION)
+            if pos == 2 or pos == 3 {
+                let ww = read_i64(LY + LY_WIN_W)
+                let wh = read_i64(LY + LY_WIN_H)
+                if pos == 3 { ly_absolute(c, ox, oy, 0, 0, ww, wh) }
+                else { ly_absolute(c, ox, oy, cbx, cby, cbw, cbh) }
+            }
+            elif pos == 1 {
+                let left = ly_given(cs, S_LEFT, cbw)
+                let top = ly_given(cs, S_TOP, cbh)
+                if read_i64(cs + S_LEFT) != L_AUTO { write_i64(cl + L_X, read_i64(cl + L_X) + left) }
+                elif read_i64(cs + S_RIGHT) != L_AUTO { write_i64(cl + L_X, read_i64(cl + L_X) - ly_given(cs, S_RIGHT, cbw)) }
+                if read_i64(cs + S_TOP) != L_AUTO { write_i64(cl + L_Y, read_i64(cl + L_Y) + top) }
+                elif read_i64(cs + S_BOTTOM) != L_AUTO { write_i64(cl + L_Y, read_i64(cl + L_Y) - ly_given(cs, S_BOTTOM, cbh)) }
+            }
+            if not ly_replaced(c) { ly_outside(c, ox + read_i64(cl + L_X), oy + read_i64(cl + L_Y), cbx, cby, cbw, cbh) }
+        }
+        c = read_i64(c + N_NEXT)
+    }
+}
+
+@capabilities(ffi)
+fn ly_absolute(c: i64, ox: i64, oy: i64, bx: i64, by: i64, bw: i64, bh: i64) {
+    let cs = read_i64(c + N_STYLE)
+    let cl = c
+    let left = ly_given(cs, S_LEFT, bw)
+    let right = ly_given(cs, S_RIGHT, bw)
+    let top = ly_given(cs, S_TOP, bh)
+    let bottom = ly_given(cs, S_BOTTOM, bh)
+    let has_left = read_i64(cs + S_LEFT) != L_AUTO
+    let has_right = read_i64(cs + S_RIGHT) != L_AUTO
+    let has_top = read_i64(cs + S_TOP) != L_AUTO
+    let has_bottom = read_i64(cs + S_BOTTOM) != L_AUTO
+    let ml = ly_side(cs, S_ML, bw)
+    let mr = ly_side(cs, S_MR, bw)
+    let mt = ly_side(cs, S_MT, bw)
+    let mb = ly_side(cs, S_MB, bw)
+    let room = bw - (if has_left { left } else { 0 }) - (if has_right { right } else { 0 }) - ml - mr
+    let mut w = 0
+    if read_i64(cs + S_WIDTH) == L_AUTO and has_left and has_right and not ly_tag_is(c, "svg") { w = ly_limit_w(c, room, bw) }
+    else { w = ly_fit(c, bw, room) }
+    let mut force = -1
+    if read_i64(cs + S_HEIGHT) == L_AUTO and has_top and has_bottom and not ly_tag_is(c, "svg") { force = max(bh - top - bottom - mt - mb, 0) }
+    let h = ly_box(c, w, force, bh)
+    // where it would have stood, for the sides that say nothing
+    let mut x = read_i64(cl + LY_SX)
+    let mut y = read_i64(cl + LY_SY)
+    let p = read_i64(c + N_PARENT)
+    let ps = read_i64(p + N_STYLE)
+    let pd = read_i64(ps + S_DISPLAY)
+    if pd == D_FLEX or pd == D_INLINE_FLEX {
+        // as the only item of its flex container
+        let pl = p
+        let pw = read_i64(pl + L_W) - ly_around_x(ps, 0)
+        let ph = read_i64(pl + L_H) - ly_around_y(ps, 0)
+        let column = read_i64(ps + S_FLEX_DIR) == 1
+        let along = read_i64(ps + S_JUSTIFY)
+        let own = read_i64(cs + S_ALIGN_SELF)
+        let across = if own == A_NORMAL { read_i64(ps + S_ALIGN_ITEMS) } else { own }
+        let dx = if column { across } else { along }
+        let dy = if column { along } else { across }
+        if dx == A_CENTER { x = x + (pw - w) / 2 }
+        elif dx == A_END or dx == A_FLEX_END { x = x + pw - w }
+        if dy == A_CENTER { y = y + (ph - h) / 2 }
+        elif dy == A_END or dy == A_FLEX_END { y = y + ph - h }
+    }
+    if has_left { x = bx + left + ml - ox }
+    elif has_right { x = bx + bw - right - mr - w - ox }
+    else { x = x + ml }
+    if has_top { y = by + top + mt - oy }
+    elif has_bottom { y = by + bh - bottom - mb - h - oy }
+    else { y = y + mt }
+    write_i64(cl + L_X, x)
+    write_i64(cl + L_Y, y)
+}
+
+// --- what sticks out -------------------------------------------------------------------------------
+// The size of what is in every box: how far its content reaches, for scrolling.
+// `reach` gets the right and bottom edge of n and all that shows outside it.
+@capabilities(ffi)
+fn ly_extent(n: i64, reach: i64) {
+    let l = n
+    let s = read_i64(n + N_STYLE)
+    let bt = read_i64(s + S_BT)
+    let bl = read_i64(s + S_BL)
+    let mut right = 0
+    let mut bottom = 0
+    let pr = ly_side(s, S_PR, read_i64(l + L_W))
+    let pb = ly_side(s, S_PB, read_i64(l + L_W))
+    let mine = ly_tmp(16)
+    let mut p = read_i64(l + L_LINES)
+    while p != 0 {
+        right = max(right, max(read_i64(p + LN_X) + read_i64(p + LN_W), read_i64(p + LN_REACH)) + pr)
+        bottom = max(bottom, read_i64(p + LN_TOP) + read_i64(p + LN_H) + pb)
+        p = read_i64(p)
+    }
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 and ly_shown(c) and not ly_replaced(n) {
+            let cl = c
+            ly_extent(c, mine)
+            let cs = read_i64(c + N_STYLE)
+            if read_i64(cs + S_POSITION) != 3 {
+                let flow = not ly_out(cs)
+                right = max(right, read_i64(cl + L_X) + max(read_i64(mine), read_i64(cl + L_W) + (if flow { ly_side(cs, S_MR, 0) + pr } else { 0 })))
+                bottom = max(bottom, read_i64(cl + L_Y) + max(read_i64(mine + 8), read_i64(cl + L_H) + (if flow { ly_side(cs, S_MB, 0) + pb } else { 0 })))
+            }
+        }
+        c = read_i64(c + N_NEXT)
+    }
+    let cw = read_i64(l + L_CW)
+    let ch = read_i64(l + L_CH)
+    write_i64(l + L_SW, max(cw, right - bl))
+    write_i64(l + L_SH, max(ch, bottom - bt))
+    let clips = ly_clips(s)
+    write_i64(reach, if clips { read_i64(l + L_W) } else { max(read_i64(l + L_W), right) })
+    write_i64(reach + 8, if clips { read_i64(l + L_H) } else { max(read_i64(l + L_H), bottom) })
+}
+
+// --- the page ----------------------------------------------------------------------------------------
+// The pieces of an earlier drawing are gone or going: nothing may point to them, also not
+// what this one leaves out.
+@capabilities(ffi)
+fn ly_forget(root: i64) {
+    let mut n = root
+    while n != 0 {
+        if read_i64(n) == 1 {
+            write_i64(n + L_LINES, 0)
+            write_i64(n + L_SKIP, 0)
+            write_i64(n + L_BEFORE, 0)
+            write_i64(n + L_AFTER, 0)
+        }
+        n = d_after(n, root)
+    }
+}
+
+// Style and boxes for the whole tree in a window of w x h. lk_view comes first.
+@capabilities(ffi)
+fn ly_page(root: i64, w: i64, h: i64) {
+    let k = LY
+    let old = read_i64(k + LY_OLD)
+    write_i64(k + LY_OLD, read_i64(k + LY_ROOM))
+    write_i64(k + LY_ROOM, old)
+    ar_reset(old)
+    ar_reset(read_i64(k + LY_TMP))
+    write_i64(k + LY_NOW, read_i64(k + LY_NOW) + 1)
+    write_i64(k + LY_WIN_W, w)
+    write_i64(k + LY_WIN_H, h)
+    lk_all(root)
+    ly_forget(root)
+    let l = root
+    let s = read_i64(root + N_STYLE)
+    let width = ly_limit_w(root, w - ly_side(s, S_ML, w) - ly_side(s, S_MR, w), w)
+    ly_box(root, width, -1, h)
+    write_i64(l + L_X, ly_side(s, S_ML, w))
+    write_i64(l + L_Y, ly_side(s, S_MT, w))
+    ly_outside(root, read_i64(l + L_X), read_i64(l + L_Y), 0, 0, w, h)
+    let reach = ly_tmp(16)
+    ly_extent(root, reach)
+}

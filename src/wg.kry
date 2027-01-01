@@ -1,0 +1,1006 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// WireGuard, the side that starts the handshake (wireguard.com/protocol), and
+// the reader for its .conf files. No sockets, no adapter, no clock: time comes
+// in, datagrams and packets go out into the caller's memory.
+//
+// Needs runtime/src/wg.rs in the runtime.
+//
+// One state belongs to one server. It is not thread safe: one thread uses it,
+// or the caller holds a lock around every call.
+//
+//   now     milliseconds on a steady clock (mem_ms()), above 0
+//   sec     Unix seconds, nanos 0..999999999: only for handshake timestamps
+//
+// After every call that takes a state, call wg_tick until it gives 0, and call
+// it a few times a second besides. Every datagram goes to the one server.
+//
+// Buffers: `out` of wg_from_adapter and wg_tick holds WG_OUT bytes, `out` of
+// wg_from_network holds at least as many bytes as the datagram. No buffer may
+// overlap another.
+use mem
+use addr
+use std::ffi::{read_i32, read_i64, write_i32, write_i64}
+
+extern {
+    fn kryos_wg_public_key(priv32: i64, out32: i64) -> i64
+    fn kryos_wg_shared(priv32: i64, pub32: i64, out32: i64) -> i64
+    fn kryos_wg_hash(a: i64, a_len: i64, b: i64, b_len: i64, out32: i64) -> i64
+    fn kryos_wg_mac(key: i64, key_len: i64, data: i64, len: i64, out16: i64) -> i64
+    fn kryos_wg_hmac(key: i64, key_len: i64, data: i64, len: i64, out32: i64) -> i64
+    fn kryos_wg_seal(key32: i64, counter: i64, buf: i64, len: i64, ad: i64, ad_len: i64) -> i64
+    fn kryos_wg_open(key32: i64, counter: i64, buf: i64, len: i64, ad: i64, ad_len: i64) -> i64
+    fn kryos_wg_xopen(key32: i64, nonce24: i64, buf: i64, len: i64, ad: i64, ad_len: i64) -> i64
+    fn kryos_wg_same(a: i64, b: i64, n: i64) -> i64
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+    fn kryos_random_bytes(p: i64, n: i64) -> i32
+}
+
+// --- limits ------------------------------------------------------------------
+
+let WG_MTU_MAX = 1920
+let WG_OUT = 2048
+let WG_REKEY_AFTER = 120000
+let WG_REJECT_AFTER = 180000
+// receiving on a session this old starts a new one
+let WG_REKEY_ON_RECEIVE = 165000
+let WG_RETRY = 5000
+let WG_JITTER = 334
+let WG_GIVE_UP = 90000
+let WG_KEEPALIVE = 10000
+let WG_PEER_SILENT = 15000
+let WG_COOKIE_LIFE = 120000
+let WG_REKEY_MESSAGES = 1152921504606846976
+let WG_REJECT_MESSAGES = 4611686018427387904
+// replay window: 128 words of 64 bits, one word always being cleared
+let WG_WORDS = 128
+let WG_WINDOW = 8128
+
+// --- the state block ---------------------------------------------------------
+
+let W_MTU = 0
+let W_PERSIST = 8
+let W_REKEY_MSGS = 16
+let W_REJECT_MSGS = 24
+// 1: an initiation waits for its answer
+let W_HS = 32
+let W_HS_NEXT = 40
+let W_HS_STARTED = 48
+let W_HS_INDEX = 56
+let W_WANT = 64
+let W_LAST_INIT = 72
+let W_COOKIE_AT = 80
+let W_HAS_MAC1 = 88
+// when data went out that nothing has answered yet
+let W_UNANSWERED = 96
+let W_KEEP_DUE = 104
+let W_LAST_SENT = 112
+let W_Q_HEAD = 128
+let W_Q_COUNT = 136
+let W_CONFIRM = 144
+let W_TX = 152
+let W_RX = 160
+let W_HS_AT = 168
+let W_DROPPED = 176
+let W_ALLOWED_N = 184
+let W_CUR = 192
+// 32 byte keys and hashes, but cookie and last mac1 are 16
+let W_PRIV = 256
+let W_PUB = 288
+let W_PEER = 320
+let W_PSK = 352
+let W_STATIC = 384
+let W_MAC1_OUT = 416
+let W_MAC1_IN = 448
+let W_COOKIE_KEY = 480
+let W_COOKIE = 512
+let W_LAST_MAC1 = 528
+let W_EPRIV = 544
+let W_CK = 576
+let W_H = 608
+let W_CK0 = 640
+let W_H0 = 672
+// two sessions: the one in use and the one before
+let W_SESSIONS = 704
+let W_SESSION = 1136
+// AllowedIPs, 32 bytes each: prefix 16, family 4 or 6, bits
+let W_ALLOWED = 2976
+let WG_ALLOWED_MAX = 256
+let W_SCRATCH = 11168
+let W_QUEUE = 11552
+let WG_QUEUE = 32
+let WG_SLOT = 1928
+let W_SIZE = 73248
+
+// in a session
+let WS_VALID = 0
+let WS_BORN = 8
+let WS_COUNTER = 16
+let WS_LOCAL = 24
+let WS_REMOTE = 32
+let WS_LAST = 40
+let WS_SEND = 48
+let WS_RECV = 80
+let WS_BITS = 112
+
+// --- the .conf file ----------------------------------------------------------
+
+// mem: a block the accessors read; 0 when error is not "". ignored names the
+// commands the file wanted run, which knet never does.
+struct WgConf {
+    mem: i64,
+    error: str,
+    host: str,
+    port: i64,
+    mtu: i64,
+    keepalive: i64,
+    ignored: str
+}
+
+let WC_PRIV = 0
+let WC_PEER = 32
+let WC_PSK = 64
+let WC_ALLOWED_N = 96
+let WC_ADDRESS_N = 104
+let WC_DNS_N = 112
+let WC_ALLOWED = 128
+let WC_ADDRESS = 8320
+let WC_DNS = 8576
+let WC_SIZE = 8704
+let WG_ADDRESS_MAX = 8
+let WG_DNS_MAX = 8
+let WG_FILE_MAX = 65536
+
+// The text at p, n bytes, as read from disk: nothing about it is trusted. Free
+// the result with wg_conf_free. The caller zeroes its own copy of the text.
+@capabilities(ffi)
+fn wg_conf_read(p: i64, n: i64) -> WgConf {
+    if n <= 0 { return wg_conf_bad(0, "The file is empty.") }
+    if n > WG_FILE_MAX { return wg_conf_bad(0, "The file is too large to be a WireGuard configuration.") }
+    let mut i = 0
+    while i < n {
+        if ptr_byte_at(p + i, 0) == 0 { return wg_conf_bad(0, "This is not a plain text file.") }
+        i = i + 1
+    }
+    let c = mem_new(WC_SIZE)
+    let mut section = 0
+    let mut interfaces = 0
+    let mut peers = 0
+    let mut has_priv = false
+    let mut has_peer = false
+    let mut host = ""
+    let mut port = 0
+    let mut mtu = 1420
+    let mut keepalive = 0
+    let mut ignored = ""
+    let mut at = 0
+    if n >= 3 and ptr_byte_at(p, 0) == 239 and ptr_byte_at(p, 1) == 187 and ptr_byte_at(p, 2) == 191 { at = 3 }
+    let mut line = 0
+    while at < n {
+        line = line + 1
+        let mut end = at
+        while end < n and ptr_byte_at(p + end, 0) != 10 { end = end + 1 }
+        let mut stop = at
+        while stop < end and ptr_byte_at(p + stop, 0) != 35 { stop = stop + 1 }
+        let mut a = at
+        at = end + 1
+        while a < stop and wg_blank(ptr_byte_at(p + a, 0)) { a = a + 1 }
+        while stop > a and wg_blank(ptr_byte_at(p + stop - 1, 0)) { stop = stop - 1 }
+        if a == stop { continue }
+        if ptr_byte_at(p + a, 0) == 91 {
+            if wg_is(p + a, stop - a, "[interface]") {
+                section = 1
+                interfaces = interfaces + 1
+            } elif wg_is(p + a, stop - a, "[peer]") {
+                section = 2
+                peers = peers + 1
+            } else {
+                return wg_conf_bad(c, "Line " + to_string(line) + " starts a part that WireGuard files do not have.")
+            }
+            if interfaces > 1 { return wg_conf_bad(c, "The file has two [Interface] parts.") }
+            if peers > 1 { return wg_conf_bad(c, "The file lists more than one server, and knet takes one per file.") }
+            continue
+        }
+        let mut eq = a
+        while eq < stop and ptr_byte_at(p + eq, 0) != 61 { eq = eq + 1 }
+        if eq == stop or section == 0 { return wg_conf_bad(c, "Line " + to_string(line) + " is not a setting in a WireGuard file.") }
+        let mut kn = eq - a
+        while kn > 0 and wg_blank(ptr_byte_at(p + a + kn - 1, 0)) { kn = kn - 1 }
+        let k = p + a
+        let mut v = eq + 1
+        while v < stop and wg_blank(ptr_byte_at(p + v, 0)) { v = v + 1 }
+        let vp = p + v
+        let vn = stop - v
+        if section == 1 {
+            if wg_is(k, kn, "privatekey") {
+                if has_priv or not wg_key_text(vp, vn, c + WC_PRIV) { return wg_conf_bad(c, "The PrivateKey in the file is not a WireGuard key.") }
+                has_priv = true
+            } elif wg_is(k, kn, "address") {
+                if not wg_list(vp, vn, c + WC_ADDRESS, c + WC_ADDRESS_N, WG_ADDRESS_MAX) { return wg_conf_bad(c, "The Address in the file is not an IP address knet can use.") }
+            } elif wg_is(k, kn, "dns") {
+                if not wg_dns_list(vp, vn, c) { return wg_conf_bad(c, "The file names too many DNS servers.") }
+            } elif wg_is(k, kn, "mtu") {
+                mtu = wg_number(vp, vn)
+                if mtu < 576 or mtu > WG_MTU_MAX { return wg_conf_bad(c, "The MTU in the file must be a number from 576 to 1920.") }
+            } elif wg_is(k, kn, "postup") {
+                ignored = wg_note(ignored, "PostUp")
+            } elif wg_is(k, kn, "preup") {
+                ignored = wg_note(ignored, "PreUp")
+            } elif wg_is(k, kn, "postdown") {
+                ignored = wg_note(ignored, "PostDown")
+            } elif wg_is(k, kn, "predown") {
+                ignored = wg_note(ignored, "PreDown")
+            }
+        } else {
+            if wg_is(k, kn, "publickey") {
+                if has_peer or not wg_key_text(vp, vn, c + WC_PEER) { return wg_conf_bad(c, "The PublicKey in the file is not a WireGuard key.") }
+                has_peer = true
+            } elif wg_is(k, kn, "presharedkey") {
+                if not wg_key_text(vp, vn, c + WC_PSK) { return wg_conf_bad(c, "The PresharedKey in the file is not a WireGuard key.") }
+            } elif wg_is(k, kn, "allowedips") {
+                if not wg_list(vp, vn, c + WC_ALLOWED, c + WC_ALLOWED_N, WG_ALLOWED_MAX) { return wg_conf_bad(c, "The AllowedIPs in the file are not a list of networks knet can use.") }
+            } elif wg_is(k, kn, "endpoint") {
+                host = wg_endpoint_host(vp, vn)
+                port = wg_endpoint_port(vp, vn)
+                if host == "" or port < 1 { return wg_conf_bad(c, "The Endpoint in the file is not a server name or address with a port.") }
+            } elif wg_is(k, kn, "persistentkeepalive") {
+                keepalive = wg_number(vp, vn)
+                if wg_is(vp, vn, "off") { keepalive = 0 }
+                if keepalive < 0 or keepalive > 65535 { return wg_conf_bad(c, "The PersistentKeepalive in the file is not a number of seconds.") }
+            }
+        }
+    }
+    if interfaces == 0 or not has_priv { return wg_conf_bad(c, "The file has no PrivateKey under [Interface].") }
+    if read_i64(c + WC_ADDRESS_N) == 0 { return wg_conf_bad(c, "The file has no Address under [Interface].") }
+    if peers == 0 or not has_peer { return wg_conf_bad(c, "The file has no PublicKey under [Peer].") }
+    if port == 0 { return wg_conf_bad(c, "The file has no Endpoint under [Peer].") }
+    if read_i64(c + WC_ALLOWED_N) == 0 { return wg_conf_bad(c, "The file has no AllowedIPs under [Peer].") }
+    return WgConf { mem: c, error: "", host: host, port: port, mtu: mtu, keepalive: keepalive, ignored: ignored }
+}
+
+// The same for text already in a str.
+@capabilities(ffi)
+fn wg_conf_text(text: str) -> WgConf { return wg_conf_read(str_to_ptr(text), len(text)) }
+
+@capabilities(ffi)
+fn wg_conf_bad(c: i64, why: str) -> WgConf {
+    if c != 0 { wg_drop(c, WC_SIZE) }
+    return WgConf { mem: 0, error: why, host: "", port: 0, mtu: 0, keepalive: 0, ignored: "" }
+}
+
+@capabilities(ffi)
+fn wg_conf_free(conf: WgConf) {
+    if conf.mem != 0 { wg_drop(conf.mem, WC_SIZE) }
+}
+
+// Zeroes, then frees.
+@capabilities(ffi)
+fn wg_drop(p: i64, n: i64) {
+    kryos_mem_zero(p, n)
+    free_bytes(p, n)
+}
+
+@capabilities(ffi)
+fn wg_conf_addresses(conf: WgConf) -> i64 { return read_i64(conf.mem + WC_ADDRESS_N) }
+
+// Address i as 16 bytes at out16 (IPv4 as ::ffff:a.b.c.d); the prefix length in
+// its own family, or -1.
+@capabilities(ffi)
+fn wg_conf_address(conf: WgConf, i: i64, out16: i64) -> i64 {
+    if i < 0 or i >= wg_conf_addresses(conf) { return -1 }
+    let e = conf.mem + WC_ADDRESS + i * 32
+    addr_copy(out16, e)
+    return read_i64(e + 24)
+}
+
+@capabilities(ffi)
+fn wg_conf_dns_count(conf: WgConf) -> i64 { return read_i64(conf.mem + WC_DNS_N) }
+
+@capabilities(ffi)
+fn wg_conf_dns(conf: WgConf, i: i64, out16: i64) -> bool {
+    if i < 0 or i >= wg_conf_dns_count(conf) { return false }
+    addr_copy(out16, conf.mem + WC_DNS + i * 16)
+    return true
+}
+
+fn wg_blank(c: i64) -> bool { return c == 32 or c == 9 or c == 13 }
+
+// The n bytes at p are `word` (lower case), in any spelling of the letters.
+@capabilities(ffi)
+fn wg_is(p: i64, n: i64, word: str) -> bool {
+    if n != len(word) { return false }
+    let w = str_to_ptr(word)
+    let mut i = 0
+    while i < n {
+        let mut c = ptr_byte_at(p + i, 0)
+        if c >= 65 and c <= 90 { c = c + 32 }
+        if c != ptr_byte_at(w + i, 0) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn wg_note(list: str, name: str) -> str {
+    if list == "" { return name }
+    if contains(list, name) { return list }
+    return list + ", " + name
+}
+
+// A decimal number of up to 6 digits, or -1.
+@capabilities(ffi)
+fn wg_number(p: i64, n: i64) -> i64 {
+    if n < 1 or n > 6 { return -1 }
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        let c = ptr_byte_at(p + i, 0)
+        if c < 48 or c > 57 { return -1 }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn wg_b64(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return c - 65 }
+    if c >= 97 and c <= 122 { return c - 71 }
+    if c >= 48 and c <= 57 { return c + 4 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    return -1
+}
+
+// A key: 43 base64 characters and "=", giving 32 bytes.
+@capabilities(ffi)
+fn wg_key_text(p: i64, n: i64, out32: i64) -> bool {
+    if n != 44 or ptr_byte_at(p + 43, 0) != 61 { return false }
+    let mut bits = 0
+    let mut have = 0
+    let mut at = 0
+    let mut i = 0
+    while i < 43 {
+        let v = wg_b64(ptr_byte_at(p + i, 0))
+        if v < 0 { return false }
+        bits = ((bits << 6) | v) & 16777215
+        have = have + 6
+        if have >= 8 {
+            have = have - 8
+            put8(out32 + at, bits >> have)
+            at = at + 1
+        }
+        i = i + 1
+    }
+    // the two bits left over are zero in a true key
+    return at == 32 and (bits & 3) == 0
+}
+
+// Printable ASCII as a str, or "" (also when longer than `most`).
+@capabilities(ffi)
+fn wg_ascii(p: i64, n: i64, most: i64) -> str {
+    if n < 1 or n > most { return "" }
+    let mut i = 0
+    while i < n {
+        let c = ptr_byte_at(p + i, 0)
+        if c < 33 or c > 126 { return "" }
+        i = i + 1
+    }
+    return buf_to_str(p, n)
+}
+
+// One "address/bits" into a 32 byte entry. Without "/" the whole address.
+@capabilities(ffi)
+fn wg_network(p: i64, n: i64, e: i64) -> bool {
+    let mut slash = 0
+    while slash < n and ptr_byte_at(p + slash, 0) != 47 { slash = slash + 1 }
+    let text = wg_ascii(p, slash, 64)
+    if text == "" or not addr_read(text, e) { return false }
+    let mut family = 4
+    if contains(text, ":") { family = 6 }
+    let most = if family == 4 { 32 } else { 128 }
+    let mut bits = most
+    if slash < n { bits = wg_number(p + slash + 1, n - slash - 1) }
+    if bits < 0 or bits > most { return false }
+    write_i64(e + 16, family)
+    write_i64(e + 24, bits)
+    return true
+}
+
+// Comma separated networks, added to what is there. Empty items are passed over.
+@capabilities(ffi)
+fn wg_list(p: i64, n: i64, entries: i64, count: i64, most: i64) -> bool {
+    let mut i = 0
+    while i < n {
+        let mut end = i
+        while end < n and ptr_byte_at(p + end, 0) != 44 { end = end + 1 }
+        let mut a = i
+        let mut b = end
+        while a < b and wg_blank(ptr_byte_at(p + a, 0)) { a = a + 1 }
+        while b > a and wg_blank(ptr_byte_at(p + b - 1, 0)) { b = b - 1 }
+        if b > a {
+            let k = read_i64(count)
+            if k >= most or not wg_network(p + a, b - a, entries + k * 32) { return false }
+            write_i64(count, k + 1)
+        }
+        i = end + 1
+    }
+    return true
+}
+
+// DNS also allows search domains among the addresses; those are passed over.
+@capabilities(ffi)
+fn wg_dns_list(p: i64, n: i64, c: i64) -> bool {
+    let mut i = 0
+    while i < n {
+        let mut end = i
+        while end < n and ptr_byte_at(p + end, 0) != 44 { end = end + 1 }
+        let mut a = i
+        let mut b = end
+        while a < b and wg_blank(ptr_byte_at(p + a, 0)) { a = a + 1 }
+        while b > a and wg_blank(ptr_byte_at(p + b - 1, 0)) { b = b - 1 }
+        let text = wg_ascii(p + a, b - a, 64)
+        let A = alloc(16)
+        let ok = text != "" and addr_read(text, A)
+        let k = read_i64(c + WC_DNS_N)
+        if ok and k < WG_DNS_MAX {
+            addr_copy(c + WC_DNS + k * 16, A)
+            write_i64(c + WC_DNS_N, k + 1)
+        }
+        free_bytes(A, 16)
+        if ok and k >= WG_DNS_MAX { return false }
+        i = end + 1
+    }
+    return true
+}
+
+// Where the last ":" of host:port is, or -1.
+@capabilities(ffi)
+fn wg_colon(p: i64, n: i64) -> i64 {
+    let mut i = n - 1
+    while i >= 0 {
+        if ptr_byte_at(p + i, 0) == 58 { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+// The host of host:port or [v6]:port, without brackets; "" when it is neither.
+@capabilities(ffi)
+fn wg_endpoint_host(p: i64, n: i64) -> str {
+    let colon = wg_colon(p, n)
+    if colon < 1 { return "" }
+    if ptr_byte_at(p, 0) == 91 {
+        if colon < 3 or ptr_byte_at(p + colon - 1, 0) != 93 { return "" }
+        let v6 = wg_ascii(p + 1, colon - 2, 64)
+        let A = alloc(16)
+        let ok = v6 != "" and contains(v6, ":") and addr_read(v6, A)
+        free_bytes(A, 16)
+        if ok { return v6 }
+        return ""
+    }
+    let host = wg_ascii(p, colon, 253)
+    if host == "" or contains(host, ":") or contains(host, "[") or not host_valid(host) { return "" }
+    return host
+}
+
+@capabilities(ffi)
+fn wg_endpoint_port(p: i64, n: i64) -> i64 {
+    let colon = wg_colon(p, n)
+    if colon < 0 { return -1 }
+    let port = wg_number(p + colon + 1, n - colon - 1)
+    if port > 65535 { return -1 }
+    return port
+}
+
+// --- the state ---------------------------------------------------------------
+
+// The newest handshake timestamp this process has sent, so it never goes back
+// even when the clock does: seconds, nanos.
+let WG_STAMP: i64 = mem_new(16)
+let WG_STAMP_LOCK: i64 = lock_new()
+
+// For a caller that keeps the last timestamp across starts.
+@capabilities(ffi)
+fn wg_stamp_floor(sec: i64, nanos: i64) {
+    let t = WG_STAMP
+    let l = WG_STAMP_LOCK
+    lock_take(l)
+    if sec > read_i64(t) or (sec == read_i64(t) and nanos > read_i64(t + 8)) {
+        write_i64(t, sec)
+        write_i64(t + 8, nanos)
+    }
+    lock_give(l)
+}
+
+// TAI64N of (sec, nanos), or one step past the last one sent. 12 bytes at out.
+@capabilities(ffi)
+fn wg_stamp(sec: i64, nanos: i64, out: i64) {
+    let t = WG_STAMP
+    let l = WG_STAMP_LOCK
+    lock_take(l)
+    let mut s = sec
+    let mut n = nanos
+    if n < 0 or n > 999999999 { n = 0 }
+    let last = read_i64(t)
+    let last_n = read_i64(t + 8)
+    if s < last or (s == last and n <= last_n) {
+        s = last
+        n = last_n + 1
+        if n > 999999999 {
+            s = s + 1
+            n = 0
+        }
+    }
+    write_i64(t, s)
+    write_i64(t + 8, n)
+    lock_give(l)
+    let v = 4611686018427387914 + s
+    put32(out, v >> 32)
+    put32(out + 4, v)
+    put32(out + 8, n)
+}
+
+// A state for the server of this file, or 0 when its keys cannot be used.
+// The conf may be freed afterwards.
+@capabilities(ffi)
+fn wg_new(conf: WgConf) -> i64 {
+    if conf.mem == 0 { return 0 }
+    let s = mem_new(W_SIZE)
+    let c = conf.mem
+    write_i64(s + W_MTU, conf.mtu)
+    write_i64(s + W_PERSIST, conf.keepalive * 1000)
+    write_i64(s + W_REKEY_MSGS, WG_REKEY_MESSAGES)
+    write_i64(s + W_REJECT_MSGS, WG_REJECT_MESSAGES)
+    kryos_mem_copy(s + W_PRIV, c + WC_PRIV, 32)
+    kryos_mem_copy(s + W_PEER, c + WC_PEER, 32)
+    kryos_mem_copy(s + W_PSK, c + WC_PSK, 32)
+    let n = read_i64(c + WC_ALLOWED_N)
+    write_i64(s + W_ALLOWED_N, n)
+    kryos_mem_copy(s + W_ALLOWED, c + WC_ALLOWED, n * 32)
+    if kryos_wg_public_key(s + W_PRIV, s + W_PUB) != 1 or kryos_wg_shared(s + W_PRIV, s + W_PEER, s + W_STATIC) != 1 {
+        wg_drop(s, W_SIZE)
+        return 0
+    }
+    let t = s + W_SCRATCH
+    wg_label_key("mac1----", s + W_PEER, s + W_MAC1_OUT)
+    wg_label_key("mac1----", s + W_PUB, s + W_MAC1_IN)
+    wg_label_key("cookie--", s + W_PEER, s + W_COOKIE_KEY)
+    wg_text_hash("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s", t, 0, s + W_CK0)
+    wg_text_hash("WireGuard v1 zx2c4 Jason@zx2c4.com", s + W_CK0, 1, s + W_H0)
+    kryos_wg_hash(s + W_H0, 32, s + W_PEER, 32, s + W_H0)
+    return s
+}
+
+// HASH(label || key32)
+@capabilities(ffi)
+fn wg_label_key(label: str, key32: i64, out32: i64) {
+    kryos_wg_hash(str_to_ptr(label), len(label), key32, 32, out32)
+}
+
+// with == 0: HASH(text). Else HASH(before32 || text).
+@capabilities(ffi)
+fn wg_text_hash(text: str, before32: i64, with: i64, out32: i64) {
+    kryos_wg_hash(before32, with * 32, str_to_ptr(text), len(text), out32)
+}
+
+@capabilities(ffi)
+fn wg_free(s: i64) {
+    if s != 0 { wg_drop(s, W_SIZE) }
+}
+
+// Ask for a handshake now rather than with the first packet.
+@capabilities(ffi)
+fn wg_want(s: i64) { write_i64(s + W_WANT, 1) }
+
+// Lower limits on the number of messages per session, for tests.
+@capabilities(ffi)
+fn wg_message_limits(s: i64, rekey_after: i64, reject_after: i64) {
+    write_i64(s + W_REKEY_MSGS, rekey_after)
+    write_i64(s + W_REJECT_MSGS, reject_after)
+}
+
+// True while there is a session that packets may go through.
+@capabilities(ffi)
+fn wg_up(s: i64, now: i64) -> bool {
+    return wg_usable(s, wg_session(s, read_i64(s + W_CUR)), now)
+}
+
+// When the last handshake succeeded (on the steady clock), 0 never.
+@capabilities(ffi)
+fn wg_handshake_at(s: i64) -> i64 { return read_i64(s + W_HS_AT) }
+// Bytes of IP packets sent and received, and packets dropped on the way out.
+@capabilities(ffi)
+fn wg_tx(s: i64) -> i64 { return read_i64(s + W_TX) }
+@capabilities(ffi)
+fn wg_rx(s: i64) -> i64 { return read_i64(s + W_RX) }
+@capabilities(ffi)
+fn wg_dropped(s: i64) -> i64 { return read_i64(s + W_DROPPED) }
+
+fn wg_session(s: i64, i: i64) -> i64 { return s + W_SESSIONS + (i & 1) * W_SESSION }
+
+@capabilities(ffi)
+fn wg_usable(s: i64, k: i64, now: i64) -> bool {
+    return read_i64(k + WS_VALID) == 1 and now - read_i64(k + WS_BORN) < WG_REJECT_AFTER and read_i64(k + WS_COUNTER) < read_i64(s + W_REJECT_MSGS)
+}
+
+// --- the handshake -----------------------------------------------------------
+
+// Scratch: 0 prk, 32 t1 and its counter byte, 72 k, 104 dh, 136 third output,
+// 168 ck, 200 h, 232 sealed empty, 256 ephemeral, 288 random, 320 cookie.
+
+// KDF with 1 to 3 outputs (0 for one not wanted). out1 may be ck.
+@capabilities(ffi)
+fn wg_kdf(s: i64, ck: i64, input: i64, n: i64, out1: i64, out2: i64, out3: i64) {
+    let prk = s + W_SCRATCH
+    let t = prk + 32
+    kryos_wg_hmac(ck, 32, input, n, prk)
+    put8(t, 1)
+    kryos_wg_hmac(prk, 32, t, 1, t)
+    kryos_mem_copy(out1, t, 32)
+    if out2 != 0 {
+        put8(t + 32, 2)
+        kryos_wg_hmac(prk, 32, t, 33, t)
+        kryos_mem_copy(out2, t, 32)
+    }
+    if out3 != 0 {
+        put8(t + 32, 3)
+        kryos_wg_hmac(prk, 32, t, 33, t)
+        kryos_mem_copy(out3, t, 32)
+    }
+    kryos_mem_zero(prk, 72)
+}
+
+// A new initiation, 148 bytes at out. 0 when the system gives no random bytes.
+@capabilities(ffi, crypto)
+fn wg_initiate(s: i64, now: i64, sec: i64, nanos: i64, out: i64) -> i64 {
+    let t = s + W_SCRATCH
+    let k = t + 72
+    let dh = t + 104
+    let rnd = t + 288
+    let ck = s + W_CK
+    let h = s + W_H
+    if kryos_random_bytes(s + W_EPRIV, 32) != 0 or kryos_random_bytes(rnd, 8) != 0 { return 0 }
+    let mut index = read_i32(rnd) & 4294967295
+    while index == read_i64(wg_session(s, 0) + WS_LOCAL) or index == read_i64(wg_session(s, 1) + WS_LOCAL) {
+        index = (index + 1) & 4294967295
+    }
+    let jitter = (read_i32(rnd + 4) & 65535) % WG_JITTER
+
+    kryos_mem_zero(out, 148)
+    write_i32(out, 1)
+    write_i32(out + 4, index)
+    if kryos_wg_public_key(s + W_EPRIV, out + 8) != 1 { return 0 }
+    kryos_mem_copy(ck, s + W_CK0, 32)
+    wg_kdf(s, ck, out + 8, 32, ck, 0, 0)
+    kryos_wg_hash(s + W_H0, 32, out + 8, 32, h)
+
+    if kryos_wg_shared(s + W_EPRIV, s + W_PEER, dh) != 1 { return 0 }
+    wg_kdf(s, ck, dh, 32, ck, k, 0)
+    kryos_mem_copy(out + 40, s + W_PUB, 32)
+    kryos_wg_seal(k, 0, out + 40, 32, h, 32)
+    kryos_wg_hash(h, 32, out + 40, 48, h)
+
+    wg_kdf(s, ck, s + W_STATIC, 32, ck, k, 0)
+    wg_stamp(sec, nanos, out + 88)
+    kryos_wg_seal(k, 0, out + 88, 12, h, 32)
+    kryos_wg_hash(h, 32, out + 88, 28, h)
+
+    kryos_wg_mac(s + W_MAC1_OUT, 32, out, 116, out + 116)
+    kryos_mem_copy(s + W_LAST_MAC1, out + 116, 16)
+    write_i64(s + W_HAS_MAC1, 1)
+    let cookie_at = read_i64(s + W_COOKIE_AT)
+    if cookie_at != 0 and now - cookie_at < WG_COOKIE_LIFE { kryos_wg_mac(s + W_COOKIE, 16, out, 132, out + 132) }
+    kryos_mem_zero(t, 384)
+
+    write_i64(s + W_HS, 1)
+    write_i64(s + W_HS_INDEX, index)
+    write_i64(s + W_HS_NEXT, now + WG_RETRY + jitter)
+    write_i64(s + W_LAST_INIT, now)
+    return 148
+}
+
+// The 92 byte answer. Nothing of the state changes unless it is wholly true.
+@capabilities(ffi)
+fn wg_response(s: i64, m: i64, now: i64) {
+    if read_i64(s + W_HS) != 1 or (read_i32(m + 8) & 4294967295) != read_i64(s + W_HS_INDEX) { return }
+    let t = s + W_SCRATCH
+    let k = t + 72
+    let dh = t + 104
+    let tau = t + 136
+    let ck = t + 168
+    let h = t + 200
+    let empty = t + 232
+    let e = t + 256
+    kryos_wg_mac(s + W_MAC1_IN, 32, m, 60, empty)
+    if kryos_wg_same(empty, m + 60, 16) != 1 { return }
+    kryos_mem_copy(e, m + 12, 32)
+    kryos_mem_copy(ck, s + W_CK, 32)
+    wg_kdf(s, ck, e, 32, ck, 0, 0)
+    kryos_wg_hash(s + W_H, 32, e, 32, h)
+    let mut ok = kryos_wg_shared(s + W_EPRIV, e, dh) == 1
+    if ok {
+        wg_kdf(s, ck, dh, 32, ck, 0, 0)
+        ok = kryos_wg_shared(s + W_PRIV, e, dh) == 1
+    }
+    if ok {
+        wg_kdf(s, ck, dh, 32, ck, 0, 0)
+        wg_kdf(s, ck, s + W_PSK, 32, ck, tau, k)
+        kryos_wg_hash(h, 32, tau, 32, h)
+        kryos_mem_copy(empty, m + 44, 16)
+        ok = kryos_wg_open(k, 0, empty, 16, h, 32) == 0
+    }
+    if ok {
+        // the older of the two goes; the one in use becomes the one before
+        let next = 1 - (read_i64(s + W_CUR) & 1)
+        let n = wg_session(s, next)
+        kryos_mem_zero(n, W_SESSION)
+        wg_kdf(s, ck, 0, 0, n + WS_SEND, n + WS_RECV, 0)
+        write_i64(n + WS_BORN, now)
+        write_i64(n + WS_LOCAL, read_i64(s + W_HS_INDEX))
+        write_i64(n + WS_REMOTE, read_i32(m + 4) & 4294967295)
+        write_i64(n + WS_LAST, -1)
+        write_i64(n + WS_VALID, 1)
+        write_i64(s + W_CUR, next)
+        write_i64(s + W_HS_AT, now)
+        wg_handshake_done(s)
+        write_i64(s + W_WANT, 0)
+        write_i64(s + W_UNANSWERED, 0)
+        write_i64(s + W_KEEP_DUE, 0)
+        if read_i64(s + W_Q_COUNT) == 0 { write_i64(s + W_CONFIRM, 1) }
+    }
+    kryos_mem_zero(t, 384)
+}
+
+// Forget the handshake in flight and its secrets.
+@capabilities(ffi)
+fn wg_handshake_done(s: i64) {
+    write_i64(s + W_HS, 0)
+    write_i64(s + W_HAS_MAC1, 0)
+    kryos_mem_zero(s + W_EPRIV, 96)
+}
+
+// The 64 byte cookie reply: kept for the next try, nothing is sent now.
+@capabilities(ffi)
+fn wg_cookie(s: i64, m: i64, now: i64) {
+    if read_i64(s + W_HAS_MAC1) != 1 or (read_i32(m + 4) & 4294967295) != read_i64(s + W_HS_INDEX) { return }
+    let box = s + W_SCRATCH + 320
+    kryos_mem_copy(box, m + 32, 32)
+    if kryos_wg_xopen(s + W_COOKIE_KEY, m + 8, box, 32, s + W_LAST_MAC1, 16) == 16 {
+        kryos_mem_copy(s + W_COOKIE, box, 16)
+        write_i64(s + W_COOKIE_AT, now)
+    }
+    kryos_mem_zero(box, 32)
+}
+
+// --- IP packets --------------------------------------------------------------
+
+// The length the IP header at p claims, or 0 when p, n bytes, is no whole IPv4
+// or IPv6 packet.
+@capabilities(ffi)
+fn wg_ip_len(p: i64, n: i64) -> i64 {
+    if n < 20 { return 0 }
+    let v = ptr_byte_at(p, 0)
+    if (v >> 4) == 4 {
+        let head = (v & 15) * 4
+        let total = get16(p + 2)
+        if head < 20 or total < head or total > n { return 0 }
+        return total
+    }
+    if (v >> 4) == 6 and n >= 40 {
+        let total = 40 + get16(p + 4)
+        if total > n { return 0 }
+        return total
+    }
+    return 0
+}
+
+// Is the source (from == true) or destination of this checked packet inside
+// AllowedIPs? An IPv4 address only matches IPv4 networks.
+@capabilities(ffi)
+fn wg_allowed(s: i64, p: i64, from: bool) -> bool {
+    let A = s + W_SCRATCH + 352
+    let mut family = 6
+    if (ptr_byte_at(p, 0) >> 4) == 4 {
+        family = 4
+        write_i64(A, 0)
+        put32(A + 8, 65535)
+        kryos_mem_copy(A + 12, if from { p + 12 } else { p + 16 }, 4)
+    } else {
+        kryos_mem_copy(A, if from { p + 8 } else { p + 24 }, 16)
+    }
+    let n = read_i64(s + W_ALLOWED_N)
+    let mut i = 0
+    while i < n {
+        let e = s + W_ALLOWED + i * 32
+        if read_i64(e + 16) == family {
+            let bits = read_i64(e + 24)
+            // all of it: the usual case, without looking at a byte
+            if bits == 0 { return true }
+            if addr_in(A, e, if family == 4 { bits + 96 } else { bits }) { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// --- going out ---------------------------------------------------------------
+
+// A transport message around the n bytes at p (0: a keepalive), in session k.
+@capabilities(ffi)
+fn wg_transport(s: i64, k: i64, p: i64, n: i64, out: i64, now: i64) -> i64 {
+    let mtu = read_i64(s + W_MTU)
+    let mut full = (n + 15) & -16
+    if full > mtu { full = mtu }
+    if n > 0 { kryos_mem_copy(out + 16, p, n) }
+    if full > n { kryos_mem_zero(out + 16 + n, full - n) }
+    let counter = read_i64(k + WS_COUNTER)
+    write_i32(out, 4)
+    write_i32(out + 4, read_i64(k + WS_REMOTE))
+    write_i64(out + 8, counter)
+    if kryos_wg_seal(k + WS_SEND, counter, out + 16, full, 0, 0) != full + 16 { return 0 }
+    write_i64(k + WS_COUNTER, counter + 1)
+    write_i64(s + W_LAST_SENT, now)
+    write_i64(s + W_KEEP_DUE, 0)
+    write_i64(s + W_CONFIRM, 0)
+    if n > 0 {
+        write_i64(s + W_TX, read_i64(s + W_TX) + n)
+        if read_i64(s + W_UNANSWERED) == 0 { write_i64(s + W_UNANSWERED, now) }
+    }
+    if counter >= read_i64(s + W_REKEY_MSGS) or now - read_i64(k + WS_BORN) >= WG_REKEY_AFTER { write_i64(s + W_WANT, 1) }
+    return full + 32
+}
+
+// One packet from the adapter. The datagram to send, or 0: dropped, or kept
+// until there is a session (wg_tick then gives it out).
+@capabilities(ffi)
+fn wg_from_adapter(s: i64, p: i64, n: i64, out: i64, now: i64) -> i64 {
+    let mtu = read_i64(s + W_MTU)
+    let mut size = wg_ip_len(p, n)
+    if size == 0 or size > mtu or not wg_allowed(s, p, false) {
+        write_i64(s + W_DROPPED, read_i64(s + W_DROPPED) + 1)
+        return 0
+    }
+    let k = wg_session(s, read_i64(s + W_CUR))
+    if read_i64(s + W_Q_COUNT) == 0 and wg_usable(s, k, now) { return wg_transport(s, k, p, size, out, now) }
+    // keep it; when full the oldest goes
+    let mut head = read_i64(s + W_Q_HEAD)
+    let mut count = read_i64(s + W_Q_COUNT)
+    if count == WG_QUEUE {
+        head = (head + 1) % WG_QUEUE
+        count = count - 1
+        write_i64(s + W_DROPPED, read_i64(s + W_DROPPED) + 1)
+    }
+    let slot = s + W_QUEUE + ((head + count) % WG_QUEUE) * WG_SLOT
+    write_i64(slot, size)
+    kryos_mem_copy(slot + 8, p, size)
+    write_i64(s + W_Q_HEAD, head)
+    write_i64(s + W_Q_COUNT, count + 1)
+    if not wg_usable(s, k, now) { write_i64(s + W_WANT, 1) }
+    return 0
+}
+
+// What is due: the next datagram to send, or 0.
+@capabilities(ffi, crypto)
+fn wg_tick(s: i64, now: i64, sec: i64, nanos: i64, out: i64) -> i64 {
+    let mut i = 0
+    while i < 2 {
+        let old = wg_session(s, i)
+        if read_i64(old + WS_VALID) == 1 and now - read_i64(old + WS_BORN) >= WG_REJECT_AFTER { kryos_mem_zero(old, W_SESSION) }
+        i = i + 1
+    }
+    let k = wg_session(s, read_i64(s + W_CUR))
+    let up = wg_usable(s, k, now)
+    let persist = read_i64(s + W_PERSIST)
+    let silent = read_i64(s + W_UNANSWERED)
+    if silent != 0 and now - silent >= WG_PEER_SILENT {
+        write_i64(s + W_WANT, 1)
+        write_i64(s + W_UNANSWERED, 0)
+    }
+    if read_i64(s + W_HS) == 1 {
+        if now >= read_i64(s + W_HS_NEXT) {
+            if now - read_i64(s + W_HS_STARTED) >= WG_GIVE_UP {
+                wg_handshake_done(s)
+                write_i64(s + W_WANT, 0)
+                write_i64(s + W_DROPPED, read_i64(s + W_DROPPED) + read_i64(s + W_Q_COUNT))
+                kryos_mem_zero(s + W_QUEUE, WG_QUEUE * WG_SLOT)
+                write_i64(s + W_Q_COUNT, 0)
+            } else {
+                return wg_initiate(s, now, sec, nanos, out)
+            }
+        }
+    } elif read_i64(s + W_WANT) == 1 or (persist > 0 and not up) {
+        let last = read_i64(s + W_LAST_INIT)
+        if last == 0 or now - last >= WG_RETRY {
+            write_i64(s + W_HS_STARTED, now)
+            return wg_initiate(s, now, sec, nanos, out)
+        }
+    }
+    if not up { return 0 }
+    let count = read_i64(s + W_Q_COUNT)
+    if count > 0 {
+        let head = read_i64(s + W_Q_HEAD)
+        let slot = s + W_QUEUE + head * WG_SLOT
+        let n = read_i64(slot)
+        let made = wg_transport(s, k, slot + 8, n, out, now)
+        kryos_mem_zero(slot, n + 8)
+        write_i64(s + W_Q_HEAD, (head + 1) % WG_QUEUE)
+        write_i64(s + W_Q_COUNT, count - 1)
+        return made
+    }
+    let due = read_i64(s + W_KEEP_DUE)
+    if read_i64(s + W_CONFIRM) == 1 or (due != 0 and now >= due) or (persist > 0 and now - read_i64(s + W_LAST_SENT) >= persist) {
+        return wg_transport(s, k, 0, 0, out, now)
+    }
+    return 0
+}
+
+// --- coming in ---------------------------------------------------------------
+
+// May this counter still be taken? Changes nothing.
+@capabilities(ffi)
+fn wg_fresh(k: i64, counter: i64) -> bool {
+    let last = read_i64(k + WS_LAST)
+    if counter > last { return true }
+    if last - counter >= WG_WINDOW { return false }
+    let word = read_i64(k + WS_BITS + ((counter >> 6) & (WG_WORDS - 1)) * 8)
+    return ((word >> (counter & 63)) & 1) == 0
+}
+
+// Call only for a counter wg_fresh allowed, after the message proved true.
+@capabilities(ffi)
+fn wg_mark(k: i64, counter: i64) {
+    let last = read_i64(k + WS_LAST)
+    if counter > last {
+        let from = if last < 0 { 0 } else { last >> 6 }
+        let mut steps = (counter >> 6) - from
+        if steps > WG_WORDS { steps = WG_WORDS }
+        let mut i = 1
+        while i <= steps {
+            write_i64(k + WS_BITS + ((from + i) & (WG_WORDS - 1)) * 8, 0)
+            i = i + 1
+        }
+        write_i64(k + WS_LAST, counter)
+    }
+    let at = k + WS_BITS + ((counter >> 6) & (WG_WORDS - 1)) * 8
+    write_i64(at, read_i64(at) | (1 << (counter & 63)))
+}
+
+@capabilities(ffi)
+fn wg_data(s: i64, m: i64, n: i64, out: i64, now: i64) -> i64 {
+    let index = read_i32(m + 4) & 4294967295
+    let mut k = wg_session(s, read_i64(s + W_CUR))
+    if read_i64(k + WS_VALID) != 1 or read_i64(k + WS_LOCAL) != index {
+        k = wg_session(s, 1 - read_i64(s + W_CUR))
+        if read_i64(k + WS_VALID) != 1 or read_i64(k + WS_LOCAL) != index { return 0 }
+    }
+    let age = now - read_i64(k + WS_BORN)
+    let counter = read_i64(m + 8)
+    if age >= WG_REJECT_AFTER or counter < 0 or counter >= read_i64(s + W_REJECT_MSGS) or not wg_fresh(k, counter) { return 0 }
+    kryos_mem_copy(out, m + 16, n - 16)
+    let plain = kryos_wg_open(k + WS_RECV, counter, out, n - 16, 0, 0)
+    if plain < 0 { return 0 }
+    wg_mark(k, counter)
+    write_i64(s + W_UNANSWERED, 0)
+    if age >= WG_REKEY_ON_RECEIVE and k == wg_session(s, read_i64(s + W_CUR)) { write_i64(s + W_WANT, 1) }
+    // a keepalive
+    if plain == 0 { return 0 }
+    if read_i64(s + W_KEEP_DUE) == 0 { write_i64(s + W_KEEP_DUE, now + WG_KEEPALIVE) }
+    let size = wg_ip_len(out, plain)
+    if size == 0 or not wg_allowed(s, out, true) { return 0 }
+    write_i64(s + W_RX, read_i64(s + W_RX) + size)
+    return size
+}
+
+// One datagram from the server. The length of the IP packet now at out, for the
+// adapter, or 0. Anything may be in the datagram.
+@capabilities(ffi)
+fn wg_from_network(s: i64, m: i64, n: i64, out: i64, now: i64) -> i64 {
+    if n < 32 or n > 65535 { return 0 }
+    // the type and three zero bytes
+    let kind = read_i32(m) & 4294967295
+    if kind == 4 { return wg_data(s, m, n, out, now) }
+    if kind == 2 and n == 92 { wg_response(s, m, now) }
+    if kind == 3 and n == 64 { wg_cookie(s, m, now) }
+    // 1 would be the server starting a handshake, which this side does not answer
+    return 0
+}

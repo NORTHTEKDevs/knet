@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Recorded states through look (and lay): builds the recorded tree, computes, and
+// prints for each state one line of JSON with the styles and boxes.
+//   box.exe <file with a path of a state on each line>
+use mem
+use json
+use doc
+use store
+use gfx
+use look
+use lay
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, buf_len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+    fn kryos_time_steady_millis() -> i64
+    fn kryos_mem_zero(p: i64, n: i64) -> i64
+}
+
+let ROOM = 8388608
+
+@capabilities(all)
+fn read_into(path: str, buf: i64) -> i64 {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 { return -1 }
+    let mut n = 0
+    while n < ROOM {
+        let got = kryos_file_read(fd, buf + n, ROOM - n)
+        if got <= 0 { break }
+        n = n + got
+    }
+    kryos_file_close(fd)
+    return n
+}
+
+// The recorded node as a node of ours.
+@capabilities(all)
+fn build(j: i64) -> i64 {
+    if jkind(j) == 5 { return say(js(j, "")) }
+    if jis(j, "w") { return say(js(j, "w")) }
+    let n = d_new(1)
+    d_head(n, js(j, "t"))
+    let mut a = jfirst(jm(j, "a"))
+    while a != 0 {
+        let name = jname(a)
+        if name == "style" {
+            for one in split(js(a, ""), ";") {
+                let at = split(one, ":")
+                if len(at) == 2 { css(n, trim(at[0]), trim(at[1])) }
+            }
+        }
+        else { put(n, name, js(a, "")) }
+        a = jnext(a)
+    }
+    let mut flags = 0
+    if jis(j, "hov") { flags = flags | 1 }
+    let foc = ji(j, "foc")
+    if foc != 0 { flags = flags | 4 }
+    if foc == 2 { flags = flags | 2 }
+    write_i64(n + N_FLAGS, flags)
+    let mut c = jfirst(jm(j, "c"))
+    while c != 0 {
+        d_add(n, build(c))
+        c = jnext(c)
+    }
+    return n
+}
+
+@capabilities(ffi)
+fn within(root: i64) {
+    let mut n = root
+    while n != 0 {
+        if read_i64(n) == 1 and (read_i64(n + N_FLAGS) & 4) != 0 {
+            let mut at = n
+            while at != 0 {
+                write_i64(at + N_FLAGS, read_i64(at + N_FLAGS) | 8)
+                at = read_i64(at + N_PARENT)
+            }
+        }
+        n = d_after(n, root)
+    }
+}
+
+// --- writing -------------------------------------------------------------------------
+// Which number a style has in this line: 4096 places of pointer and number.
+@capabilities(ffi)
+fn number(table: i64, list: i64, s: i64) -> i64 {
+    if s == 0 { return -1 }
+    let mut at = (s >> 4) & 4095
+    loop {
+        let have = read_i64(table + at * 16)
+        if have == s { return read_i64(table + at * 16 + 8) }
+        if have == 0 { break }
+        at = (at + 1) & 4095
+    }
+    let i = read_i64(list)
+    write_i64(table + at * 16, s)
+    write_i64(table + at * 16 + 8, i)
+    write_i64(list, i + 1)
+    write_i64(list + 8 + i * 8, s)
+    return i
+}
+
+@capabilities(ffi)
+fn write_style(w: i64, s: i64) {
+    json_arr(w)
+    let mut at = 0
+    while at < S_SIZE_ALL {
+        let v = read_i64(s + at)
+        if at == S_VARS or at == S_COLS or at == S_ROWS { json_num(w, 0) }
+        elif at == S_CONTENT {
+            if v == 0 { json_null(w) } else { json_str(w, buf_to_str(v, read_i64(s + S_CONTENT_N))) }
+        }
+        elif at == S_IMAGE and v != 0 {
+            json_arr(w)
+            json_num(w, read_i64(v))
+            json_num(w, read_i64(v + 8))
+            json_num(w, read_i64(v + 16))
+            json_num(w, read_i64(v + 24))
+            json_arr_end(w)
+        }
+        elif at == S_SHADOW and v != 0 {
+            json_arr(w)
+            let mut i = 0
+            while i < read_i64(v) * 5 {
+                json_num(w, read_i64(v + 8 + i * 8))
+                i = i + 1
+            }
+            json_arr_end(w)
+        }
+        else { json_num(w, v) }
+        at = at + 8
+    }
+    json_arr_end(w)
+}
+
+@capabilities(ffi)
+fn write_elements(w: i64, n: i64, table: i64, list: i64) {
+    json_arr(w)
+    json_num(w, number(table, list, read_i64(n + N_STYLE)))
+    json_num(w, number(table, list, read_i64(n + N_BEFORE)))
+    json_num(w, number(table, list, read_i64(n + N_AFTER)))
+    let mut at = L_X
+    while at <= L_SH {
+        json_num(w, read_i64(n + at))
+        at = at + 8
+    }
+    json_num(w, read_i64(n + L_SKIP))
+    write_pieces(w, n)
+    // the words that are children of this element, in order
+    json_arr(w)
+    let mut k = read_i64(n + N_FIRST)
+    while k != 0 {
+        if read_i64(k) == 2 { json_num(w, k) }
+        k = read_i64(k + N_NEXT)
+    }
+    json_arr_end(w)
+    json_arr_end(w)
+    if d_is(n, "svg") { return }
+    let mut c = read_i64(n + N_FIRST)
+    while c != 0 {
+        if read_i64(c) == 1 { write_elements(w, c, table, list) }
+        c = read_i64(c + N_NEXT)
+    }
+}
+
+// The pieces of words in one block, each as: words, x, top, width, height, the node
+// they are of, from, to.
+@capabilities(ffi)
+fn write_pieces(w: i64, n: i64) {
+    json_arr(w)
+    let mut p = read_i64(n + L_LINES)
+    while p != 0 {
+        let node = read_i64(p + LN_NODE)
+        if read_i64(node) == 2 {
+            json_arr(w)
+            json_str(w, d_words(node))
+            json_num(w, read_i64(p + LN_X))
+            json_num(w, read_i64(p + LN_Y) - gt_up(read_i64(p + LN_FONT)))
+            json_num(w, read_i64(p + LN_W))
+            json_num(w, gt_up(read_i64(p + LN_FONT)) + gt_down(read_i64(p + LN_FONT)))
+            json_num(w, node)
+            json_num(w, read_i64(p + LN_FROM))
+            json_num(w, read_i64(p + LN_TO))
+            json_arr_end(w)
+        }
+        p = read_i64(p)
+    }
+    json_arr_end(w)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let buf = alloc(ROOM)
+    let n = read_into("../../../ui/app.css", buf)
+    let bad = lk_load(buf_to_str(buf, n))
+    eprintln("unread in app.css: " + to_string(bad))
+    let font_room = alloc(ROOM)
+    let font_n = read_into("../../../ui/fonts/inter.woff2", font_room)
+    if not gt_open(font_room, font_n) { println("no DirectWrite") }
+    let list_n = read_into(a[1], buf)
+    let paths = split(buf_to_str(buf, list_n), "\n")
+    let room = ar_new()
+    let table = mem_new(65536)
+    let list = mem_new(32776)
+    for path in paths {
+        if len(path) == 0 { continue }
+        let size = read_into(path, buf)
+        ar_reset(room)
+        let j = if size > 0 { j_read(room, buf, size) } else { 0 }
+        if j == 0 {
+            eprintln("cannot read " + path)
+            continue
+        }
+        ly_bars(640)
+        doc_begin()
+        let root = build(jm(j, "tree"))
+        // what the page told its lists: how much room there is, and on which side
+        for one in split(js(j, "root"), ";") {
+            let at = split(one, ":")
+            if len(at) == 2 { css(root, trim(at[0]), trim(at[1])) }
+        }
+        within(root)
+        let w_u = ji(j, "w") * 64
+        let h_u = ji(j, "h") * 64
+        lk_view(w_u, h_u, true)
+        gt_tick()
+        ly_page(root, w_u, h_u)
+        if len(a) > 2 {
+            // how long one drawing takes: the same tree again and again
+            let mut t = kryos_time_steady_millis()
+            let mut i = 0
+            while i < 100 {
+                gt_tick()
+                ly_page(root, w_u, h_u)
+                i = i + 1
+            }
+            let both = kryos_time_steady_millis() - t
+            t = kryos_time_steady_millis()
+            i = 0
+            while i < 100 {
+                lk_all(root)
+                i = i + 1
+            }
+            let style = kryos_time_steady_millis() - t
+            let mut count = 0
+            let mut e = root
+            while e != 0 {
+                if read_i64(e) == 1 { count = count + 1 }
+                e = d_after(e, root)
+            }
+            println(path + ": " + to_string(count) + " elements, style and layout " + to_string(both * 10) + " us, style alone " + to_string(style * 10) + " us")
+            continue
+        }
+        kryos_mem_zero(table, 65536)
+        write_i64(list, 0)
+        let w = json_new()
+        json_obj(w)
+        json_kstr(w, "file", path)
+        json_key(w, "el")
+        json_arr(w)
+        write_elements(w, root, table, list)
+        json_arr_end(w)
+        json_key(w, "st")
+        json_arr(w)
+        let mut i = 0
+        while i < read_i64(list) {
+            write_style(w, read_i64(list + 8 + i * 8))
+            i = i + 1
+        }
+        json_arr_end(w)
+        json_obj_end(w)
+        println(json_take(w))
+    }
+}

@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+use mem
+use rules
+use dns
+use dns_tests
+
+// Repeats the calls a running program makes, so memory.py can compare a short
+// run with a long one.
+@capabilities(ffi, fs:read)
+fn test_memory(rounds: i64) {
+    trackers_load("build/big-hosts.txt")
+    let q = alloc(512)
+    let a = alloc(512)
+    let out = alloc(512)
+    let ip = alloc(16)
+    let mut i = 0
+    while i < rounds {
+        let id = rule_add(2, "Churn.Example.org", 3)
+        rule_add(1, "C:\\x\\App.exe", 2)
+        rule_decide("C:\\Program Files\\Comet\\Comet.exe", "www.Example.org")
+        rule_decide("", "[2001:db8::1]")
+        trackers_has("x.doubleclick.net")
+        rule_seen("C:\\a\\b.exe")
+        rule_at(0)
+        rule_seen_at(0)
+        rule_remove(id)
+        let n = ask(q, 1, "mem.test", 1)
+        let m = reply_a(a, 1, "mem.test", 60, 60)
+        dns_question(q, n)
+        dns_learn(a, m, false)
+        dns_name_of(mapped(ip, 167772161))
+        dns_cache_put(q, n, a, m, 100)
+        dns_cache_get(q, n, out, 512, 100)
+        dns_blocked(q, n, out)
+        dns_query(out, "mem.test", 1)
+        i = i + 1
+    }
+    println("{rounds} rounds done")
+}

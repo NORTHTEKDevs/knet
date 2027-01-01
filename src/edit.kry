@@ -1,0 +1,964 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// What is typed and what is selected: fields, the choices of a select, the menu of the right
+// button, words on the page, the clipboard. The rest of the window is in pane.kry.
+use mem
+use win
+use doc
+use store
+use gfx
+use look
+use lay
+use draw
+use act
+use pane
+use v_model
+use std::ffi::{call0, call1, call2, read_i64, write_i64, write_i16, read_i16}
+
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_win_same(a: i64, b: i64, n: i64) -> i64
+}
+
+// --- fields ------------------------------------------------------------------------------------------
+@capabilities(all)
+fn ed_rec(n: i64) -> i64 {
+    let r = read_i64(n + N_NOW)
+    return if r != 0 { r } else { pn_rec(pn_key(n), true) }
+}
+
+@capabilities(all)
+fn ed_put(r: i64, p: i64, n: i64) {
+    if read_i64(r + R_TEXT) == 0 or n > read_i64(r + R_ROOM) {
+        let had = read_i64(r + R_TEXT)
+        let room = max(64, n * 2)
+        let to = alloc(room)
+        kryos_mem_copy(to, p, n)
+        if had != 0 { free_bytes(had, read_i64(r + R_ROOM)) }
+        write_i64(r + R_TEXT, to)
+        write_i64(r + R_ROOM, room)
+    }
+    else { kryos_mem_copy(read_i64(r + R_TEXT), p, n) }
+    write_i64(r + R_LEN, n)
+}
+
+// What is in it as a number that tells it from other texts, never 0.
+@capabilities(all)
+fn ed_mark(r: i64) -> i64 { return d_hash(read_i64(r + R_TEXT), read_i64(r + R_LEN)) + 1 }
+
+// A field takes the page's own value, except one being typed in whose value only knet knows, and
+// one that waits for knet's answer to what it said.
+@capabilities(all)
+fn pn_follow(n: i64) {
+    let r = pn_rec(pn_key(n), true)
+    write_i64(n + N_NOW, r)
+    write_i64(r + R_SEEN, max(read_i64(r + R_SEEN), pn(PN_TURN)))
+    if dr_type_is(n, "file") { return }
+    let new = read_i64(r + R_TEXT) == 0
+    let a = d_attr_find(n, dr_id(I_VALUE))
+    if a == 0 {
+        if new {
+            ed_put(r, r, 0)
+            write_i64(r + R_DONE, ed_mark(r))
+        }
+        return
+    }
+    let p = read_i64(a + 16)
+    let size = read_i64(a + 24)
+    if not new and act_unanswered(n) { return }
+    let given = d_hash(p, size) + 1
+    let moved = given != read_i64(r + R_GIVEN)
+    write_i64(r + R_GIVEN, given)
+    let differs = new or size != read_i64(r + R_LEN) or kryos_win_same(p, read_i64(r + R_TEXT), size) != 1
+    if not differs { return }
+    let here = pn_key(n) == pn(PN_WHO)
+    let typed = here and ed_mark(r) != read_i64(r + R_DONE)
+    if new or d_there(n, "data-in") or not here or (moved and not typed) {
+        ed_put(r, p, size)
+        ed_forget(r + R_BEFORE)
+        ed_forget(r + R_AGAIN)
+        write_i64(r + R_CARET, size)
+        write_i64(r + R_FROM, size)
+        write_i64(r + R_DONE, given)
+        pn_put(PN_DIRTY, 1)
+    }
+}
+
+@capabilities(all)
+fn pn_value(n: i64) -> str {
+    if n == 0 { return "" }
+    let r = pn_rec(pn_key(n), false)
+    if r == 0 or read_i64(r + R_TEXT) == 0 { return d_get(n, "value") }
+    if not d_is(n, "select") { return buf_to_str(read_i64(r + R_TEXT), read_i64(r + R_LEN)) }
+    return d_get(dr_option(n, read_i64(r + R_TEXT), read_i64(r + R_LEN)), "value")
+}
+
+// The page puts another text into a field.
+@capabilities(all)
+fn pn_give(n: i64, text: str) {
+    if n == 0 { return }
+    let r = pn_rec(pn_key(n), true)
+    ed_put(r, win_ptr(text), len(text))
+    ed_forget(r + R_BEFORE)
+    ed_forget(r + R_AGAIN)
+    write_i64(r + R_CARET, len(text))
+    write_i64(r + R_FROM, len(text))
+    write_i64(r + R_DONE, ed_mark(r))
+    pn_put(PN_DIRTY, 1)
+}
+
+@capabilities(all)
+fn pn_select_all() {
+    let n = pn_focused()
+    if pn_types(n) { ed_all(n) }
+}
+
+// It got the keyboard; by Tab all of it is selected.
+@capabilities(all)
+fn ed_begin(n: i64, all: bool) {
+    let r = ed_rec(n)
+    write_i64(r + R_DONE, ed_mark(r))
+    write_i64(r + R_KIND, 0)
+    ed_none()
+    if all { ed_all(n) }
+}
+
+// The value is final: the page hears of it, once.
+@capabilities(all)
+fn ed_said(n: i64) {
+    let r = ed_rec(n)
+    write_i64(r + R_SLIDE, 0)
+    let mark = ed_mark(r)
+    if mark == read_i64(r + R_DONE) { return }
+    write_i64(r + R_DONE, mark)
+    act_change(n)
+}
+
+@capabilities(all)
+fn ed_all(n: i64) {
+    let r = ed_rec(n)
+    write_i64(r + R_FROM, 0)
+    write_i64(r + R_CARET, read_i64(r + R_LEN))
+    pn_put(PN_DIRTY, 1)
+}
+
+// The byte before which a place x (u, in the window) lies in the field's text.
+@capabilities(all)
+fn ed_byte_at(n: i64, x: i64) -> i64 {
+    let r = ed_rec(n)
+    let p = read_i64(r + R_TEXT)
+    let size = read_i64(r + R_LEN)
+    if size == 0 { return 0 }
+    let place = pn_place(n)
+    let at = x - place.0 - read_i64(n + L_CX) + read_i64(r + R_SLIDE)
+    let run = dr_field_run(n, dr_font_of(read_i64(n + N_STYLE)), p, size)
+    // the first letter whose middle is behind it
+    let mut low = 0
+    let mut high = gt_count(run)
+    while low < high {
+        let mid = (low + high) / 2
+        if at * 32 < gt_x(run, mid) + gt_x(run, mid + 1) { high = mid } else { low = mid + 1 }
+    }
+    if not dr_type_is(n, "password") { return gt_at(run, low) }
+    let mut i = 0
+    for k in 0..low { i = min(size, i + gt_step(p, i, size)) }
+    return i
+}
+
+// The letter that begins behind byte i, and the one before it. Signs that are seen as one letter
+// are one; of a password every sign counts.
+@capabilities(all)
+fn ed_right(n: i64, i: i64) -> i64 {
+    let r = ed_rec(n)
+    let p = read_i64(r + R_TEXT)
+    let size = read_i64(r + R_LEN)
+    if i >= size { return size }
+    if dr_type_is(n, "password") { return i + gt_step(p, i, size) }
+    let run = dr_field_run(n, dr_font_of(read_i64(n + N_STYLE)), p, size)
+    return gt_at(run, dr_piece(run, i + 1))
+}
+
+@capabilities(all)
+fn ed_left(n: i64, i: i64) -> i64 {
+    let r = ed_rec(n)
+    let p = read_i64(r + R_TEXT)
+    if i <= 0 { return 0 }
+    if dr_type_is(n, "password") { return ed_before(p, i) }
+    let run = dr_field_run(n, dr_font_of(read_i64(n + N_STYLE)), p, read_i64(r + R_LEN))
+    return gt_at(run, max(0, dr_piece(run, i) - 1))
+}
+
+@capabilities(all)
+fn ed_caret_at(n: i64, x: i64, extend: bool) {
+    let r = ed_rec(n)
+    let at = ed_byte_at(n, x)
+    write_i64(r + R_CARET, at)
+    if not extend { write_i64(r + R_FROM, at) }
+    write_i64(r + R_KIND, 0)
+    pn_put(PN_BLINK, mem_ms())
+    pn_put(PN_DIRTY, 1)
+}
+
+@capabilities(all)
+fn ed_in_selection(n: i64, x: i64) -> bool {
+    let r = ed_rec(n)
+    let at = ed_byte_at(n, x)
+    let a = min(read_i64(r + R_FROM), read_i64(r + R_CARET))
+    let b = max(read_i64(r + R_FROM), read_i64(r + R_CARET))
+    return b > a and at >= a and at <= b
+}
+
+// Letters and digits, as a word has them.
+fn ed_wordy(c: i64) -> bool { return c >= 128 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 }
+
+@capabilities(all)
+fn ed_byte(p: i64, i: i64) -> i64 { return ptr_byte_at(p, i) & 255 }
+
+// The beginning of the letter before byte i.
+@capabilities(all)
+fn ed_before(p: i64, i: i64) -> i64 {
+    let mut at = i - 1
+    while at > 0 and (ed_byte(p, at) & 192) == 128 { at = at - 1 }
+    return max(0, at)
+}
+
+@capabilities(all)
+fn ed_word_before(p: i64, i: i64) -> i64 {
+    let mut at = i
+    while at > 0 and ed_byte(p, at - 1) == 32 { at = at - 1 }
+    if at == 0 { return 0 }
+    let kind = ed_wordy(ed_byte(p, at - 1))
+    while at > 0 and ed_byte(p, at - 1) != 32 and ed_wordy(ed_byte(p, at - 1)) == kind { at = at - 1 }
+    return at
+}
+
+@capabilities(all)
+fn ed_word_after(p: i64, i: i64, size: i64) -> i64 {
+    let mut at = i
+    if at < size and ed_byte(p, at) != 32 {
+        let kind = ed_wordy(ed_byte(p, at))
+        while at < size and ed_byte(p, at) != 32 and ed_wordy(ed_byte(p, at)) == kind { at = at + 1 }
+    }
+    while at < size and ed_byte(p, at) == 32 { at = at + 1 }
+    return at
+}
+
+// The word around byte i: from, to.
+@capabilities(all)
+fn ed_word_around(p: i64, i: i64, size: i64) -> (i64, i64) {
+    if size == 0 { return (0, 0) }
+    let at = min(i, size - 1)
+    let kind = ed_wordy(ed_byte(p, at))
+    let mut from = at
+    while from > 0 and ed_wordy(ed_byte(p, from - 1)) == kind and (kind or ed_byte(p, from - 1) == ed_byte(p, at)) { from = from - 1 }
+    let mut to = at
+    while to < size and ed_wordy(ed_byte(p, to)) == kind and (kind or ed_byte(p, to) == ed_byte(p, at)) { to = to + 1 }
+    while kind and to < size and ed_byte(p, to) == 32 { to = to + 1 }
+    return (from, to)
+}
+
+@capabilities(all)
+fn ed_word_here(n: i64) {
+    let r = ed_rec(n)
+    if dr_type_is(n, "password") {
+        ed_all(n)
+        return
+    }
+    let w = ed_word_around(read_i64(r + R_TEXT), read_i64(r + R_CARET), read_i64(r + R_LEN))
+    write_i64(r + R_FROM, w.0)
+    write_i64(r + R_CARET, w.1)
+    pn_put(PN_DIRTY, 1)
+}
+
+// The caret stays in view: how far the text is pushed out to the left.
+@capabilities(all)
+fn ed_slide(n: i64) {
+    let r = ed_rec(n)
+    let p = read_i64(r + R_TEXT)
+    let size = read_i64(r + R_LEN)
+    if size == 0 {
+        write_i64(r + R_SLIDE, 0)
+        return
+    }
+    let run = dr_field_run(n, dr_font_of(read_i64(n + N_STYLE)), p, size)
+    let x = dr_field_x(n, run, p, read_i64(r + R_CARET))
+    let wide = read_i64(n + L_CW) - 64
+    let mut slide = read_i64(r + R_SLIDE)
+    if x - slide > wide { slide = x - wide }
+    if x < slide { slide = x }
+    write_i64(r + R_SLIDE, max(0, min(slide, dr_field_x(n, run, p, size) - wide)))
+}
+
+// --- one step back ---
+// The text as it is now goes on top of a list (R_BEFORE or R_AGAIN): next, bytes, caret, where the
+// selection began, then the text. A hundred of them, or a megabyte.
+@capabilities(all)
+fn ed_keep(r: i64, list: i64) {
+    let n = read_i64(r + R_LEN)
+    let p = alloc(n + 32)
+    write_i64(p, read_i64(r + list))
+    write_i64(p + 8, n)
+    write_i64(p + 16, read_i64(r + R_CARET))
+    write_i64(p + 24, read_i64(r + R_FROM))
+    kryos_mem_copy(p + 32, read_i64(r + R_TEXT), n)
+    write_i64(r + list, p)
+    let mut at = p
+    let mut steps = 1
+    let mut size = n
+    while read_i64(at) != 0 {
+        steps = steps + 1
+        size = size + read_i64(read_i64(at) + 8)
+        if steps > 100 or size > 1048576 {
+            ed_forget(at)
+            break
+        }
+        at = read_i64(at)
+    }
+}
+
+// What hangs on this place is given back.
+@capabilities(all)
+fn ed_forget(from: i64) {
+    let mut p = read_i64(from)
+    write_i64(from, 0)
+    while p != 0 {
+        let next = read_i64(p)
+        free_bytes(p, read_i64(p + 8) + 32)
+        p = next
+    }
+}
+
+// The text on top of one list, and the one of now onto the other.
+@capabilities(all)
+fn ed_undo(n: i64, from: i64, to: i64) {
+    let r = ed_rec(n)
+    let p = read_i64(r + from)
+    if p == 0 { return }
+    ed_keep(r, to)
+    write_i64(r + from, read_i64(p))
+    ed_put(r, p + 32, read_i64(p + 8))
+    write_i64(r + R_CARET, read_i64(p + 16))
+    write_i64(r + R_FROM, read_i64(p + 24))
+    write_i64(r + R_KIND, 0)
+    free_bytes(p, read_i64(p + 8) + 32)
+    pn_put(PN_BLINK, mem_ms())
+    pn_put(PN_DIRTY, 1)
+    act_input(n)
+}
+
+// Puts `add` where the bytes from..to were, and tells the page. kind: a run of the same (1 typing,
+// 2 deleting) goes back in one step.
+@capabilities(all)
+fn ed_change(n: i64, from: i64, to: i64, add: str, kind: i64) {
+    let r = ed_rec(n)
+    let had = buf_to_str(read_i64(r + R_TEXT), read_i64(r + R_LEN))
+    if from == to and add == "" { return }
+    if kind == 0 or kind != read_i64(r + R_KIND) { ed_keep(r, R_BEFORE) }
+    ed_forget(r + R_AGAIN)
+    write_i64(r + R_KIND, kind)
+    let all = substr(had, 0, from) + add + substr(had, to, len(had))
+    ed_put(r, win_ptr(all), len(all))
+    write_i64(r + R_CARET, from + len(add))
+    write_i64(r + R_FROM, from + len(add))
+    pn_put(PN_BLINK, mem_ms())
+    pn_put(PN_DIRTY, 1)
+    act_input(n)
+}
+
+// Text that comes in: one line, and of a number only what a number has.
+@capabilities(all)
+fn ed_clean(n: i64, text: str) -> str {
+    let number = dr_type_is(n, "number")
+    let p = win_ptr(text)
+    let size = len(text)
+    let to = alloc(size + 1)
+    let mut o = 0
+    for i in 0..size {
+        let c = ed_byte(p, i)
+        let line = c == 10 or c == 13 or c == 9
+        if number and not ((c >= 48 and c <= 57) or c == 46 or c == 45) { continue }
+        if c < 32 and not line or c == 127 { continue }
+        if c == 10 and i > 0 and ed_byte(p, i - 1) == 13 { continue }
+        ptr_set_byte(to, o, if line { 32 } else { c })
+        o = o + 1
+    }
+    let out = buf_to_str(to, o)
+    free_bytes(to, size + 1)
+    return out
+}
+
+@capabilities(all)
+fn ed_type(n: i64, text: str) {
+    let r = ed_rec(n)
+    let clean = ed_clean(n, text)
+    if clean == "" { return }
+    let a = min(read_i64(r + R_FROM), read_i64(r + R_CARET))
+    let b = max(read_i64(r + R_FROM), read_i64(r + R_CARET))
+    // the first letter over a selection begins a step, the ones after it belong to it
+    if a != b { write_i64(r + R_KIND, 0) }
+    ed_change(n, a, b, clean, if len(clean) < 5 { 1 } else { 0 })
+}
+
+// What is selected in the field, "" nothing or a password.
+@capabilities(all)
+fn ed_piece(n: i64) -> str {
+    let r = ed_rec(n)
+    if dr_type_is(n, "password") { return "" }
+    let a = min(read_i64(r + R_FROM), read_i64(r + R_CARET))
+    let b = max(read_i64(r + R_FROM), read_i64(r + R_CARET))
+    return buf_to_str(read_i64(r + R_TEXT) + a, b - a)
+}
+
+@capabilities(all)
+fn ed_cut(n: i64) {
+    let text = ed_piece(n)
+    if text == "" or not pn_copy(text) { return }
+    let r = ed_rec(n)
+    ed_change(n, min(read_i64(r + R_FROM), read_i64(r + R_CARET)), max(read_i64(r + R_FROM), read_i64(r + R_CARET)), "", 0)
+}
+
+@capabilities(all)
+fn ed_copy(n: i64) {
+    let text = ed_piece(n)
+    if text != "" { pn_copy(text) }
+}
+
+@capabilities(all)
+fn ed_paste(n: i64) {
+    let r = ed_rec(n)
+    write_i64(r + R_KIND, 0)
+    ed_type(n, ed_clip())
+    write_i64(r + R_KIND, 0)
+}
+
+// A number one up or down.
+@capabilities(all)
+fn ed_step(n: i64, by: i64) {
+    let had = pn_value(n)
+    let low = act_whole(d_get(n, "min"))
+    let most = act_whole(d_get(n, "max"))
+    let v = to_string(max(low, min(if most == 0 { 1000000000 } else { most }, act_round_of(had) + by)))
+    if v == had { return }
+    let r = ed_rec(n)
+    let key = pn_key(n)
+    ed_change(n, 0, read_i64(r + R_LEN), v, 0)
+    ed_said(pn_node(key))
+}
+
+// A key for the field that has the keyboard. True: it was one.
+@capabilities(all)
+fn ed_key(n: i64, code: i64, marks: i64) -> bool {
+    let shift = marks & 4 != 0
+    let ctrl = marks & 8 != 0 and marks & 16 == 0
+    if marks & 16 != 0 or n == 0 { return false }
+    let r = ed_rec(n)
+    let p = read_i64(r + R_TEXT)
+    let size = read_i64(r + R_LEN)
+    let caret = read_i64(r + R_CARET)
+    let a = min(caret, read_i64(r + R_FROM))
+    let b = max(caret, read_i64(r + R_FROM))
+    let secret = dr_type_is(n, "password")
+    if (code == 38 or code == 40) and dr_type_is(n, "number") {
+        ed_step(n, if code == 38 { 1 } else { -1 })
+        return true
+    }
+    let mut to = -1
+    if code == 37 { to = if ctrl { if secret { 0 } else { ed_word_before(p, caret) } } elif a != b and not shift { a } else { ed_left(n, caret) } }
+    elif code == 39 { to = if ctrl { if secret { size } else { ed_word_after(p, caret, size) } } elif a != b and not shift { b } else { ed_right(n, caret) } }
+    elif code == 36 or code == 38 { to = 0 }
+    elif code == 35 or code == 40 { to = size }
+    if to >= 0 {
+        write_i64(r + R_CARET, to)
+        if not shift { write_i64(r + R_FROM, to) }
+        write_i64(r + R_KIND, 0)
+        pn_put(PN_BLINK, mem_ms())
+        pn_put(PN_DIRTY, 1)
+        return true
+    }
+    if code == 8 {
+        if a != b { ed_change(n, a, b, "", 0) }
+        else { ed_change(n, if ctrl { if secret { 0 } else { ed_word_before(p, caret) } } else { ed_left(n, caret) }, caret, "", 2) }
+        return true
+    }
+    if code == 46 {
+        if shift { ed_cut(n) }
+        elif a != b { ed_change(n, a, b, "", 0) }
+        elif caret < size { ed_change(n, caret, if ctrl { if secret { size } else { ed_word_after(p, caret, size) } } else { ed_right(n, caret) }, "", 2) }
+        return true
+    }
+    if code == 45 {
+        if shift { ed_paste(n) } elif ctrl { ed_copy(n) }
+        return true
+    }
+    if not ctrl { return false }
+    if code == 65 { ed_all(n) }
+    elif code == 67 { ed_copy(n) }
+    elif code == 88 { ed_cut(n) }
+    elif code == 86 { ed_paste(n) }
+    elif code == 90 and not shift { ed_undo(n, R_BEFORE, R_AGAIN) }
+    elif code == 89 or code == 90 { ed_undo(n, R_AGAIN, R_BEFORE) }
+    else { return false }
+    return true
+}
+
+// --- a select --------------------------------------------------------------------------------------------
+@capabilities(all)
+fn ed_options(n: i64) -> [i64] {
+    let mut out: [i64] = []
+    let mut o = read_i64(n + N_FIRST)
+    while o != 0 {
+        if read_i64(o) == 1 { push(out, o) }
+        o = read_i64(o + N_NEXT)
+    }
+    return out
+}
+
+@capabilities(all)
+fn ed_chosen(n: i64) -> i64 {
+    let r = ed_rec(n)
+    return max(0, act_index(ed_options(n), dr_option(n, read_i64(r + R_TEXT), read_i64(r + R_LEN))))
+}
+
+// This one is chosen now.
+@capabilities(all)
+fn ed_choose(n: i64, value: str) {
+    if n == 0 or pn_value(n) == value { return }
+    let key = pn_key(n)
+    pn_give(n, value)
+    act_input(n)
+    let m = pn_node(key)
+    if m != 0 { act_change(m) }
+}
+
+@capabilities(all)
+fn ed_choose_at(n: i64, i: i64) {
+    let o = ed_options(n)
+    if len(o) > 0 { ed_choose(n, d_get(o[max(0, min(len(o) - 1, i))], "value")) }
+}
+
+// Opens the list of its choices.
+@capabilities(all)
+fn ed_list_of(n: i64) {
+    let o = ed_options(n)
+    if len(o) == 0 { return }
+    udel_all("pn.o")
+    for i in 0..len(o) {
+        uset("pn.o{i}", d_words(o[i]))
+        uset("pn.ov{i}", d_get(o[i], "value"))
+    }
+    let at = ed_chosen(n)
+    let r = pn_rect(n)
+    ed_list_show(1, pn_key(n), at, len(o), r)
+}
+
+@capabilities(all)
+fn ed_list_show(kind: i64, key: i64, at: i64, n: i64, r: (i64, i64, i64, i64)) {
+    pn_put(PN_LIST, kind)
+    pn_put(PN_LIST_KEY, key)
+    pn_put(PN_LIST_AT, at)
+    pn_put(PN_LIST_N, n)
+    uset_n("pn.lx", r.0)
+    uset_n("pn.ly", r.1)
+    uset_n("pn.lw", r.2)
+    uset_n("pn.lh", r.3)
+    uset_n("pn.lc", at)
+    pn_render()
+    pn_into_view(d_find(pn_tree(), "data-line", to_string(at), 0), true)
+}
+
+@capabilities(all)
+fn ed_list_end() {
+    if pn(PN_LIST) == 0 { return }
+    pn_put(PN_LIST, 0)
+    udel_all("pn.o")
+    udel_all("pn.l")
+    pn_render()
+}
+
+// The open list as part of the page: below what it belongs to, above when there is more room.
+@capabilities(all)
+fn ed_list() -> i64 {
+    let mut lines: [i64] = []
+    let picks = pn(PN_LIST) == 1
+    for i in 0..pn(PN_LIST_N) {
+        let off = uhas("pn.off{i}")
+        push(lines, el("div", ["data-line", to_string(i), "role", if picks { "option" } else { "menuitem" }, "aria-selected", opt(picks, to_string(i == un("pn.lc", -1))), "aria-disabled", opt(off, "true"),
+            "class", if i == pn(PN_LIST_AT) and not off { "on" } else { NOT }], [say(us("pn.o{i}"))]))
+    }
+    let box = el("div.drop", ["role", if picks { "listbox" } else { "menu" }, "data-k", "pn:list"], lines)
+    let x = un("pn.lx", 0)
+    let y = un("pn.ly", 0)
+    let w = un("pn.lw", 0)
+    let h = un("pn.lh", 0)
+    // 28 px a line, padding and border around
+    let want = pn(PN_LIST_N) * 1792 + 640
+    let below = pn_high() - y - h - 768
+    if want <= below or below >= y { css(box, "top", pn_css(y + h + 256)) } else { css(box, "bottom", pn_css(pn_high() - y + 256)) }
+    if picks { css(css(box, "min-width", pn_css(w)), "left", pn_css(min(x, pn_wide() - w - 256))) }
+    elif x + 10240 > pn_wide() { css(box, "right", pn_css(pn_wide() - x)) } else { css(box, "left", pn_css(x)) }
+    return css(box, "max-height", pn_css(max(3072, if want <= below or below >= y { below } else { y - 768 })))
+}
+
+@capabilities(all)
+fn ed_list_key(code: i64, marks: i64) {
+    let n = pn(PN_LIST_N)
+    let at = pn(PN_LIST_AT)
+    let mut to = at
+    if code == 27 or code == 9 or code == 115 or (marks & 16 != 0 and (code == 38 or code == 40)) {
+        ed_list_end()
+        return
+    }
+    if code == 13 or code == 32 {
+        ed_list_take(at)
+        return
+    }
+    if code == 40 or code == 39 { to = min(n - 1, at + 1) }
+    elif code == 38 or code == 37 { to = max(0, at - 1) }
+    elif code == 36 or code == 33 { to = 0 }
+    elif code == 35 or code == 34 { to = n - 1 }
+    elif (code >= 65 and code <= 90) or (code >= 48 and code <= 57) {
+        for i in 1..n + 1 {
+            let k = (at + i) % n
+            if to == at and ed_first(us("pn.o{k}")) == code { to = k }
+        }
+    }
+    if to == at { return }
+    pn_put(PN_LIST_AT, to)
+    pn_render()
+    pn_into_view(d_find(pn_tree(), "data-line", to_string(to), 0), true)
+}
+
+// The first letter as the key it is on, for plain letters and digits.
+@capabilities(all)
+fn ed_first(s: str) -> i64 {
+    if s == "" { return 0 }
+    let c = m_at(s, 0)
+    return if m_lower(c) { c - 32 } else { c }
+}
+
+// Line i of the open list was chosen.
+@capabilities(all)
+fn ed_list_take(i: i64) {
+    if i < 0 or i >= pn(PN_LIST_N) or uhas("pn.off{i}") { return }
+    let kind = pn(PN_LIST)
+    let key = pn(PN_LIST_KEY)
+    let what = us("pn.ov{i}")
+    ed_list_end()
+    let n = pn_node(key)
+    if kind == 1 { ed_choose(n, what) }
+    elif what == "words" { pn_copy(ed_words()) }
+    elif pn_types(n) {
+        if what == "cut" { ed_cut(n) } elif what == "copy" { ed_copy(n) } elif what == "paste" { ed_paste(n) } else { ed_all(n) }
+    }
+}
+
+// Keys for a select that is closed. True: it was one.
+@capabilities(all)
+fn ed_select_key(n: i64, code: i64, marks: i64) -> bool {
+    let alt = marks & 16 != 0
+    if marks & 8 != 0 { return false }
+    if code == 115 or code == 32 or (alt and (code == 38 or code == 40)) {
+        ed_list_of(n)
+        return true
+    }
+    if alt { return false }
+    if code == 13 {
+        pn_enter(n)
+        return true
+    }
+    let at = ed_chosen(n)
+    if code == 38 or code == 37 { ed_choose_at(n, at - 1) }
+    elif code == 40 or code == 39 { ed_choose_at(n, at + 1) }
+    elif code == 36 or code == 33 { ed_choose_at(n, 0) }
+    elif code == 35 or code == 34 { ed_choose_at(n, 1000) }
+    else { return false }
+    return true
+}
+
+// A letter goes to the next choice that begins with it.
+@capabilities(all)
+fn ed_select_letter(n: i64, c: i64) {
+    let o = ed_options(n)
+    let at = ed_chosen(n)
+    let want = if m_lower(c) { c - 32 } else { c }
+    for i in 1..len(o) + 1 {
+        let k = (at + i) % len(o)
+        if ed_first(d_words(o[k])) == want {
+            ed_choose_at(n, k)
+            return
+        }
+    }
+}
+
+// --- the menu of the right button --------------------------------------------------------------------------
+@capabilities(all)
+fn ed_menu_line(i: i64, words: str, what: str, on: bool) {
+    uset("pn.o{i}", words)
+    uset("pn.ov{i}", what)
+    uturn("pn.off{i}", not on)
+}
+
+// Only where there is something to copy or paste.
+@capabilities(all)
+fn ed_menu_for(n: i64, x: i64, y: i64) {
+    let field = pn_types(n) and not d_there(n, "disabled")
+    if not field and (ed_words() == "" or n == 0) { return }
+    udel_all("pn.o")
+    if field {
+        let some = ed_piece(n) != ""
+        ed_menu_line(0, "Cut", "cut", some)
+        ed_menu_line(1, "Copy", "copy", some)
+        ed_menu_line(2, "Paste", "paste", ed_clip_has())
+        ed_menu_line(3, "Select all", "all", pn_value(n) != "")
+        ed_list_show(2, pn_key(n), -1, 4, (x, y, 0, 0))
+    } else {
+        ed_menu_line(0, "Copy", "words", true)
+        ed_list_show(2, pn_key(n), -1, 1, (x, y, 0, 0))
+    }
+}
+
+// --- words on the page --------------------------------------------------------------------------------------
+@capabilities(all)
+fn ed_none() {
+    if pn(PN_FROM) == 0 { return }
+    pn_put(PN_FROM, 0)
+    pn_put(PN_TO, 0)
+    pn_put(PN_DIRTY, 1)
+}
+
+// The words nearest to a place (u, in the window), in the block n lies in: their node and the
+// byte. `exact`: only when the place is right on them. (0, 0): none.
+@capabilities(all)
+fn ed_words_at(n: i64, x: i64, y: i64, exact: bool) -> (i64, i64) {
+    let mut b = n
+    while b != 0 and (read_i64(b) != 1 or read_i64(b + L_LINES) == 0) { b = read_i64(b + N_PARENT) }
+    if b == 0 { return (0, 0) }
+    let place = pn_place(b)
+    let mut best = 0
+    let mut far = 1000000000000
+    let mut p = read_i64(b + L_LINES)
+    while p != 0 {
+        if read_i64(read_i64(p + LN_NODE)) == 2 {
+            let top = place.1 + read_i64(p + LN_TOP)
+            let low = top + read_i64(p + LN_H)
+            let left = place.0 + read_i64(p + LN_X)
+            let right = left + read_i64(p + LN_W)
+            let down = if y < top { top - y } elif y >= low { y - low + 1 } else { 0 }
+            let side = if x < left { left - x } elif x >= right { x - right + 1 } else { 0 }
+            if down * 4096 + side < far {
+                far = down * 4096 + side
+                best = p
+            }
+        }
+        p = read_i64(p)
+    }
+    if best == 0 or (exact and far > 0) { return (0, 0) }
+    let w = read_i64(best + LN_NODE)
+    let from = read_i64(best + LN_FROM)
+    let to = read_i64(best + LN_TO)
+    let run = gt_run(read_i64(best + LN_FONT), read_i64(w + N_TEXT) + from, to - from)
+    let count = gt_count(run)
+    let at = x - place.0 - read_i64(best + LN_X)
+    let mut i = 0
+    while i < count and (gt_x(run, i) + gt_x(run, i + 1)) / 32 <= at { i = i + 1 }
+    return (w, if i >= count { to } else { from + gt_at(run, i) })
+}
+
+// The first (or last) words in n that can be selected, 0: there are none.
+@capabilities(all)
+fn ed_end_words(n: i64, last: bool) -> i64 {
+    let mut found = 0
+    let mut c = n
+    while c != 0 {
+        if read_i64(c) == 2 and (last or found == 0) {
+            let s = read_i64(read_i64(c + N_PARENT) + N_STYLE)
+            if s != 0 and read_i64(s + S_SELECT) != 1 and read_i64(s + S_VISIBLE) == 1 { found = c }
+        }
+        c = d_after(c, n)
+    }
+    return found
+}
+
+@capabilities(all)
+fn ed_everything(n: i64) {
+    let a = if n == 0 { 0 } else { ed_end_words(n, false) }
+    if a == 0 { return }
+    let b = ed_end_words(n, true)
+    pn_put(PN_FROM, pn_key(a))
+    pn_put(PN_FROM_AT, 0)
+    pn_put(PN_TO, pn_key(b))
+    pn_put(PN_TO_AT, read_i64(b + N_TEXT_N))
+    pn_put(PN_DIRTY, 1)
+}
+
+// The button went down on words. True: moving on selects more.
+@capabilities(all)
+fn ed_words_from(n: i64, x: i64, y: i64, times: i64, extend: bool) -> bool {
+    let s = read_i64(n + N_STYLE)
+    let how = if s == 0 { 1 } else { read_i64(s + S_SELECT) }
+    if how == 1 {
+        ed_none()
+        return false
+    }
+    if how == 2 {
+        // all of it or nothing
+        let mut top = n
+        while read_i64(top + N_PARENT) != 0 and read_i64(read_i64(read_i64(top + N_PARENT) + N_STYLE) + S_SELECT) == 2 { top = read_i64(top + N_PARENT) }
+        ed_everything(top)
+        return false
+    }
+    let at = ed_words_at(n, x, y, false)
+    if at.0 == 0 {
+        ed_none()
+        return false
+    }
+    pn_put(PN_DIRTY, 1)
+    if not extend or pn(PN_FROM) == 0 {
+        pn_put(PN_FROM, pn_key(at.0))
+        pn_put(PN_FROM_AT, at.1)
+    }
+    pn_put(PN_TO, pn_key(at.0))
+    pn_put(PN_TO_AT, at.1)
+    if times == 2 {
+        let w = ed_word_around(read_i64(at.0 + N_TEXT), at.1, read_i64(at.0 + N_TEXT_N))
+        pn_put(PN_FROM_AT, w.0)
+        pn_put(PN_TO_AT, w.1)
+    }
+    elif times > 2 { ed_everything(ed_block(at.0)) }
+    return times == 1
+}
+
+@capabilities(all)
+fn ed_words_to(n: i64, x: i64, y: i64) {
+    if n == 0 { return }
+    let s = read_i64(n + N_STYLE)
+    if s == 0 or read_i64(s + S_SELECT) == 1 { return }
+    let at = ed_words_at(n, x, y, false)
+    if at.0 == 0 or (pn_key(at.0) == pn(PN_TO) and at.1 == pn(PN_TO_AT)) { return }
+    pn_put(PN_TO, pn_key(at.0))
+    pn_put(PN_TO_AT, at.1)
+    pn_put(PN_DIRTY, 1)
+}
+
+// The block words lie in.
+@capabilities(all)
+fn ed_block(w: i64) -> i64 {
+    let mut b = read_i64(w + N_PARENT)
+    while read_i64(b + N_PARENT) != 0 and read_i64(read_i64(b + N_STYLE) + S_DISPLAY) == D_INLINE { b = read_i64(b + N_PARENT) }
+    return b
+}
+
+// Puts the two ends of the selection in reading order for the painter (DR_FROM, DR_TO), 0: nothing is selected.
+@capabilities(all)
+fn pn_marks() {
+    write_i64(DR + DR_FROM, 0)
+    write_i64(DR + DR_TO, 0)
+    if pn(PN_FROM) == 0 { return }
+    let a = pn_node(pn(PN_FROM))
+    let b = pn_node(pn(PN_TO))
+    if a == 0 or b == 0 { return }
+    let mut turned = false
+    if a == b {
+        if pn(PN_FROM_AT) == pn(PN_TO_AT) { return }
+        turned = pn(PN_FROM_AT) > pn(PN_TO_AT)
+    } else {
+        let root = pn(PN_ROOT)
+        let mut n = b
+        while n != 0 and n != a { n = d_after(n, root) }
+        turned = n == a
+    }
+    write_i64(DR + DR_FROM, pn(if turned { PN_TO } else { PN_FROM }))
+    write_i64(DR + DR_FROM_AT, pn(if turned { PN_TO_AT } else { PN_FROM_AT }))
+    write_i64(DR + DR_TO, pn(if turned { PN_FROM } else { PN_TO }))
+    write_i64(DR + DR_TO_AT, pn(if turned { PN_FROM_AT } else { PN_TO_AT }))
+}
+
+// The selected words, a line for each block.
+@capabilities(all)
+fn ed_words() -> str {
+    pn_fresh()  // which words can be marked is in their style
+    pn_marks()
+    let from = read_i64(DR + DR_FROM)
+    if from == 0 { return "" }
+    let root = pn(PN_ROOT)
+    let a = pn_node(from)
+    let b = pn_node(read_i64(DR + DR_TO))
+    let mut out = ""
+    let mut around = 0
+    let mut n = a
+    while n != 0 {
+        if read_i64(n) == 2 {
+            let s = read_i64(read_i64(n + N_PARENT) + N_STYLE)
+            let how = if s == 0 { 1 } else { read_i64(s + S_SELECT) }
+            if how != 1 and read_i64(s + S_VISIBLE) == 1 {
+                let block = ed_block(n)
+                if around != 0 and block != around and how != 2 { out = out + "\n" }
+                around = block
+                let i = if n == a { min(read_i64(DR + DR_FROM_AT), read_i64(n + N_TEXT_N)) } else { 0 }
+                let k = if n == b { min(read_i64(DR + DR_TO_AT), read_i64(n + N_TEXT_N)) } else { read_i64(n + N_TEXT_N) }
+                if k > i { out = out + buf_to_str(read_i64(n + N_TEXT) + i, k - i) }
+            }
+        }
+        if n == b { break }
+        n = d_after(n, root)
+    }
+    return out
+}
+
+// --- the clipboard ------------------------------------------------------------------------------------------------
+// Another program can have it for a moment: a second of patience.
+@capabilities(all)
+fn ed_clip_open() -> bool {
+    for i in 0..66 {
+        if win_u32(call1(win_user(139, "OpenClipboard"), pn(PN_HWND))) != 0 { return true }
+        sleep(15)
+    }
+    return false
+}
+
+@capabilities(all)
+fn pn_copy(text: str) -> bool {
+    if pn(PN_HWND) == 0 {
+        uset("pn.clip", text)
+        return true
+    }
+    if not ed_clip_open() { return false }
+    let w = win_wide(text)
+    let mut n = 1
+    while read_i16(w + n * 2 - 2) != 0 { n = n + 1 }
+    let h = call2(win_fn(145, "kernel32.dll", "GlobalAlloc"), 2, n * 2)
+    let p = if h == 0 { 0 } else { call1(win_fn(146, "kernel32.dll", "GlobalLock"), h) }
+    let mut good = false
+    if p != 0 {
+        kryos_mem_copy(p, w, n * 2)
+        call1(win_fn(147, "kernel32.dll", "GlobalUnlock"), h)
+        call0(win_user(141, "EmptyClipboard"))
+        // from here on the memory is Windows'
+        good = call2(win_user(142, "SetClipboardData"), 13, h) != 0
+    }
+    win_wfree(w)
+    call0(win_user(140, "CloseClipboard"))
+    return good
+}
+
+@capabilities(all)
+fn ed_clip_has() -> bool {
+    if pn(PN_HWND) == 0 { return us("pn.clip") != "" }
+    return win_u32(call1(win_user(144, "IsClipboardFormatAvailable"), 13)) != 0
+}
+
+@capabilities(all)
+fn ed_clip() -> str {
+    if pn(PN_HWND) == 0 { return us("pn.clip") }
+    if not ed_clip_has() or not ed_clip_open() { return "" }
+    let h = call1(win_user(143, "GetClipboardData"), 13)
+    let p = if h == 0 { 0 } else { call1(win_fn(146, "kernel32.dll", "GlobalLock"), h) }
+    let mut out = ""
+    if p != 0 {
+        // nobody types more than this into a field
+        out = win_narrow(p, min(65536, call1(win_fn(148, "kernel32.dll", "GlobalSize"), h) / 2))
+        call1(win_fn(147, "kernel32.dll", "GlobalUnlock"), h)
+    }
+    call0(win_user(140, "CloseClipboard"))
+    return out
+}
