@@ -463,6 +463,19 @@ async def t11_settings(t):
     assert (s['kill_switch'], s['lan'], s['proxy_port'], s['laptop_addresses']) == (False, 'block', 2090, 64), s
 
 
+async def t11_new_versions(t):
+    """Looking for new versions is off at the start; the switch tells knet."""
+    p = await t.open('on')
+    await t.nav('settings')
+    switch = p.get_by_role('switch', name='Look for new versions')
+    await expect(switch).to_have_attribute('aria-checked', 'false')
+    await expect(p.locator('.page')).to_contain_text('Asks GitHub once a day.')
+    await switch.click()
+    await expect(switch).to_have_attribute('aria-checked', 'true')
+    await p.wait_for_timeout(1300)
+    assert t.mock.see()['settings']['look_for_updates'] is True, t.mock.see()['settings']
+
+
 async def t12_events(t):
     p = await t.open('on')
     await t.nav('events')
@@ -1562,7 +1575,7 @@ async def f01_first_press(t):
     assert sent(t)[-1] == ['PUT settings', {'riseup': True}], sent(t)
     # What knet is, and where its source is.
     about = t.k('g:about')
-    await expect(about).to_contain_text('knet 1.0.0')
+    await expect(about).to_contain_text('knet 1.0.1')
     await expect(about).to_contain_text('Free software under the GNU General Public License, version 3 or later. It comes without any warranty.')
     await expect(about.get_by_role('link', name='Source and help')).to_have_attribute('href', 'https://github.com/NORTHTEKDevs/knet')
     await t.close()

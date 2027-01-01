@@ -105,9 +105,17 @@ try:
     time.sleep(1.5)
     WAKE(k)
     w = shown(k)
-    left, top, wide, high = w.room()
+    # On a desktop whose bar keeps taking its room and giving it back, knet and this test can see
+    # two different rooms: then the window has to fit the one or the other.
+    rooms = set()
+    for _ in range(12):
+        rooms.add(w.room())
+        time.sleep(.1)
+    if len(rooms) > 1:
+        print('     the room this desktop leaves to windows changes while we look:', sorted(rooms), flush=True)
     x, y, a, b = w.frame()
-    check(x >= left and y >= top and x + a <= left + wide and y + b <= top + high and a > wide * .9 and b > high * .9, 'a place on a larger display: it fits into this one', (w.frame(), w.room()))
+    fits = [x >= left and y >= top and x + a <= left + wide and y + b <= top + high and a > wide * .9 and b > high * .9 for left, top, wide, high in rooms]
+    check(any(fits), 'a place on a larger display: it fits into this one', (w.frame(), sorted(rooms)))
 
     # --- a fault in it -----------------------------------------------------------------
     for i in range(2):

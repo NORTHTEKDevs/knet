@@ -523,6 +523,47 @@ fn win_pid_name(pid: i64) -> str {
     return substr(p, i, len(p))
 }
 
+// --- sessions ----------------------------------------------------------------
+
+// The session this process runs in: Windows' number for one sign-in at the screen.
+@capabilities(ffi)
+fn win_session() -> i64 { return win_pid_session(win_own_pid()) }
+
+// The session a process runs in; Windows' services are in session 0. -2 when this process
+// may not see it: it has ended, or it belongs to a sign-in that is not ours to look into.
+// -1 when Windows cannot be asked at all.
+@capabilities(ffi)
+fn win_pid_session(pid: i64) -> i64 {
+    if pid <= 0 { return -2 }
+    let out = mem_new(16)
+    write_i64(out, 0)
+    write_i64(out + 8, 0)
+    if win_u32(call2(win_k(30, "ProcessIdToSessionId"), pid, out)) != 0 {
+        let session = win_u32(read_i32(out))
+        free_bytes(out, 16)
+        return session
+    }
+    // Not ours to open: one of Windows' own, or somebody else's. The list of processes says
+    // which. A row is 24 bytes: session, process id, name, owner.
+    let mut found = -1
+    if win_u32(call5(win_fn(31, "wtsapi32.dll", "WTSEnumerateProcessesW"), 0, 0, 1, out, out + 8)) != 0 {
+        found = -2
+        let rows = read_i64(out)
+        let count = win_u32(read_i32(out + 8))
+        let mut i = 0
+        while i < count {
+            if win_u32(read_i32(rows + i * 24 + 4)) == pid {
+                found = win_u32(read_i32(rows + i * 24))
+                break
+            }
+            i = i + 1
+        }
+        call1(win_fn(32, "wtsapi32.dll", "WTSFreeMemory"), rows)
+    }
+    free_bytes(out, 16)
+    return found
+}
+
 // --- who owns a TCP port -----------------------------------------------------
 
 // Port fields hold the port in network order in their first two bytes.

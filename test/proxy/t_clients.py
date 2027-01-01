@@ -30,7 +30,9 @@ check(out.decode() == hashlib.sha256(pattern(5_000_000)).hexdigest(), f'curl POS
 def edge(proxy, target):
     profile = WORK / 'edge'
     shutil.rmtree(profile, ignore_errors=True)
-    p = subprocess.run([EDGE, '--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-networking',
+    # --do-not-de-elevate: started by a program with administrator rights, Edge otherwise starts itself
+    # again without them, and what it prints is lost with the first one
+    p = subprocess.run([EDGE, '--headless=new', '--do-not-de-elevate', '--disable-gpu', '--no-first-run', '--disable-background-networking',
                         '--disable-sync', '--disable-features=msImplicitSignin', '--disable-component-update', f'--user-data-dir={profile}',
                         f'--proxy-server={proxy}', '--virtual-time-budget=3000', '--timeout=15000', '--dump-dom', target],
                        capture_output=True, timeout=40, creationflags=NOWIN)

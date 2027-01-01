@@ -55,7 +55,7 @@ function reset(name = 'on') {
     name, status: 'off', why: '', mode: 'browsers', server: 'hel', since: null, helper: 'off', slow: 0, gone: false, goneAfter: null,
     service: 'ready', network: { name: 'Home Wi-Fi', known: true, kind: 'wifi' }, breakEnd: null, wanted: false, retrying: false, holding: false, leftover: false, part: 'ready', trialEnd: null, changes: 1, huge: false,
     choice: 'site', minutes: 10, nextAt: null, current: gen(NET), used: 0, seen: { tunnel4: null, tunnel6: null, home4: ip(HOME4, 'US'), home6: ip(HOME6, 'US'), checked: now() - 40 },
-    settings: { kill_switch: true, lan: 'direct', block_quic: true, dns: 'server', proxy_port: 1080, only_generated: false, close_on_new: false, start_with_windows: false, connect_on_start: false, keep_running: true, check_address: true, laptop_addresses: 0, try_first: true, auto_on: false, auto_next: true, country: '', volunteers: false, move_minutes: 0, riseup: true },
+    settings: { kill_switch: true, lan: 'direct', block_quic: true, dns: 'server', proxy_port: 1080, only_generated: false, close_on_new: false, start_with_windows: false, connect_on_start: false, keep_running: true, check_address: true, laptop_addresses: 0, try_first: true, auto_on: false, auto_next: true, country: '', volunteers: false, move_minutes: 0, riseup: true, look_for_updates: false },
     free: { at: now() - 5400, loading: false, says: '', home: 'US', home_name: 'United States', lands: LANDS }, at: '', by: '', sent: [],
     servers: [
       { id: 'free', name: 'Free servers', kind: 'free', host: '', port: 0, flags: 4, prefix: '', latency_ms: null, last_ok: now() - 7200 },
@@ -284,7 +284,7 @@ const state = () => {
   if (S.breakEnd && Date.now() >= S.breakEnd) connect({});
   const d = S.down.at(-1) || 0, u = S.up.at(-1) || 0, sv = server(), fr = freeNow(), land = fr ? freeLand() : null, on = S.status === 'on', chosen = S.settings.country;
   return {
-    version: '1.0.0', wanted: S.wanted, retrying: S.retrying, changes: S.changes, local: S.mode === 'everything' && practice(),
+    version: '1.0.1', wanted: S.wanted, retrying: S.retrying, changes: S.changes, local: S.mode === 'everything' && practice(),
     trial: S.trialEnd ? { left: Math.max(1, Math.ceil((S.trialEnd - Date.now()) / 1000)) } : null, now: now(), status: S.status, why: S.why, mode: S.mode, since: S.since ? now() - S.since : 0,
     service: S.service, network: S.network, pause: S.breakEnd ? { left: Math.ceil((S.breakEnd - Date.now()) / 1000) } : null,
     server: { id: sv.id, name: !fr ? sv.name : on ? land[1] : chosen ? landAt(chosen)?.[1] || chosen : 'Fastest free server', kind: sv.kind, flags: sv.flags,

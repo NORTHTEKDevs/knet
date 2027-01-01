@@ -317,6 +317,7 @@ export const SETTINGS = [
     ['connect_on_start', 'Turn on when it starts', 'The tunnel is up without a click.', 'sw', null, 'If the server is down, you see a warning at sign-in.'],
     ['auto_on', 'Turn on by itself on new networks', 'On any network you have not marked as trusted.', 'sw', null, 'For Wi-Fi in cafes, hotels and airports. It turns on the way you last used it. If Windows still has to approve, it asks.'],
     ['keep_running', 'Keep running when the window closes', 'The tunnel stays up.', 'sw', null, 'Switched off, closing the window stops knet.'],
+    ['look_for_updates', 'Look for new versions', 'Asks GitHub once a day.', 'sw', null, "GitHub then sees an address of yours, or the server's while knet is on, and that it is knet. When a later version is there, What happened says so. knet never fetches or installs anything by itself."],
   ]],
   ['Free servers', [
     ['riseup', "Riseup's servers", 'The free servers of a small non-profit.', 'sw', null, 'knet takes one of them unless you choose something else. Riseup can see your home address and which sites you visit, and says it keeps no record of your address. It lives on donations: riseup.net/donate. Switched off, knet asks before it uses them again.'],

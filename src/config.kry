@@ -40,13 +40,13 @@ let CFG_NETS: i64 = mem_new(4096)
 // Settings in the order of the names; the number is the index in the block.
 @capabilities(all)
 fn cfg_names() -> [str] {
-    return ["mode", "server", "choice", "minutes", "only_generated", "close_on_new", "proxy_port", "lan", "kill_switch", "block_quic", "dns", "start_with_windows", "connect_on_start", "keep_running", "check_address", "laptop_addresses", "try_first", "auto_on", "auto_next", "country", "volunteers", "move_minutes", "riseup"]
+    return ["mode", "server", "choice", "minutes", "only_generated", "close_on_new", "proxy_port", "lan", "kill_switch", "block_quic", "dns", "start_with_windows", "connect_on_start", "keep_running", "check_address", "laptop_addresses", "try_first", "auto_on", "auto_next", "country", "volunteers", "move_minutes", "riseup", "look_for_updates"]
 }
 
 // What the window calls each one, for the sentences.
 @capabilities(all)
 fn cfg_label(i: i64) -> str {
-    return ["What goes through knet", "The server", "When addresses change", "Minutes between changes", "Only made-up addresses", "Close connections on a new address", "The port", "Home network", "Kill switch", "Block QUIC", "Who looks up names", "Start when you sign in", "Turn on when it starts", "Keep running", "Check what sites see", "Spare addresses", "The first time, try it for a minute", "Turn on when the network is new", "Use another country when one does not answer", "The country", "Servers of volunteers", "Minutes until another free server", "Riseup's servers"][i]
+    return ["What goes through knet", "The server", "When addresses change", "Minutes between changes", "Only made-up addresses", "Close connections on a new address", "The port", "Home network", "Kill switch", "Block QUIC", "Who looks up names", "Start when you sign in", "Turn on when it starts", "Keep running", "Check what sites see", "Spare addresses", "The first time, try it for a minute", "Turn on when the network is new", "Use another country when one does not answer", "The country", "Servers of volunteers", "Minutes until another free server", "Riseup's servers", "Look for new versions"][i]
 }
 
 // 0 one of a list, 1 yes or no, 2 a number, 3 name server, 4 server, 5 country
@@ -547,7 +547,7 @@ fn cfg_save() -> bool {
     lock_take(l)
     let mut w = json_new()
     cfg_settings_json(w)
-    let mut lines = ["{{", "\"settings\":" + json_take(w) + ",", "\"trackers_on\":" + to_string(cfg_num(28)) + ",", "\"trackers_updated\":" + to_string(cfg_num(29)) + ",", "\"ran_out\":" + to_string(cfg_num(30)) + ","]
+    let mut lines = ["{{", "\"settings\":" + json_take(w) + ",", "\"trackers_on\":" + to_string(cfg_num(28)) + ",", "\"trackers_updated\":" + to_string(cfg_num(29)) + ",", "\"ran_out\":" + to_string(cfg_num(30)) + ",", "\"updates_asked\":" + to_string(cfg_num(24)) + ","]
     // one line each, so that the program from before reads past them
     if cfg_net_text(0) != "" {
         w = json_new()
@@ -741,6 +741,8 @@ fn cfg_parse(content: str) -> bool {
                 cfg_put(28, if cfg_load_num(d, "trackers_on", cfg_num(28)) != 0 { 1 } else { 0 })
                 cfg_put(29, cfg_load_num(d, "trackers_updated", cfg_num(29)))
                 cfg_put(30, cfg_load_num(d, "ran_out", cfg_num(30)))
+                // when GitHub was last asked for the newest release (setting 23, "look_for_updates")
+                cfg_put(24, cfg_load_num(d, "updates_asked", cfg_num(24)))
                 cfg_load_net(d, "net_salt", 0, 64)
                 cfg_load_net(d, "networks", 64, 2200)
             }

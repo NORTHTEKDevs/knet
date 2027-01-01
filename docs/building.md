@@ -122,6 +122,19 @@ nothing. To compare, unpack both zips and compare file by file:
 Builds in different folders or on different PCs were not compared. Another version of Visual Studio or of
 the Windows SDK can change `knet.exe` as well.
 
+## Before a release: the libraries
+
+```
+python -I pack/advisories.py
+```
+
+asks the advisory database at [osv.dev](https://osv.dev) whether a Rust library inside knet has a
+published security notice. It reads the list in `THIRD-PARTY-NOTICES.md` and sends the names and versions
+of the crates, nothing else. It ends with an error when there is a notice that
+`pack/advisories-known.txt` does not list with a reason. `cargo audit` cannot do this: knet's lock file is
+part of the patch to Kryos. With `--lock .tools/kryos-src/compiler/Cargo.lock` it also asks about what
+only the compiler is built with.
+
 ## Tests
 
 See [test/README.md](../test/README.md).

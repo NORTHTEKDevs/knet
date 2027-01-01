@@ -80,6 +80,10 @@ Related pages: [architecture.md](architecture.md), [kryos-notes.md](kryos-notes.
 - `win_run_admin(path, args)` gives a handle, 0 when the user said no, -1 when Windows could not start it.
 - `win_ask` has fixed Yes and No buttons, so the text says what each does.
 - `win_proxy_read(key)` gives the setting to save; `""` as key means the real setting.
+- `win_pid_session(pid)` gives the Windows session of a process, 0 for Windows' services; -2 when the process
+  is gone or belongs to a sign-in that is not ours to look into; -1 when Windows cannot be asked. With an
+  ordinary user's rights Windows' own processes cannot be opened, and it reads the list of all processes
+  instead: a few milliseconds, so ask once for a connection.
 - JSON writer: `json_new`, then `json_obj`, `json_kstr` and so on, then `json_take` (which frees). Reader:
   `d = json_read(text)`, 0 means refused; root node 0; `json_done(d)` when finished.
 - `http_open` gives 0 when it cannot listen. The handler is

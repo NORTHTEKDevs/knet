@@ -10,6 +10,7 @@ use mem
 use addr
 use wire
 use win
+use stats
 use flow
 
 extern {
@@ -29,6 +30,9 @@ let PROXY_G_PORT = 282
 let PROXY_G_GEN = 283
 let PROXY_G_WAITING = 284
 let PROXY_G_ACCEPTING = 285
+// the Windows sign-in (session) knet runs in, and whether a caller of another one was spoken of
+let PROXY_G_SESSION = 286
+let PROXY_G_TOLD = 287
 
 let PROXY_MAX = 1024
 let PROXY_HEAD = 16384
@@ -49,6 +53,7 @@ fn proxy_start(port: i64) -> i64 {
     let gen = g_add(PROXY_G_GEN, 1)
     g_set(PROXY_G_FD, fd)
     g_set(PROXY_G_PORT, got)
+    g_set(PROXY_G_SESSION, win_session())
     g_add(PROXY_G_ACCEPTING, 1)
     spawn proxy_accept(fd, gen)
     return got
@@ -139,14 +144,29 @@ fn proxy_need(c: i64, buf: i64, have: i64, want: i64, deadline: i64) -> i64 {
     return n
 }
 
-// The program at the other end of this connection, "" when Windows hides it.
+// The process at the other end of this connection, 0 when Windows hides it.
 @capabilities(ffi, net)
-fn proxy_program(c: i64) -> str {
+fn proxy_pid(c: i64) -> i64 {
     let names = kryos_tcp_names(c, 0, 0)
-    if names < 0 { return "" }
-    let pid = win_port_pid(names % 65536, names / 65536)
-    if pid == 0 { return "" }
-    return win_pid_name(pid)
+    if names < 0 { return 0 }
+    return win_port_pid(names % 65536, names / 65536)
+}
+
+// Whether the proxy serves a caller. mine: the sign-in (session) knet runs in. theirs: the
+// caller's, as win_pid_session gives it; -1 when Windows does not say whose connection it is.
+// Served: programs of the same sign-in, and Windows' own services (session 0), which fetch
+// things for the user. Not served: programs of somebody else who is signed in to this PC at
+// the same time, and a connection whose program is gone or not ours to see.
+fn proxy_may(mine: i64, theirs: i64) -> bool {
+    return mine < 0 or theirs == mine or theirs == 0 or theirs == -1
+}
+
+// proxy_may for this caller. The first one that is turned away is spoken of in What happened.
+@capabilities(ffi, net)
+fn proxy_ours(pid: i64) -> bool {
+    if proxy_may(g_get(PROXY_G_SESSION), if pid == 0 { -1 } else { win_pid_session(pid) }) { return true }
+    if g_add(PROXY_G_TOLD, 1) == 1 { event_add(3, "A program of another Windows sign-in on this PC asked knet to carry its traffic. knet serves only its own sign-in, and turned it away.") }
+    return false
 }
 
 // --- SOCKS5 ------------------------------------------------------------------
@@ -237,7 +257,14 @@ fn proxy_socks(c: i64, buf: i64, got: i64, deadline: i64) {
         free_bytes(a, 16)
     }
     let port = get16(buf + at + size - 2)
-    let f = flow_open_for(proxy_program(c), host, port, "", c)
+    let pid = proxy_pid(c)
+    if not proxy_ours(pid) {
+        // 2: not allowed
+        proxy_socks_say(c, 2)
+        proxy_bye(c)
+        return
+    }
+    let f = flow_open_for(win_pid_name(pid), host, port, "", c)
     if f.status != 0 {
         // -1: closed from the window already
         if f.ref != -1 {
@@ -564,7 +591,13 @@ fn proxy_http(c: i64, buf: i64, got: i64, deadline: i64) {
         return
     }
 
-    let f = flow_open_for(proxy_program(c), host, port, "", c)
+    let pid = proxy_pid(c)
+    if not proxy_ours(pid) {
+        free_bytes(out, PROXY_HEAD + 1024)
+        proxy_page(c, 403, "knet serves only the programs of the Windows sign-in it runs in.")
+        return
+    }
+    let f = flow_open_for(win_pid_name(pid), host, port, "", c)
     if f.status != 0 {
         if f.ref != -1 { proxy_page(c, proxy_code(f.status), f.says) }
     } else {

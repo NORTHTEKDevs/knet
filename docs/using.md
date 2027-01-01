@@ -78,6 +78,11 @@ and knet asks for them. These are often not the ones you sign in with.
 A file holds a key to your account. knet keeps its own copy protected by Windows, so delete the
 download afterwards. Commands inside a file are never run.
 
+Some OpenVPN files have no line that makes sure the other side is a server, such as
+`remote-cert-tls server`. knet adds such a file, and "What happened" says so. With it, somebody
+else who has a certificate of the same service, another customer too, could pose as its server. Ask
+the service for a newer file.
+
 **Use the fastest file** tries your files and picks the quickest.
 
 ## Your own server
@@ -158,8 +163,12 @@ Settings ends with "About": the version, the licence, and a link to the source a
 **"A firewall or security program on this PC keeps knet offline."** Allow knet in that program.
 knet goes on by itself.
 
-**Port 1080 is taken.** Another program uses the port knet wants. Pick another number under
-Settings, "Port for programs". Programs you set up yourself need that number.
+**Port 1080 is taken.** When another program uses the port knet wants, knet takes the next free
+one, and "What happened" says which. Settings, "Port for programs" shows it, and you can pick a
+number yourself there. Programs you set up yourself need the new number.
+
+**The speed test says it was turned away.** The service behind the test (Cloudflare) refuses some
+addresses, those of shared servers more often. Take another server, or try again later.
 
 **The free servers do not connect.** They belong to others and can be down. Press **Try again**, or
 pick another country. Riseup's [status page](https://riseupstatus.net) says if Riseup has trouble.
@@ -191,7 +200,9 @@ knet is made for one Windows account on each PC.
 
 ## Update
 
-knet does not update itself and does not look for updates. Look at the
+knet does not update itself. It looks for new versions only if you switch that on: Settings,
+"Look for new versions", off at the start. Then it asks GitHub once a day, and "What happened" says
+when a later version is there. Without it, look at the
 [releases page](https://github.com/NORTHTEKDevs/knet/releases), or choose Watch, Custom, Releases
 on GitHub. To update, download the new zip, tick Unblock, unpack it and double click "Install knet".
 Your settings stay. If you have a rented server, [update it too](rented-server.md#update).

@@ -109,6 +109,10 @@ fn wd_dpi(window: i64) -> i64 {
 }
 
 // Puts it back there. True: it filled the display.
+// The file says where the window stood on the screen. Windows counts a window's place from the
+// corner of the room the desktop leaves to windows, and a bar at the top or at the left moves that
+// corner, also between two starts. So the window is put there, looked at, and put again by as much
+// as it came to stand beside the place.
 @capabilities(all)
 fn wd_place_back(window: i64) -> bool {
     let words = split(trim(cfg_read_file(wd_place_file())), " ")
@@ -122,16 +126,25 @@ fn wd_place_back(window: i64) -> bool {
     if dpi < 48 or dpi > 960 or v[3] - v[1] < 100 or v[4] - v[2] < 100 or v[3] - v[1] > 30000 or v[4] - v[2] > 30000 { return false }
     let p = mem_new(48)
     write_i32(p, 44)
-    // twice: on a display with another scale the first time changes its size
-    for i in 0..2 {
+    let r = mem_new(16)
+    let mut dx = 0
+    let mut dy = 0
+    // more than once: on a display with another scale the first time changes its size, and the
+    // first time shows how far the desktop's corner is from the screen's
+    for i in 0..3 {
         let scale = wd_dpi(window)
         write_i32(p + 8, 0)
-        write_i32(p + 28, v[1])
-        write_i32(p + 32, v[2])
-        write_i32(p + 36, v[1] + (v[3] - v[1]) * scale / dpi)
-        write_i32(p + 40, v[2] + (v[4] - v[2]) * scale / dpi)
+        write_i32(p + 28, v[1] - dx)
+        write_i32(p + 32, v[2] - dy)
+        write_i32(p + 36, v[1] - dx + (v[3] - v[1]) * scale / dpi)
+        write_i32(p + 40, v[2] - dy + (v[4] - v[2]) * scale / dpi)
         call2(win_user(156, "SetWindowPlacement"), window, p)
+        if win_u32(call2(win_user(160, "GetWindowRect"), window, r)) != 0 {
+            dx = dx + read_i32(r) - v[1]
+            dy = dy + read_i32(r + 4) - v[2]
+        }
     }
+    free_bytes(r, 16)
     free_bytes(p, 48)
     wd_fit(window)
     return v[0] == 1
@@ -172,8 +185,25 @@ fn wd_place_keep(window: i64) {
         let show = win_u32(read_i32(p + 8))
         let full = show == 3 or (show == 2 and win_u32(read_i32(p + 4)) & 2 != 0)
         let mut line = if full { "1" } else { "0" }
-        for i in 0..4 { line = line + " " + to_string(read_i32(p + 28 + i * 4)) }
-        line = line + " " + to_string(wd_dpi(window))
+        let before = split(trim(cfg_read_file(wd_place_file())), " ")
+        let r = mem_new(16)
+        if show == 1 and win_u32(call2(win_user(160, "GetWindowRect"), window, r)) != 0 {
+            // as it stands on the screen: see wd_place_back. Windows' own note of the place is
+            // only taken when the window is as large as that note says, not when it is snapped
+            // to an edge of the display.
+            let same = read_i32(r + 8) - read_i32(r) == read_i32(p + 36) - read_i32(p + 28) and read_i32(r + 12) - read_i32(r + 4) == read_i32(p + 40) - read_i32(p + 32)
+            let dx = if same { read_i32(r) - read_i32(p + 28) } else { 0 }
+            let dy = if same { read_i32(r + 4) - read_i32(p + 32) } else { 0 }
+            line = line + " " + to_string(read_i32(p + 28) + dx) + " " + to_string(read_i32(p + 32) + dy) + " " + to_string(read_i32(p + 36) + dx) + " " + to_string(read_i32(p + 40) + dy)
+            line = line + " " + to_string(wd_dpi(window))
+        } elif len(before) == 6 {
+            // put away, or filling the display: the place it had before stays as it is written
+            line = line + " " + before[1] + " " + before[2] + " " + before[3] + " " + before[4] + " " + before[5]
+        } else {
+            for i in 0..4 { line = line + " " + to_string(read_i32(p + 28 + i * 4)) }
+            line = line + " " + to_string(wd_dpi(window))
+        }
+        free_bytes(r, 16)
         if cfg_read_file(wd_place_file()) != line { cfg_write_file(wd_place_file(), line) }
     }
     free_bytes(p, 48)

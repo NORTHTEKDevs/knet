@@ -58,6 +58,7 @@ SUITES = [
     # the program; its suite has four lanes of its own
     ('app', 'app', 4, sh('sh test/app/all.sh'), 4500, 'compiler node openssl window', 20),
     ('trackers', 'app', 1, sh('cd test/app && python -u build.py && python -u trackers_test.py'), 600, 'compiler internet', 2),
+    ('update', 'app', 1, sh('cd test/app && python -u build.py && python -u update_test.py'), 600, 'compiler internet', 3),
     ('window', 'app', 1, py('test/app/window_test.py'), 300, 'package', 1),
     ('install', 'app', 1, py('test/install/install_test.py'), 900, 'package', 5),
     ('planted', 'app', 1, py('test/install/planted_test.py dist/knet/knet.exe'), 120, 'package', 1),
@@ -81,6 +82,7 @@ SUITES = [
     ('stats', 'proxy', 1, sh('bash test/logic-stats/run.sh'), 300, 'compiler', 1),
     ('win', 'proxy', 1, py('test/win/run.py'), 300, 'compiler', 1),
     ('json', 'proxy', 1, py('test/json/run.py'), 300, 'compiler', 1),
+    ('pack', 'proxy', 1, py('-I test/pack/advisories_test.py'), 120, '', 1),
     ('tunnel', 'tunnel', 1, sh('bash test/tunnel/run.sh'), 1500, 'compiler', 6),
     ('ovpn', 'tunnel', 1, sh('bash test/ovpn/run.sh'), 1500, 'compiler cargo cryptography', 1),
     ('vpnd', 'tunnel', 1, sh('bash test/vpnd/run.sh'), 900, 'cargo cryptography', 3),

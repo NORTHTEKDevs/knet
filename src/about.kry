@@ -4,10 +4,41 @@
 // asks a service for something.
 
 // package.sh compares this with kryos.toml.
-fn about_version() -> str { return "1.0.0" }
+fn about_version() -> str { return "1.0.1" }
 
 fn about_home() -> str { return "https://github.com/NORTHTEKDevs/knet" }
 
 // Riseup, VPN Gate, GitHub and the speed test are told who asks: they can then write to us, or
 // turn knet away. The check of what sites see says "Mozilla/5.0", like any program.
 fn about_agent() -> str { return "knet/" + about_version() + " (+" + about_home() + ")" }
+
+// The numbers of a plain version, "1.0.2": up to four, each below a million. None when the text
+// is anything else.
+fn about_numbers(text: str) -> [i64] {
+    let nothing: [i64] = []
+    let mut out: [i64] = []
+    let parts = text.split(".")
+    if len(parts) > 4 { return nothing }
+    for part in parts {
+        if len(part) < 1 or len(part) > 6 { return nothing }
+        for i in 0..len(part) {
+            if not contains("0123456789", substr(part, i, i + 1)) { return nothing }
+        }
+        push(out, parse_int(part))
+    }
+    return out
+}
+
+// True when `theirs`, a release tag such as "v1.0.2", names a later version than `mine`. A tag
+// that is not a plain version says nothing.
+fn about_newer(mine: str, theirs: str) -> bool {
+    let a = about_numbers(mine)
+    let b = about_numbers(if theirs.starts_with("v") { substr(theirs, 1, len(theirs)) } else { theirs })
+    if len(a) == 0 or len(b) == 0 { return false }
+    for i in 0..4 {
+        let x = if i < len(a) { a[i] } else { 0 }
+        let y = if i < len(b) { b[i] } else { 0 }
+        if y != x { return y > x }
+    }
+    return false
+}

@@ -941,11 +941,16 @@ fn tools_rate(id: i64, stop: i64, way: i64, up: bool, from: i64, part: i64) -> (
     return (best, best_ms)
 }
 
-// The middle one of five small requests, each timed from asking to the answer.
+// An answer that is not the test: the service behind it turned this address away.
+fn tools_turned_away(status: i64) -> bool { return status > 0 and status != 200 }
+
+// The middle one of five small requests, each timed from asking to the answer. -1 when none
+// was answered, -2 when the service answered every time, but never with the test.
 @capabilities(ffi, net)
 fn tools_latency(stop: i64, way: i64) -> i64 {
     let times = mem_new(40)
     let mut got = 0
+    let mut away = 0
     let mut i = 0
     while i < 5 and not tools_stopped(stop) {
         let fd = web_tls(TOOLS_SITE, 443, way, web_ms() + 4000)
@@ -954,7 +959,9 @@ fn tools_latency(stop: i64, way: i64) -> i64 {
             let asked = tools_ticks()
             if web_ask(2, fd, "GET", TOOLS_SITE, "/__down?bytes=0", -1, about_agent()) {
                 let r = web_reader(2, fd, web_ms() + 4000, stop, 0)
-                if web_head(r).status == 200 {
+                let status = web_head(r).status
+                if tools_turned_away(status) { away = away + 1 }
+                if status == 200 {
                     // kept in order
                     let ms = tools_ms_since(asked)
                     let mut k = got
@@ -971,7 +978,7 @@ fn tools_latency(stop: i64, way: i64) -> i64 {
         }
         i = i + 1
     }
-    let middle = if got == 0 { -1 } else { read_i64(times + (got / 2) * 8) }
+    let middle = if got > 0 { read_i64(times + (got / 2) * 8) } elif away > 0 { -2 } else { -1 }
     free_bytes(times, 40)
     return middle
 }
@@ -988,27 +995,44 @@ fn tools_mbit(w: i64, k: str, v: f64) {
     }
 }
 
-// One way's numbers into w: true when anything could be measured.
+// One way's numbers into w: 1 when it could be measured, 0 when there was no answer, 2 when the
+// service behind the test answered, but turned the test away.
 @capabilities(ffi, net)
-fn tools_speed_way(id: i64, stop: i64, way: i64, from: i64, w: i64) -> bool {
+fn tools_speed_way(id: i64, stop: i64, way: i64, from: i64, w: i64) -> i64 {
     tools_progress(id, from, if way == 1 { "Measuring through knet." } else { "Measuring without knet." })
     let ms = tools_latency(stop, way)
     if ms < 0 or tools_stopped(stop) {
         json_null(w)
-        return false
+        return if ms == -2 { 2 } else { 0 }
     }
     let (down, _) = tools_rate(id, stop, way, false, from + 60, TOOLS_PART)
     let up = if tools_stopped(stop) { -1.0 } else { tools_rate_up(id, stop, way, from + 260) }
     if down < 0.0 or up < 0.0 {
         json_null(w)
-        return false
+        return 0
     }
     json_obj(w)
     tools_mbit(w, "down_mbit", down)
     tools_mbit(w, "up_mbit", up)
     json_knum(w, "ms", ms)
     json_obj_end(w)
-    return true
+    return 1
+}
+
+// The words at the end of the speed test, and whether anything was measured. without and
+// through are what tools_speed_way gave; down: the tunnel is not up.
+fn tools_speed_says(without: i64, through: i64, on: bool, down: bool) -> (bool, str) {
+    if without != 1 and through != 1 {
+        if down { return (false, "The tunnel is not up, so the speed test could not be run. Try again when knet is connected.") }
+        if without == 2 or through == 2 { return (false, "The service behind the speed test (Cloudflare) turned the test away. It does that to some addresses, more often to shared servers. Try again later, or with another server.") }
+        return (false, "The speed test got no answer. Check your internet connection and try again.")
+    }
+    let mut says = "Done."
+    if without == 2 { says = "Without knet was not checked: the service behind the speed test (Cloudflare) turned your home address away." }
+    elif without != 1 { says = "Without knet was not checked: the test could not go around the tunnel or got no answer." }
+    if on and through == 2 { says = "Through knet was not checked: the service behind the speed test (Cloudflare) turned this server's address away. Shared servers get that. Another server may be let in." }
+    elif on and through != 1 { says = "Through knet was not checked: the test got no answer through it." }
+    return (true, says)
 }
 
 @capabilities(ffi, net)
@@ -1019,17 +1043,13 @@ fn tools_speed(id: i64, stop: i64) -> ToolDone {
     json_key(w, "without")
     let without = tools_speed_way(id, stop, 0, 20, w)
     json_key(w, "through")
-    let mut through = false
+    let mut through = 0
     if on and not tools_stopped(stop) { through = tools_speed_way(id, stop, 1, 520, w) } else { json_null(w) }
     json_obj_end(w)
     let result = json_take(w)
     if tools_stopped(stop) { return tools_fail("You stopped it.") }
-    if not without and not through and tools_tunnel_down() { return tools_fail("The tunnel is not up, so the speed test could not be run. Try again when knet is connected.") }
-    if not without and not through { return tools_fail("The speed test got no answer. Check your internet connection and try again.") }
-    let mut says = "Done."
-    if not without { says = "Without knet was not checked: the test could not go around the tunnel or got no answer." }
-    if on and not through { says = "Through knet was not checked: the test got no answer through it." }
-    return tools_done(says, result)
+    let (measured, says) = tools_speed_says(without, through, on, without != 1 and through != 1 and tools_tunnel_down())
+    return if measured { tools_done(says, result) } else { tools_fail(says) }
 }
 
 // --- addresses ---------------------------------------------------------------

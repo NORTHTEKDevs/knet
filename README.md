@@ -51,7 +51,7 @@ For those who want to look inside:
 
 ## Before you trust it
 
-- **knet is new.** 1.0.0 is its first public release.
+- **knet is new.** Its first public release, 1.0.0, was on 31 December 2026.
 - **Nobody outside the project has audited it.** It has its own code for the WireGuard and OpenVPN
   protocols. See [SECURITY.md](SECURITY.md).
 - **It is not signed.** Windows may warn you, and Smart App Control blocks it.
@@ -107,7 +107,7 @@ no way to allow just this one program. We do not suggest turning that protection
 of the zip. In PowerShell this shows the SHA-256 of your download:
 
 ```
-Get-FileHash knet-1.0.0-windows-x64.zip
+Get-FileHash knet-1.0.1-windows-x64.zip
 ```
 
 Both files come from the same page, so this finds a damaged download. It does not prove who made
@@ -115,7 +115,9 @@ the release.
 
 ## Update and remove
 
-knet does not update itself and does not look for updates. Look at the
+knet does not update itself. It looks for new versions only if you switch that on: Settings,
+"Look for new versions", off at the start. Then it asks GitHub once a day, and "What happened" says
+when a later version is there. Without it, look at the
 [releases page](https://github.com/NORTHTEKDevs/knet/releases), or choose Watch, Custom, Releases
 on GitHub. To update, download the new zip, tick Unblock, unpack it and double click "Install knet".
 Your settings stay. If you have a rented server, [update it too](docs/rented-server.md#update).
@@ -137,7 +139,7 @@ The pages are on the left.
 | Rules | What each program and site may do, and the tracker list |
 | Tools | Leak check, speed test and the other [tools](#tools) |
 | What happened | What knet did since it started, without the sites you visited |
-| Settings | Kill switch, port, starting, home network, Riseup's servers, Windows approval. It ends with "About": the version, the licence, and a link to the source and help |
+| Settings | Kill switch, port, starting, looking for new versions, home network, Riseup's servers, Windows approval. It ends with "About": the version, the licence, and a link to the source and help |
 
 | Key | What it does |
 | --- | --- |
@@ -212,8 +214,9 @@ another country when one does not answer".
 under "Your own", press **Choose files**, or drop the files into the window. Add one file for each
 country you want. Some services also need a user name and password, and knet asks for them. A file
 holds a key to your account. knet keeps its own copy protected by Windows, so delete the download
-afterwards. Commands inside a file are never run. **Use the fastest file** tries your files and
-picks the quickest.
+afterwards. Commands inside a file are never run. When an OpenVPN file has no line that makes sure
+the other side is a server, knet adds it and says so in "What happened": ask the service for a newer
+file. **Use the fastest file** tries your files and picks the quickest.
 
 **Your own server.** A small Linux server that you rent is yours alone. knet can set it up from the
 window. With a routed IPv6 block, knet can show sites a new address for each site, for each
@@ -277,7 +280,8 @@ knet is made for one Windows account on each PC.
 | --- | --- |
 | Hotel, train or cafe Wi-Fi does not let you in | Turn knet off. Sign in to the Wi-Fi in your browser. Turn knet on. |
 | "A firewall or security program on this PC keeps knet offline." | Allow knet in that program. knet goes on by itself. |
-| Port 1080 is taken | Another program uses the port knet wants. Pick another number under Settings, "Port for programs". Programs you set up yourself need that number. |
+| Port 1080 is taken | When another program uses the port knet wants, knet takes the next free one, and "What happened" says which. Programs you set up yourself need the new number. You can pick a number yourself under Settings, "Port for programs". |
+| The speed test says it was turned away | The service behind the test (Cloudflare) refuses some addresses, those of shared servers more often. Take another server, or try again later. |
 | The free servers do not connect | They belong to others and can be down. Press **Try again**, or pick another country. Riseup's [status page](https://riseupstatus.net) says if Riseup has trouble. The free servers need IPv4, and some networks and countries block them. |
 | A site refuses you or asks if you are human | Many people share a free server's address. Press **New address**, or make a rule that sends that site direct. |
 | Another VPN is running | Turn it off. Two VPNs at once were not tested. |
@@ -309,14 +313,14 @@ which sites you visit through the tunnel.
 - **Sites still know you** by cookies, your browser and the accounts you sign in to.
 - **The kill switch works with "Everything" only.** WSL and Hyper-V machines go past it.
 - **The tunnel is not disguised** from a network that wants to block VPNs.
-- **Other Windows accounts signed in to the PC at the same time** can send their traffic through
-  your server while knet is on.
+- **"Everything on this PC" is the whole PC.** The traffic of other people who are signed in at the
+  same time goes through your server too. In the other two choices knet turns their programs away.
 
 The full list is in [docs/privacy.md](docs/privacy.md).
 
 ## What knet contacts
 
-knet has no account, sends no statistics and never looks for updates by itself.
+knet has no account and sends no statistics. It looks for new versions only if you switch that on.
 
 | Who | When | What they see |
 | --- | --- | --- |
@@ -330,6 +334,7 @@ knet has no account, sends no statistics and never looks for updates by itself.
 | Cloudflare and Quad9 name lookup | With volunteers' servers. With Riseup or your own file only when its name server does not answer, or the file names none. Inside the tunnel | The names of sites, not your home address |
 | Cloudflare, Google, Akamai | When you run the leak check, the speed test or "My addresses" | Your address, with and without knet |
 | AdGuard's list on GitHub (adguardteam.github.io) | When you press "Update the list" for trackers | An address (the server's when knet is on), and that it is knet |
+| GitHub (api.github.com) | Once a day, only if you switched on "Look for new versions" | An address (the server's when knet is on), and that it is knet |
 | The machine or site you type into a tool | Port check, trace, ping | An address of yours or of the server |
 
 With a rented server and "Everything on this PC" you can also pick who looks up names (Cloudflare,
@@ -497,7 +502,7 @@ The suites one by one, and what each needs: [test/README.md](test/README.md).
 | `runtime/` | What knet adds to Kryos's runtime (Rust), and a patch to Kryos: [runtime/README.md](runtime/README.md) |
 | `ui/` | The style sheet that says how the window looks, and the font |
 | `linux/` | The program for a rented Linux server: how it is built, its install and uninstall scripts, and a Linux machine for tests |
-| `pack/` | What makes the download: the installer, the pinned downloads, the zip, the licence texts, and the check that no path of the build PC is in what was built |
+| `pack/` | What makes the download: the installer, the pinned downloads, the zip, the licence texts, the check that no path of the build PC is in what was built, and the check of the libraries against [osv.dev](https://osv.dev) |
 | `design/` | A web page that shows what the window shows, and a stand-in for `knet.exe`. For tests only: [design/README.md](design/README.md) |
 | `test/` | The tests |
 | `tools/` | The script that writes the table of device makers |

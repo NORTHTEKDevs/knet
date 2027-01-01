@@ -15,7 +15,9 @@ follow the same rule in capitals (`PROXY_G_PORT`).
 | `api.kry` | `api_` | what the window can ask and order (also `way_kind`, `way_lines`) |
 | `http.kry` | `http_` | the local API's transport: HTTP on 127.0.0.1 behind a key |
 | `config.kry` | `cfg_` | settings, servers and rules, kept in `config.json` |
-| `comfort.kry` | `comfort_` | pause, turning on by itself, the status file |
+| `comfort.kry` | `comfort_` | pause, turning on by itself, the status file, asking for a new version when it is due |
+| `update.kry` | `update_` | whether a later knet is there: GitHub's answer, when to ask, what to say |
+| `about.kry` | `about_` | the version, where knet lives, what it calls itself |
 | `nets.kry` | `nets_` | which network this is, the known ones |
 
 ## src/: traffic

@@ -50,7 +50,9 @@ def real_sites(k, port):
     say('a real browser through the proxy')
     profile = lib.BUILD / 'browser'
     shutil.rmtree(profile, ignore_errors=True)
-    r = subprocess.run([EDGE, '--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-networking', '--disable-sync', '--disable-features=msImplicitSignin', '--disable-component-update',
+    # --do-not-de-elevate: started by a program with administrator rights, Edge otherwise starts itself
+    # again without them, and what it prints is lost with the first one
+    r = subprocess.run([EDGE, '--headless=new', '--do-not-de-elevate', '--disable-gpu', '--no-first-run', '--disable-background-networking', '--disable-sync', '--disable-features=msImplicitSignin', '--disable-component-update',
                         f'--user-data-dir={profile}', f'--proxy-server=socks5://127.0.0.1:{port}', '--timeout=20000', '--dump-dom', SITES[0]], capture_output=True, timeout=60, creationflags=lib.FLAGS)
     lib.check(b'Example Domain' in r.stdout, 'the browser shows the page', r.stdout[:200])
     seen = lib.wait(lambda: [c for c in (lambda v: v['open'] + v['recent'])(k.get('connections'))

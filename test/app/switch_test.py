@@ -173,13 +173,14 @@ try:
         taken.bind(('127.0.0.1', proxy))
         taken.listen()
         k.post('connect', {'server': 'laptop'})
-        st = k.until('problem', 20)
-        lib.check(st and str(proxy) in st['why'], f'a taken port: {st and st["why"]}', str(k.state()))
-        time.sleep(2)
-        lib.check(lib.only_watcher(k) and lib.reg('Internet') == BEFORE, 'nothing is held then', lib.children(k.proc.pid))
+        st = k.until('on', 20)
+        got = k.get('settings')['proxy_port']
+        lib.check(bool(st) and proxy < got <= proxy + 20 and lib.listening(got), f'a taken port: knet takes the next free one, {got}', str(k.state()))
+        said = [e['text'] for e in k.get('events') if str(proxy) in e['text'] and str(got) in e['text']]
+        lib.check(len(said) == 1 and 'another program' in said[0], 'and What happened names both ports', str(said))
         free = lib.free_port()
         k.put('settings', {'proxy_port': free})
-        lib.check(k.until('on'), 'choosing another port connects', str(k.state()))
+        lib.check(k.until('on') and lib.wait(lambda: lib.listening(free) and not lib.listening(got), 10), 'choosing another port while on moves there', str(k.state()))
         proxy = free
     k.post('disconnect')
     clean(k, proxy, 0, 'off at the end')

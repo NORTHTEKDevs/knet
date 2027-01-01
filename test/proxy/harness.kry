@@ -229,6 +229,22 @@ fn t_command(c: i64, w: [str]) -> str {
         g_set(parse_int(w[1]), parse_int(w[2]))
         return "ok"
     }
+    if cmd == "may" { return if proxy_may(parse_int(w[1]), parse_int(w[2])) { "1" } else { "0" } }
+    if cmd == "said" {
+        // how many events say this word, and the last one
+        let mut n = 0
+        let mut last = ""
+        let mut i = 1
+        while i <= event_last() {
+            let (_, _, text) = event_at(i)
+            if contains(text, w[1]) {
+                n = n + 1
+                last = text
+            }
+            i = i + 1
+        }
+        return to_string(n) + " " + last
+    }
     if cmd == "udplink" or cmd == "inner" {
         let lo = mem_new(16)
         addr_read("127.0.0.1", lo)

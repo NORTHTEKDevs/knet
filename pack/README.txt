@@ -1,4 +1,4 @@
-knet 1.0.0
+knet 1.0.1
 
 knet is a VPN and network toolbox for Windows. It sends your internet traffic,
 encrypted, to a server somewhere else, so that sites see that server's address
@@ -78,7 +78,8 @@ Help, source code and new versions
   https://github.com/NORTHTEKDevs/knet
   Help with every page: https://github.com/NORTHTEKDevs/knet/blob/main/docs/using.md
   Rented server: https://github.com/NORTHTEKDevs/knet/blob/main/docs/rented-server.md
-  knet does not update itself.
+  knet does not update itself. It looks for new versions only if you switch
+  that on in Settings.
 
 Licence
   Copyright (C) 2026 Northtek. GNU General Public License version 3 or later,

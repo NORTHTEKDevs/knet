@@ -1635,6 +1635,31 @@ fn core_listen() -> bool {
     return false
 }
 
+// core_listen for turning on. When nothing listens yet and another program has the port of the
+// settings, knet takes the next free one of the twenty after it: the setting follows, and What
+// happened says which one it is. Programs the user set up by hand need to hear that.
+@capabilities(all)
+fn core_listen_near() -> bool {
+    let wanted = cfg_num(6)
+    let fresh = proxy_port() == 0
+    if core_listen() { return true }
+    if not fresh { return false }
+    let mut port = wanted + 1
+    while port <= wanted + 20 and port < 65536 {
+        cfg_put(6, port)
+        if core_listen() {
+            cfg_save()
+            core_changed()
+            event_add(3, "Port {wanted} on this PC is used by another program, so knet took {port}. Programs you set up yourself need the new number.")
+            return true
+        }
+        port = port + 1
+    }
+    cfg_put(6, wanted)
+    g_set(10, wanted)
+    return false
+}
+
 // One sign-in. Its answer counts only when nobody has asked for another since.
 @capabilities(all)
 fn core_open(n: i64) {
@@ -1772,7 +1797,7 @@ fn core_up(seq: i64, fresh: bool) -> i64 {
     core_welcome(row, here)
 
     // the new mode's own protection
-    if mode != 2 and not core_listen() { return core_give_up(seq, core_port_taken(cfg_num(6)), 0) }
+    if mode != 2 and not core_listen_near() { return core_give_up(seq, core_port_taken(cfg_num(6)), 0) }
     core_apply_live()
     if mode == 1 {
         let port = cfg_num(6)

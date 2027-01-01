@@ -124,6 +124,17 @@ fn main() {
         println(to_string(pid) + " " + win_pid_name(pid) + " lookups50_ms=" + to_string(ms) + " names2000_ms=" + to_string(time_now_millis() - t1))
         exit(0)
     }
+    if mode == "session" {
+        // this process's session, then the session of each process id given
+        let mut line = to_string(win_session())
+        let mut i = 2
+        while i < len(a) {
+            line = line + " " + to_string(win_pid_session(parse_int(a[i])))
+            i = i + 1
+        }
+        println(line)
+        exit(0)
+    }
     if mode == "shortcut" {
         println(to_string(win_shortcut(a[2], "knet test", a[3], ["--background", "two words"], a[3])))
         exit(0)

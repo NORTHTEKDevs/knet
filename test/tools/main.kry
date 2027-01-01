@@ -6,6 +6,8 @@ use win
 use json
 use web
 use tools
+use about
+use update
 use std::ffi::{open, sym, call0, call3, cstr, read_i64}
 
 extern {
@@ -175,6 +177,73 @@ fn words_check() {
     check(contains(same, "nothing is hidden"), "another server, same address: " + same)
     let off = tools_leak_says(false, false, false, false, "", false)
     check(contains(off, "not connected"), "off or trying: " + off)
+    speed_words()
+    versions()
+    update_words()
+}
+
+// What knet makes of GitHub's answer about the newest release, when it asks, and what it says.
+@capabilities(ffi)
+fn update_words() {
+    check(update_tag("{{\"url\":\"https://api.github.com/x\",\"tag_name\":\"v1.0.2\",\"name\":\"knet 1.0.2\",\"assets\":[{{\"name\":\"a.zip\"}}]}}") == "v1.0.2", "the tag of the newest release is read")
+    check(update_tag("{{\"name\":\"x\"}}") == "" and update_tag("[\"tag_name\"]") == "" and update_tag("{{\"tag_name\":7}}") == "" and update_tag("{{\"tag_name\":null}}") == "", "an answer without a tag gives none")
+    check(update_tag("") == "" and update_tag("<html>Not Found</html>") == "" and update_tag("{{\"tag_name\":\"v1.0.2\"") == "", "an answer that is not JSON gives none")
+    check(update_tag("{{\"tag_name\":\"v1111111111111111111111111111111111111111\"}}") == "", "a tag longer than a version can be gives none")
+
+    check(not update_due(false, 1000000, 0) and not update_due(false, 1000000, 1), "switched off: knet never asks")
+    check(update_due(true, 1000000, 0), "switched on and never asked: now")
+    check(not update_due(true, 1000000, 1000000 - 86399) and update_due(true, 1000000, 1000000 - 86400), "then once a day")
+    check(not update_due(true, 1000000, 1000000 + 60) and update_due(true, 1000000, 1000000 + 7200), "a clock that was set back does not silence it for long")
+
+    let says = update_says("1.0.0", "v1.0.2")
+    check(says == "knet 1.0.2 is there. This is 1.0.0. Get it at github.com/NORTHTEKDevs/knet/releases.", "what it says: " + says)
+    check(update_says("1.0.0", "v1.0.0") == "" and update_says("1.0.0", "v0.9") == "" and update_says("1.0.0", "") == "" and update_says("1.0.0", "v2<b>") == "", "it says nothing when the tag is not a later version")
+}
+
+// Which release tag names a later version than this knet.
+@capabilities(ffi)
+fn versions() {
+    for tag in ["v1.0.1", "1.0.1", "v1.1", "v2", "v1.0.0.1", "v10.0.0"] {
+        check(about_newer("1.0.0", tag), "later than 1.0.0: " + tag)
+    }
+    check(about_newer("1.0.9", "v1.0.10") and not about_newer("1.0.10", "v1.0.9"), "the numbers count, not the letters: 1.0.10 is later than 1.0.9")
+    for tag in ["v1.0.0", "1.0", "v1", "v0.9.9", "v0.99.99"] {
+        check(not about_newer("1.0.0", tag), "not later than 1.0.0: " + tag)
+    }
+    // a tag that is not a plain version says nothing: knet never announces it
+    for tag in ["", "v", "latest", "v1.0.1-rc1", "v1.0.1 ", "v1..1", "v1.0.1.", ".1.0.1", "v1.0.1.0.0", "v1.x.0", "v99999999.0.0", "vv1.0.1", "v1.0.1<b>"] {
+        check(not about_newer("1.0.0", tag), "says nothing: '" + tag + "'")
+    }
+    check(not about_newer("", "v1.0.1") and not about_newer("one", "v1.0.1"), "a knet that does not know its own version announces nothing")
+    check(about_newer(about_version(), "v999.0.0") and not about_newer(about_version(), "v" + about_version()), "this knet's own version is a plain one")
+}
+
+// The words at the end of the speed test. For each way: 1 measured, 0 no answer, 2 the service
+// behind the test answered, but turned the test away.
+@capabilities(ffi)
+fn speed_words() {
+    let (ok1, s1) = tools_speed_says(1, 1, true, false)
+    check(ok1 and s1 == "Done.", "speed, both measured: " + s1)
+    let (ok2, s2) = tools_speed_says(1, 0, false, false)
+    check(ok2 and s2 == "Done.", "speed, knet off and home measured: " + s2)
+    let (ok3, s3) = tools_speed_says(1, 0, true, false)
+    check(ok3 and s3 == "Through knet was not checked: the test got no answer through it.", "speed, no answer through knet: " + s3)
+    let (ok4, s4) = tools_speed_says(0, 1, true, false)
+    check(ok4 and s4 == "Without knet was not checked: the test could not go around the tunnel or got no answer.", "speed, no answer from home: " + s4)
+    let (ok5, s5) = tools_speed_says(1, 2, true, false)
+    check(ok5 and contains(s5, "Through knet was not checked") and contains(s5, "turned this server's address away") and not contains(s5, "no answer"), "speed, the server's address is turned away: " + s5)
+    let (ok6, s6) = tools_speed_says(2, 1, true, false)
+    check(ok6 and contains(s6, "Without knet was not checked") and contains(s6, "turned your home address away") and not contains(s6, "no answer"), "speed, the home address is turned away: " + s6)
+    let (ok7, s7) = tools_speed_says(2, 2, true, false)
+    check(not ok7 and contains(s7, "turned the test away") and not contains(s7, "Check your internet connection"), "speed, turned away both ways: " + s7)
+    let (ok8, s8) = tools_speed_says(2, 0, false, false)
+    check(not ok8 and contains(s8, "turned the test away"), "speed, knet off and turned away: " + s8)
+    let (ok9, s9) = tools_speed_says(0, 0, true, false)
+    check(not ok9 and s9 == "The speed test got no answer. Check your internet connection and try again.", "speed, no answer at all: " + s9)
+    let (ok10, s10) = tools_speed_says(0, 0, true, true)
+    check(not ok10 and contains(s10, "The tunnel is not up"), "speed, the tunnel is down: " + s10)
+    check(tools_turned_away(403) and tools_turned_away(429) and tools_turned_away(503), "an answer that is not the test counts as turned away")
+    check(not tools_turned_away(200) and not tools_turned_away(0) and not tools_turned_away(-2) and not tools_turned_away(-4), "the test's own answer, silence and a broken answer do not")
 }
 
 // One request per connection to the test site; what web_answer made of it.
@@ -239,6 +308,17 @@ fn main() {
     } elif mode == "save" {
         let n = web_save("www.cloudflare.com", "/cdn-cgi/trace", a[2], 100000, 0)
         println("web_save {n}; file { file_exists(a[2]) }; part left { file_exists(a[2] + ".part") }")
+    } elif mode == "update" {
+        // the real GitHub: the tag of knet's newest release, and what knet makes of it
+        let tag = update_ask(0)
+        println("tag " + tag)
+        println("to 0.0.1: " + update_says("0.0.1", tag))
+        println("to itself: '" + update_says(if tag.starts_with("v") { substr(tag, 1, len(tag)) } else { tag }, tag) + "'")
+    } elif mode == "words" {
+        words_check()
+        let failed = g_get(397)
+        println("failed: " + to_string(failed))
+        if failed != 0 { exit(1) }
     } else {
         port_checks()
         name_check()

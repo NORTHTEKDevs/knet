@@ -349,6 +349,15 @@ struct OvpnConf {
 @capabilities(ffi, crypto)
 fn ovpn_conf_text(text: str) -> OvpnConf { return ov_read(str_to_ptr(text), len(text)) }
 
+// Whether the file makes sure that the other end is a server: one of remote-cert-tls,
+// ns-cert-type, remote-cert-ku, remote-cert-eku or verify-x509-name. Without any, whoever
+// holds a certificate of the same service, another customer too, can pose as its server.
+@capabilities(ffi)
+fn ovpn_conf_checks_server(conf: OvpnConf) -> bool {
+    let flags = read_i64(conf.mem + OF_FLAGS)
+    return (flags & 79) != 0 or (flags >> 16) != 0
+}
+
 @capabilities(ffi)
 fn ovpn_conf_free(conf: OvpnConf) {
     if conf.mem != 0 { ov_drop(conf.mem, read_i64(conf.mem + OF_SIZE)) }

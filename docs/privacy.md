@@ -1,7 +1,7 @@
 # Privacy
 
-knet has no account, no statistics and no update check. The project runs no servers and receives
-nothing from your PC. The servers you use belong to others.
+knet has no account and no statistics. It looks for new versions only if you switch that on. The
+project runs no servers and receives nothing from your PC. The servers you use belong to others.
 
 knet does not make you anonymous.
 
@@ -43,9 +43,10 @@ On https sites, the server's operator sees which site you visit, not what you se
 | Cloudflare and Quad9 name lookup | With volunteers' servers, encrypted and inside the tunnel. With Riseup or your own file only when its name server does not answer, or the file names none: inside the tunnel | The names of sites, not your home address |
 | Cloudflare, Google, Akamai | Leak check, speed test and "My addresses" | Your address, with and without knet |
 | AdGuard's list on GitHub (adguardteam.github.io) | "Update the list" for trackers. While knet is on it goes through the tunnel | An address, and that it is knet |
+| GitHub (api.github.com) | Once a day, for the newest release, only if you switched on "Look for new versions" (off at the start). When GitHub does not answer, again after an hour. While knet is on it goes through the tunnel | An address, and that it is knet |
 | The machine or site you type into a tool | Port check, name lookup, trace, ping | An address of yours or of the server |
 
-Requests to riseup.net, vpngate.net and for the tracker list say `knet/1.0.0` and the address of the project. The
+Requests to riseup.net, vpngate.net and for the tracker list say `knet/1.0.1` and the address of the project. The
 check of what sites see does not name knet.
 
 You can turn off "Check what sites see" in Settings.
@@ -91,5 +92,5 @@ Uninstall asks whether settings and keys should be deleted.
 - A harmful program on your PC.
 - A network that wants to block VPNs. The tunnel is not disguised.
 - IPv6 through the free servers. They carry IPv4 only.
-- Other Windows accounts signed in to the PC at the same time. While knet is on, they can send
-  their traffic through your server.
+- Other people signed in to the PC at the same time, with "Everything on this PC": their traffic
+  goes through your server too. In the other two choices knet turns their programs away.

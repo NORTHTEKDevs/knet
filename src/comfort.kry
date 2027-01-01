@@ -14,10 +14,14 @@ use link
 use pool
 use json
 use stats
+use about
+use update
 use std::ffi::{call0, read_i64, write_i64}
 
 // 0 lock. 8 the status file is closed for good.
 let COMFORT: i64 = comfort_new()
+// slot in the shared block: 1 while GitHub is being asked for the newest release
+let COMFORT_G_LOOKING = 59
 
 @capabilities(all)
 fn comfort_new() -> i64 {
@@ -178,14 +182,40 @@ fn comfort_sweep() {
 
 // Ends a pause when its time is up and keeps the status file, at most one write
 // a second and only when something changed, or when it is gone.
+// Asks GitHub whether a later knet is there, and says so in What happened. When is written down
+// first, so that a GitHub that does not answer is not asked again at once: then in an hour.
+@capabilities(all)
+fn comfort_look() {
+    cfg_put(24, time_now())
+    cfg_save()
+    // while knet is on, nothing of ours goes around the tunnel
+    let tag = update_ask(if core_wanted() { 1 } else { 0 })
+    if tag == "" {
+        cfg_put(24, time_now() - 82800)
+        cfg_save()
+    }
+    let says = update_says(about_version(), tag)
+    if says != "" { event_add(1, says) }
+    g_set(COMFORT_G_LOOKING, 0)
+}
+
 @capabilities(all)
 fn comfort_run() {
     let lock = read_i64(COMFORT)
     let mut wrote = 0
     let mut last = ""
+    let mut thought = mem_ms()
     while g_get(8) == 0 {
         let until = g_get(57)
         if until != 0 and comfort_clock() >= until { comfort_turn_on(true) }
+        // a later knet: only when the user switched that on, and then once a day
+        if mem_ms() - thought >= 20000 {
+            thought = mem_ms()
+            if update_due(cfg_num(23) != 0, time_now(), cfg_num(24)) and g_get(COMFORT_G_LOOKING) == 0 {
+                g_set(COMFORT_G_LOOKING, 1)
+                spawn comfort_look()
+            }
+        }
         if wrote == 0 or mem_ms() - wrote >= 1000 {
             let now = comfort_status(false)
             if now != last or file_exists(comfort_status_file()) != 1 {

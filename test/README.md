@@ -67,6 +67,7 @@ suite alone where a default suite could be timed, and include building the test 
 | stats | the live table and the rates | | yes | 1 |
 | win | Windows helpers | a desktop session | yes | 1 |
 | json | the JSON code | | yes | 1 |
+| pack | the check of the libraries against osv.dev, with a stand-in for osv.dev | (no compiler) | yes | 1 |
 | tunnel | the process that carries a VPN connection | | yes | 6 |
 | ovpn | OpenVPN and `.ovpn` files | cargo, cryptography, Kryos source | yes | 1 |
 | vpnd | the pretend VPN service other tests use | cargo, cryptography (no compiler) | yes | 3 |
@@ -77,6 +78,7 @@ suite alone where a default suite could be timed, and include building the test 
 | look text, tree, box | text widths, views and layout against a web page | Node.js, Edge | yes | 2 to 5 |
 | look draw | painting against pictures of the web page | Node.js, Edge, pillow, numpy | yes | 3 |
 | trackers | the download of the tracker list | internet | no | 2 |
+| update | looking for a new version: only when switched on, and once a day | internet | no | 3 |
 | window | the packaged program's window | packaged program | no | 1 |
 | install, planted | the installer | packaged program | no | 5 |
 | e2e | the whole chain with real web sites | packaged program, internet, Edge, cargo | no | 6 |
@@ -111,6 +113,7 @@ With `--all` the parts below that need the internet run too. By hand, set the va
 | OpenVPN against Debian's server in a Linux machine (`ovpn server`) | `KNET_VM=1` |
 | the real free servers in `ovpn` (run by volunteers, so use it seldom) | `KNET_LIVE=1` |
 | `sh test/tools/run.sh tunnel` | only by hand; it prints this network's addresses |
+| `sh test/tools/run.sh update` | only by hand; it asks GitHub for knet's newest release |
 
 The Linux machine is QEMU with Debian, without administrator rights. `linux/vm/fetch.py` downloads
 it, `linux/vm/up.sh` starts it. The scripts in `test/server/vm` and `linux/test` run inside it, by

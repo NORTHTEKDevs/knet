@@ -7,7 +7,7 @@
 cd "$(dirname "$0")" || exit 1
 sh build.sh || exit 1
 rc=0
-for t in ways down gap stall rules exit close udp real many hostile soak soak2 speed clients; do
+for t in ways down gap stall rules session exit close udp real many hostile soak soak2 speed clients; do
     if [ $t = clients ] && [ "${KNET_INTERNET:-}" != 1 ]; then echo "skip t_clients: it needs the internet (KNET_INTERNET=1)"; continue; fi
     echo "== $t"
     timeout 1200 python -B "t_$t.py" || rc=1

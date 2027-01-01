@@ -5,6 +5,7 @@
 #   sh run.sh          local test sites and the job table (stand-ins for proxy, pool, link)
 #   sh run.sh tunnel   leaks, addresses, dns and speed through a local practice tunnel
 #                      (real proxy and pool; uses the internet; prints this network's addresses)
+#   sh run.sh update   asks GitHub for knet's newest release (uses the internet)
 # Takes about a minute. Builds in build/, never next to the sources.
 cd "$(dirname "$0")" || exit 1
 K="$(cygpath -m "${KRYOS:-$PWD/../../kryos/bin/kryos.exe}")"
@@ -26,6 +27,18 @@ fi
 cp main.kry build/src/main.kry
 cp stubs/*.kry build/src/
 (cd build && "$K" build . -o t.exe) || exit 1
+if [ "$1" = update ]; then
+    got=$(build/t.exe update)
+    echo "$got"
+    if echo "$got" | grep -Eq '^tag v[0-9]+\.[0-9]+\.[0-9]+$' &&
+        echo "$got" | grep -Eq '^to 0\.0\.1: knet [0-9.]+ is there\. This is 0\.0\.1\. Get it at github\.com/NORTHTEKDevs/knet/releases\.$' &&
+        echo "$got" | grep -q "^to itself: ''\$"; then
+        echo "ok   GitHub names knet's newest release, and knet reads it"
+        exit 0
+    fi
+    echo "FAIL what GitHub says about knet's newest release"
+    exit 1
+fi
 MSYS_NO_PATHCONV=1 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout build/key.pem -out build/cert.pem -days 1 -subj /CN=127.77.0.10 -addext subjectAltName=IP:127.77.0.10 2>/dev/null
 cp sites.py build/
 cd build || exit 1

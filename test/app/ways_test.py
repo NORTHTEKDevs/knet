@@ -490,7 +490,29 @@ def whole():
     k.stop()
 
 
-parts = [adding, login, use, another, nothing, wrong, later, whole]
+def unchecked():
+    """An OpenVPN file that does not make sure the other side is a server is added, and What happened says so."""
+    k = knet('ways9')
+    notes = lambda: [e['text'] for e in k.get('events') if 'does not check that the other side is a server' in e['text']]
+    for n, (name, line) in enumerate((('Tls', 'remote-cert-tls server'), ('Old', 'ns-cert-type server'), ('Usage', 'remote-cert-ku a0'),
+                                      ('Purpose', 'remote-cert-eku "TLS Web Server Authentication"'), ('Named', 'verify-x509-name vpn.example name'))):
+        s = add(k, ovpn(f'{NET}.41.{n + 1}', line), name)
+        check(s['kind'] == 'way' and not notes(), f'a file with "{line.split()[0]}" is added without a note', (s, notes()))
+    bare = add(k, ovpn(f'{NET}.41.9'), 'Bare')
+    check(bare['kind'] == 'way' and len(notes()) == 1 and notes()[0].startswith('Bare: ') and 'remote-cert-tls server' in notes()[0],
+          'one without any such line is added too, and What happened names it and the line to ask for', notes())
+    add(k, wire(f'{NET}.41.10'), 'Wire')
+    check(len(notes()) == 1, 'a WireGuard file gets no such note', notes())
+    add(k, ovpn(f'{NET}.41.9'), 'Bare')
+    check(len(notes()) == 2, 'given again, it is said again', notes())
+    check(all(t.endswith('"remote-cert-tls server".') for t in notes()), 'the note is whole', notes())
+    add(k, ovpn(f'{NET}.41.11'), 'A name as long as a name may be ' + 'x' * 150)
+    check(len(notes()) == 3 and notes()[2].endswith('"remote-cert-tls server".') and notes()[2].startswith('A file: '),
+          'with a very long name the note is whole too, without the name', notes())
+    k.stop()
+
+
+parts = [adding, unchecked, login, use, another, nothing, wrong, later, whole]
 chosen = sys.argv[1:]
 try:
     # see it fail first: a site knows home when it sees it

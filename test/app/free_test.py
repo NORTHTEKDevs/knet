@@ -139,7 +139,7 @@ def first():
           'a new installation: free servers, browsers, no volunteers', settings)
     check([x['id'] for x in servers] == ['free', 'laptop'] and servers[0]['kind'] == 'free' and servers[0]['name'] == 'Free servers' and servers[0]['chosen'], 'they are the first entry', servers)
     check((s['id'], s['kind'], s['name'], s['country'], s['chosen_country'], s['city'], s['by']) == ('free', 'free', 'Fastest free server', '', '', '', '') and st['address']['can_move'] is False, 'off: the state', s)
-    check(st['version'] == '1.0.0', 'version', st['version'])
+    check(st['version'] == '1.0.1', 'version', st['version'])
     f = wait(lambda: (f := k.get('free'))['countries'] and not f['loading'] and f, 5)
     check(f and [(c['code'], c['by'], c['servers']) for c in f['countries']] == [('FR', 'riseup', 3), ('NL', 'riseup', 2), ('US', 'riseup', 1), ('JP', 'volunteer', 2), ('KR', 'volunteer', 1)]
           and set(f) == {'at', 'loading', 'says', 'home', 'home_name', 'countries'} and (f['home'], f['home_name']) == ('', '') and set(f['countries'][0]) == {'code', 'name', 'by', 'servers', 'ms'} and f['says'] == '' and abs(f['at'] - time.time()) < 20, 'the countries', f)

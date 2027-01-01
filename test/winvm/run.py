@@ -90,9 +90,12 @@ function global:Seen($more) {
     "$($h['ip']) $($h['loc'])"
 }
 function global:Browse {
-    # the same question asked by a real browser, which goes where the Windows proxy says
+    # the same question asked by a real browser, which goes where the Windows proxy says. Started with
+    # administrator rights, Edge otherwise starts itself again without them and its page is lost.
     $e = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-    $p = Start-Process $e -PassThru -RedirectStandardOutput C:\t\dom.txt -RedirectStandardError C:\t\dom.err -ArgumentList '--headless=new', '--disable-gpu', '--no-first-run', '--user-data-dir=C:\t\edge', '--dump-dom', 'https://www.cloudflare.com/cdn-cgi/trace'
+    # an Edge left from a try before would take the page over and this one would print nothing
+    Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    $p = Start-Process $e -PassThru -RedirectStandardOutput C:\t\dom.txt -RedirectStandardError C:\t\dom.err -ArgumentList '--headless=new', '--do-not-de-elevate', '--disable-gpu', '--no-first-run', '--user-data-dir=C:\t\edge', '--dump-dom', 'https://www.cloudflare.com/cdn-cgi/trace'
     if (-not $p.WaitForExit(400000)) { taskkill.exe /T /F /PID $p.Id | Out-Null; Start-Sleep 3 }
     $t = Get-Content C:\t\dom.txt -Raw
     "$([regex]::Match($t, '(?m)^ip=(\S+)').Groups[1].Value) $([regex]::Match($t, '(?m)^loc=(\S+)').Groups[1].Value)"
@@ -747,6 +750,10 @@ class Twin:
 def stage_window(g):
     """Installed and used like the user does it, without anything of the test: the installer, the
     window with the machine's own mouse and keyboard, a browser, and off the computer again."""
+    if not g.homes:
+        # this step by itself: what a site sees of the machine without knet, and Windows before knet
+        g.homes = sorted({g.seen("-4")[0], g.seen("-6")[0]} - {""})
+        g.before = network(g)
     setup = r"& 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile -ExecutionPolicy Bypass -File C:\t\knet\setup.ps1 install quiet | Out-String"
     start = r"Remove-Item Env:KNET_TEST, Env:KNET_LIVE, Env:KNET_TEST_KEY -ErrorAction SilentlyContinue; Start-Process $env:LOCALAPPDATA\Programs\knet\knet.exe"
 
@@ -921,18 +928,26 @@ def stage_window(g):
     check(wait(lambda: g.owner(ICON) == "0", 420, 3), "and is there again when Explorer is", g.owner(ICON))
     check(windows() == [window], "the window has stayed", windows())
 
-    # what it is for
+    # what it is for. The first click on the switch asks who runs the free servers, and the yes
+    # is a click like any other.
     proxy = g.owner("Proxy")
     twin.click('[data-k="nav:home"]')
     twin.open(window, "first")
-    g.m.click(*twin.spot(".big"), 1280, 800)
-    if check(wait(lambda: status() == "on", 240, 2), "a click on the switch turns it on", status()):
+    twin.click(".big")
+    twin.same(".ask2 h2", "the first click on the switch asks about Riseup's servers")
+    check(status() != "on" and kept("riseup") is not True, "and nothing of Riseup's is used before the answer", [status(), kept("riseup")])
+    twin.click('[data-act="ask2"][data-arg="yes"]')
+    if check(wait(lambda: status() == "on", 240, 2), "with the yes, the switch turns it on", status()):
         twin.open(window, "free")
         twin.same(".big", "and the switch says so")
         say("picture:", g.picture("window-on"))
         check(g.owner("Proxy") != proxy, "Windows sends browsers through knet")
         ip, land = browse()
-        check(g.away(ip) and land, "a site in Edge sees another place", land)
+        if not check(g.away(ip) and land, "a site in Edge sees another place", land):
+            # to tell a browser that gave up from a tunnel that carries nothing
+            say("a plain program through knet's proxy sees:", g.seen("--proxy", "socks5h://127.0.0.1:%s" % kept("proxy_port"))[1] or "nothing")
+            say("what Edge got:", " ".join(g.owner("Get-Content C:\\t\\dom.txt -Raw -ErrorAction SilentlyContinue").split())[:300] or "nothing")
+            say("what Edge said:", " ".join(g.owner("Get-Content C:\\t\\dom.err -Raw -ErrorAction SilentlyContinue").split())[:400] or "nothing")
         g.m.click(*twin.spot('[data-act="copyAddress"]'), 1280, 800)
         check(wait(lambda: clip() == ip, 30, 2), "Copy puts the address sites see into the clipboard", g.away(clip()) and [clip(), ip])
         g.m.click(*twin.spot(".big"), 1280, 800)
@@ -947,8 +962,22 @@ def stage_window(g):
     line = g.owner("(Get-ItemProperty '%s').QuietUninstallString" % entry)
     if not check("uninstall" in line, "Windows lists it under Installed apps", line):
         return
+    # Windows asks when there is something only an administrator can remove: knet's protected copy, its
+    # service, or a rule named knet in Windows' firewall (the uninstaller looks for the same three). The
+    # steps before this one leave some; when this step runs by itself there may be none.
+    needs = g.owner(r"""
+        $found = @()
+        if (Test-Path "$env:ProgramFiles\knet") { $found += 'the protected copy' }
+        if (Test-Path HKLM:\SYSTEM\CurrentControlSet\Services\knet) { $found += 'the service' }
+        Get-NetFirewallRule -DisplayName knet -ErrorAction SilentlyContinue | ForEach-Object {
+            $found += 'a firewall rule (' + $_.Direction + ' ' + $_.Action + ', ' + (($_ | Get-NetFirewallApplicationFilter).Program -replace '^.*\\', '') + ')' }
+        $found -join '; '""", 120)
     g.owner("""Start-Process cmd.exe -WindowStyle Hidden -ArgumentList '/c "%s > C:\\t\\out.txt 2>&1"'""" % line.replace("'", "''"))
-    yes(g, "remove knet", comes=300)
+    if needs:
+        say("an administrator is needed for:", needs)
+        yes(g, "remove knet", comes=300)
+    else:
+        say("nothing here needs an administrator: Windows has nothing to ask")
     check(wait(lambda: g.owner("Test-Path '%s'" % entry) == "False" and "removed" in g.owner(r"Get-Content C:\t\out.txt -Raw"), 180, 3), "it is removed", g.owner(r"Get-Content C:\t\out.txt -Raw"))
     left = g.owner("""
         Test-Path "$env:LOCALAPPDATA\\Programs\\knet"; Test-Path "$env:ProgramFiles\\knet"; Test-Path HKCU:\\Software\\knet

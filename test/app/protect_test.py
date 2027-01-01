@@ -187,16 +187,48 @@ def refused_code_first(k):
     s.start()
 
 
+def taken_run():
+    """A port and the twenty after it, all taken, so that knet finds none near it: (the first, the sockets)."""
+    while True:
+        first, held = lib.free_port(), []
+        try:
+            for port in range(first, first + 21):
+                s = socket.socket()
+                held.append(s)
+                s.bind(('127.0.0.1', port))
+                s.listen()
+            return first, held
+        except OSError:
+            for s in held:
+                s.close()
+
+
 def port_taken(k):
     a = pair(k, 'a')
+    # the port and the twenty after it, all taken
+    first, held = taken_run()
+    k.put('settings', {'proxy_port': first})
+    k.post('connect', {'server': a})
+    check(until(k, lambda x: x['status'] == 'problem'), 'the port and the twenty after it are taken: problem', k.state())
+    st = k.state()
+    check(st.get('wanted') is False and st.get('retrying') is False and str(first) in st['why'] and 'another program' in st['why'],
+          'own fault with nothing held: knet gives up, the switch says off, and it names the port that was chosen', st)
+    check(k.get('settings')['proxy_port'] == first and not any('knet took' in x for x in texts(k)), 'the setting is as it was, and no port was taken', k.get('settings'))
+    for s in held:
+        s.close()
+    # only the port itself is taken
     with socket.socket() as taken:
         taken.bind(('127.0.0.1', 0))
         taken.listen()
-        k.put('settings', {'proxy_port': taken.getsockname()[1]})
+        wanted = taken.getsockname()[1]
+        k.put('settings', {'proxy_port': wanted})
         k.post('connect', {'server': a})
-        check(until(k, lambda x: x['status'] == 'problem'), 'a taken port: problem', k.state())
-        st = k.state()
-        check(st.get('wanted') is False and st.get('retrying') is False, 'own fault with nothing held: knet gives up, and the switch says off', st)
+        check(until(k, lambda x: x['status'] == 'on'), 'a taken port: knet turns on all the same', k.state())
+        got = k.state()['proxy']['port']
+        check(wanted < got <= wanted + 20 and lib.listening(got) and k.get('settings')['proxy_port'] == got, 'on the next free port, which the settings show', f'{wanted} {got}')
+        check(until(k, lambda x: ours(got), 5), 'and Windows is pointed at that one', lib.reg('Internet'))
+        said = [x for x in texts(k) if str(wanted) in x and str(got) in x]
+        check(got != wanted and len(said) == 1 and 'another program' in said[0] and said[0].endswith('.'), 'What happened names both ports, once', texts(k)[-3:])
     k.put('settings', {'proxy_port': PORT})
     check(until(k, lambda x: x['status'] == 'on'), 'another port connects', k.state())
     with socket.socket() as taken:
@@ -321,19 +353,20 @@ def no_kill_switch_other_mode(k):
     a = pair(k, 'a')
     k.put('settings', {'kill_switch': False})
     check(on_with(k, sid=a), 'on in mode everything without kill switch', k.state())
-    with socket.socket() as taken:
-        taken.bind(('127.0.0.1', 0))
-        taken.listen()
-        k.put('settings', {'proxy_port': taken.getsockname()[1]})
-        k.post('connect', {'mode': 'apps'})
-        until(k, lambda s: s['status'] == 'problem')
-        st = k.state()
-        check(st['status'] == 'problem' and 'another program' in st['why'] and lib.carried(k), 'mode apps cannot start, its port is taken: the link stays', f'{st} {lib.helper_log(k)}')
-        check(lib.wait(lambda: not lib.carried(k), 14), 'R4 after 10 seconds the normal connection is back', lib.helper_log(k))
-        # the helper has its word a moment before the screen has the sentence
-        lib.wait(lambda: 'normal connection' in k.state()['why'], 5)
-        st = k.state()
-        check(st['status'] == 'problem' and 'another program' in st['why'] and 'normal connection' in st['why'] and 'keeps trying' not in st['why'], 'the screen says why, and that the connection is back', st)
+    # its port and the twenty after it are taken: knet finds no free one near it
+    first, held = taken_run()
+    k.put('settings', {'proxy_port': first})
+    k.post('connect', {'mode': 'apps'})
+    until(k, lambda s: s['status'] == 'problem')
+    st = k.state()
+    check(st['status'] == 'problem' and 'another program' in st['why'] and lib.carried(k), 'mode apps cannot start, its port is taken: the link stays', f'{st} {lib.helper_log(k)}')
+    check(lib.wait(lambda: not lib.carried(k), 14), 'R4 after 10 seconds the normal connection is back', lib.helper_log(k))
+    # the helper has its word a moment before the screen has the sentence
+    lib.wait(lambda: 'normal connection' in k.state()['why'], 5)
+    st = k.state()
+    check(st['status'] == 'problem' and 'another program' in st['why'] and 'normal connection' in st['why'] and 'keeps trying' not in st['why'], 'the screen says why, and that the connection is back', st)
+    for s in held:
+        s.close()
     k.put('settings', {'proxy_port': PORT})
     check(until(k, lambda s: s['status'] == 'on') and k.state()['mode'] == 'apps', 'a free port: on', k.state())
 

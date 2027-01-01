@@ -89,11 +89,14 @@ into knet's own.
 
 ### The local proxy
 
-127.0.0.1, port 1080 unless changed. If another program holds the port, knet says so and the user picks
-another one in Settings. SOCKS5 (CONNECT only), HTTP CONNECT and plain `http://` requests, told apart by the
-first byte. Every program on the PC can reach it, also those of another account that is signed in at the
-same time. Loopback destinations are refused. Private addresses follow the `lan` setting. A request in ordinary web form
-(`GET /`) gets 400, so a web page cannot use the port.
+127.0.0.1, port 1080 unless changed. If another program holds the port when knet turns on, knet takes the
+next free one of the twenty after it, changes the setting and says so (`core_listen_near`). SOCKS5 (CONNECT
+only), HTTP CONNECT and plain `http://` requests, told apart by the first byte. It serves the programs of
+the sign-in (Windows session) knet runs in and Windows' services in session 0. A caller from another session
+gets SOCKS reply 2 or a 403 page, and the first one is noted in What happened (`proxy_ours`; the session
+comes from `win_pid_session`, which falls back to the list of processes when Windows does not let an
+ordinary user open the caller). Loopback destinations are refused. Private addresses follow the `lan`
+setting. A request in ordinary web form (`GET /`) gets 400, so a web page cannot use the port.
 
 ### The switch
 
@@ -336,7 +339,7 @@ did answer is still left alone for half a minute.
 - When a server fails: another one in the country, the same one again, then, with `auto_next` on, the
   fastest anywhere. A server that lets knet in and passes nothing on is left alone for 6 hours.
 - Requests to riseup.net, vpngate.net and for the tracker list (adguardteam.github.io) carry
-  `User-Agent: knet/1.0.0 (+https://github.com/NORTHTEKDevs/knet)`.
+  `User-Agent: knet/1.0.1 (+https://github.com/NORTHTEKDevs/knet)`.
 
 ## Files on disk
 

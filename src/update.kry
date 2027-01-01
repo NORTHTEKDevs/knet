@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Northtek
+// Whether a later knet is there. knet asks only when the user switched that on (setting
+// "look_for_updates", off at the start): once a day, GitHub's list of releases for the newest
+// one. It never downloads or installs anything: it says so in What happened, and the user goes
+// and gets it.
+use mem
+use json
+use about
+use web
+
+// The tag of the release in GitHub's answer, "v1.0.2". "" when the answer is anything else.
+@capabilities(ffi)
+fn update_tag(answer: str) -> str {
+    let d = json_read(answer)
+    if d == 0 { return "" }
+    let tag = json_text(d, json_get(d, 0, "tag_name"))
+    json_done(d)
+    return if len(tag) <= 32 { tag } else { "" }
+}
+
+// Whether to ask now. on: the setting. now and asked: seconds; asked 0 for never. A clock that
+// was set back does not keep knet silent for longer than an hour.
+fn update_due(on: bool, now: i64, asked: i64) -> bool {
+    return on and (asked == 0 or now - asked >= 86400 or asked > now + 3600)
+}
+
+// What to say about this tag to a knet of version `mine`. "" when it is not a later version.
+fn update_says(mine: str, tag: str) -> str {
+    if not about_newer(mine, tag) { return "" }
+    let version = if tag.starts_with("v") { substr(tag, 1, len(tag)) } else { tag }
+    let home = about_home()
+    return "knet " + version + " is there. This is " + mine + ". Get it at " + substr(home, 8, len(home)) + "/releases."
+}
+
+// Asks GitHub for the tag of knet's newest release. way: 0 direct, 1 through knet's own proxy.
+// "" when it could not be found out. GitHub sees an address and, in the request, that it is knet.
+@capabilities(ffi, net)
+fn update_ask(way: i64) -> str {
+    let host = "api.github.com"
+    let home = about_home()
+    let until = web_ms() + 20000
+    let fd = web_tls(host, 443, way, until)
+    if fd <= 0 { return "" }
+    let mut tag = ""
+    // "https://github.com" is 18 letters: what follows is the repository
+    if web_ask(2, fd, "GET", host, "/repos" + substr(home, 18, len(home)) + "/releases/latest", -1, about_agent()) {
+        let out = mem_new(65536)
+        let (status, n) = web_answer(2, fd, until, out, 65536)
+        if status == 200 and n > 0 { tag = update_tag(buf_to_str(out, n)) }
+        free_bytes(out, 65536)
+    }
+    web_close(2, fd)
+    return tag
+}

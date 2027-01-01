@@ -12,9 +12,10 @@ This is a small project. No response time is promised. Fixes are named in the re
 
 ## Supported versions
 
-Only the newest release gets fixes. knet does not update itself and does not tell you about new
-versions. To hear about them, on GitHub choose Watch, Custom, Releases. A rented server stays on its
-old version until you install it again.
+Only the newest release gets fixes. knet does not update itself. It tells you about a new version
+only if you switch that on (Settings, "Look for new versions"). To hear about them in another way,
+on GitHub choose Watch, Custom, Releases. A rented server stays on its old version until you install
+it again.
 
 ## Status
 
@@ -32,16 +33,18 @@ reviewed by others:
 - the local proxy and the window's control interface
 - the protocol between knet and your own server
 
-The Rust libraries inside knet 1.0.0 were checked against the advisory database at
-[osv.dev](https://osv.dev) on 2026-12-31. No known hole was open. One library, rustls-pemfile, is no
+The Rust libraries inside knet 1.0.1 were checked against the advisory database at
+[osv.dev](https://osv.dev) on 2027-01-01. No known hole was open. One library, rustls-pemfile, is no
 longer maintained by its authors; Kryos's runtime reads certificate files with it (see
-[ROADMAP.md](ROADMAP.md)).
+[ROADMAP.md](ROADMAP.md)). `python -I pack/advisories.py` asks the database again.
 
 ## What knet is meant to protect against
 
 - **Your Wi-Fi and internet company** seeing which sites you visit through the tunnel, or changing
   that traffic.
 - **Web pages**: they should not be able to control knet or use its local proxy.
+- **Somebody else signed in to the PC at the same time**: their programs should not be able to send
+  traffic through the local proxy.
 - **Other Windows accounts and sandboxed programs**: they should not be able to control knet, its
   helper or its service, or read your saved keys and passwords.
 - **A lost tunnel**: with "Everything on this PC" and the kill switch on, traffic is blocked instead
@@ -51,9 +54,12 @@ longer maintained by its authors; Kryos's runtime reads certificate files with i
 
 ## What it does not protect against
 
-- **Other accounts using the tunnel.** The local proxy listens on 127.0.0.1, which every account
-  signed in to the PC at the same time can reach. While knet is on, they can send their traffic
-  through your server.
+- **Other people on the PC using the tunnel, in the ways that are left.** The local proxy turns
+  away the programs of somebody else who is signed in to the PC at the same time. It still serves
+  Windows' own services, whoever asked them to fetch something, and a program of another account
+  that you started yourself inside your sign-in ("Run as"). With "Everything on this PC" the
+  traffic of everybody who is signed in goes through your server, as the name says. The rule was
+  tested with a stand-in for the other person, not yet with two people signed in to one PC.
 - **Programs running as you.** They can read your saved secrets, change knet's settings, run
   knet.exe or alter a running knet.
 - **The optional service** ("Approve once"): with it installed, such a program can also send all
