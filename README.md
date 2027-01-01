@@ -19,6 +19,36 @@ runtime is Rust: see [What it is written in](#what-it-is-written-in).
 
 <img src="docs/pictures/home.png" width="820" alt="The knet window, switched on, with a server in the Netherlands">
 
+## Contents
+
+For everybody:
+
+- [Before you trust it](#before-you-trust-it)
+- [What it does](#what-it-does)
+- [Install](#install)
+- [Update and remove](#update-and-remove)
+- [The window](#the-window)
+- [What goes through knet](#what-goes-through-knet)
+- [Servers](#servers)
+- [Rules and trackers](#rules-and-trackers)
+- [Tools](#tools)
+- [Every day](#every-day)
+- [When something does not work](#when-something-does-not-work)
+- [What it does not hide](#what-it-does-not-hide)
+- [What knet contacts](#what-knet-contacts)
+- [What is stored on your PC](#what-is-stored-on-your-pc)
+
+For those who want to look inside:
+
+- [How it works](#how-it-works)
+- [What it is written in](#what-it-is-written-in)
+- [Build it yourself](#build-it-yourself)
+- [Tests](#tests)
+- [What is in the repository](#what-is-in-the-repository)
+- [More to read](#more-to-read)
+- [Help and contributing](#help-and-contributing)
+- [Licence](#licence)
+
 ## Before you trust it
 
 - **knet is new.** 1.0.0 is its first public release.
@@ -30,25 +60,6 @@ runtime is Rust: see [What it is written in](#what-it-is-written-in).
 - **It does not make you anonymous.**
 - If your safety depends on a VPN (for example you are a journalist or an activist, or VPN use is
   punished where you are), use the official WireGuard or OpenVPN programs, or Tor.
-
-## Install
-
-You need 64-bit Windows 11, or Windows 10 version 2004 or newer, on an Intel or AMD processor.
-Windows 7 and 8, 32-bit Windows, S mode and Windows on ARM are not supported.
-
-1. Download the knet zip from the [latest release](https://github.com/NORTHTEKDevs/knet/releases/latest).
-2. Right click the zip, choose Properties, tick **Unblock**, press OK.
-3. Unpack the whole zip: right click it and choose **Extract All**.
-4. Double click **Install knet**. It installs for your Windows account only and does not ask for
-   administrator rights.
-5. Open knet and press the switch. The first time, knet asks whether to use the free servers of
-   Riseup. Choose **Use Riseup**.
-
-If Windows says it protected your PC, choose **More info**, then **Run anyway**. If Smart App
-Control is on (Windows Security, App and browser control), Windows will not run knet, and there is
-no way to allow just this one program. We do not suggest turning that protection off for knet.
-
-To remove knet: Windows Settings, Apps, Installed apps, knet, Uninstall.
 
 ## What it does
 
@@ -75,17 +86,214 @@ answer for it.
 <img src="docs/pictures/check.png" width="49%" alt="The leak check on the Tools page">
 </p>
 
-## How it works
+## Install
 
-1. knet is one ordinary program, written in [Kryos](https://github.com/NORTHTEKDevs/kryos-lang).
-   It draws its own window. There is no browser inside.
-2. It opens an encrypted tunnel to a server: WireGuard, OpenVPN, or TLS 1.3 to your own server.
-3. Programs reach the tunnel through a proxy on your PC (127.0.0.1, port 1080). In "Browsers and
-   most apps", knet sets the Windows proxy setting to it and puts your setting back afterwards.
-4. "Everything on this PC" adds a network adapter (Wintun) and a kill switch. That needs
-   administrator rights, so Windows asks you.
-5. You can switch it off at any time, from the window or the icon by the clock, or pause it for a
-   while on the Home page.
+You need 64-bit Windows 11, or Windows 10 version 2004 or newer, on an Intel or AMD processor.
+Windows 7 and 8, 32-bit Windows, S mode and Windows on ARM are not supported.
+
+1. Download the knet zip from the [latest release](https://github.com/NORTHTEKDevs/knet/releases/latest).
+2. Right click the zip, choose Properties, tick **Unblock**, press OK.
+3. Unpack the whole zip: right click it and choose **Extract All**.
+4. Double click **Install knet**. It installs for your Windows account only and does not ask for
+   administrator rights.
+5. Open knet and press the switch. The first time, knet asks whether to use the free servers of
+   Riseup. Choose **Use Riseup**.
+
+If Windows says it protected your PC, choose **More info**, then **Run anyway**. If Smart App
+Control is on (Windows Security, App and browser control), Windows will not run knet, and there is
+no way to allow just this one program. We do not suggest turning that protection off for knet.
+
+**Check the download.** Each release has a second file that ends in `.sha256`. It holds the SHA-256
+of the zip. In PowerShell this shows the SHA-256 of your download:
+
+```
+Get-FileHash knet-1.0.0-windows-x64.zip
+```
+
+Both files come from the same page, so this finds a damaged download. It does not prove who made
+the release.
+
+## Update and remove
+
+knet does not update itself and does not look for updates. Look at the
+[releases page](https://github.com/NORTHTEKDevs/knet/releases), or choose Watch, Custom, Releases
+on GitHub. To update, download the new zip, tick Unblock, unpack it and double click "Install knet".
+Your settings stay. If you have a rented server, [update it too](docs/rented-server.md#update).
+
+To remove knet: Windows Settings, Apps, Installed apps, knet, Uninstall. It asks whether your
+settings, servers and keys should be deleted too. If you say nothing, they stay. A rented server is
+not touched: [remove it there](docs/rented-server.md#remove-it).
+
+## The window
+
+The pages are on the left.
+
+| Page | What is on it |
+| --- | --- |
+| Home | The switch, the country, the address sites see, who can see what, what goes through, pause and "New address" |
+| Connections | What is talking right now: program, site, route and amount. You can close a connection, or send that program or site direct or block it next time. The list is never saved |
+| Addresses | The address sites see, and what they would see without knet. With a server that has an address block: the addresses knet makes up, and when they change |
+| Servers | Countries, the free servers, your own files, your own server |
+| Rules | What each program and site may do, and the tracker list |
+| Tools | Leak check, speed test and the other [tools](#tools) |
+| What happened | What knet did since it started, without the sites you visited |
+| Settings | Kill switch, port, starting, home network, Riseup's servers, Windows approval. It ends with "About": the version, the licence, and a link to the source and help |
+
+| Key | What it does |
+| --- | --- |
+| Ctrl+Enter | Turns knet on or off |
+| Ctrl+K | Search for a command |
+| N | New address |
+
+Press the switch on Home to turn knet on. The page then shows the country, the address sites see,
+and who can see what. Press the switch again and your normal connection is back.
+
+The window does not work with screen readers, and it does not follow high contrast or the Windows
+text size. Windows display scaling does work.
+
+## What goes through knet
+
+Choose this on Home under "What goes through".
+
+| Choice | What it does |
+| --- | --- |
+| Chosen programs | Only programs you set up yourself. Everything else goes out from home. |
+| Browsers and most apps | Everything that follows the Windows proxy setting. This is the choice at the start. Some games, apps and video calls ignore it. |
+| Everything on this PC | All traffic, through a network adapter. Windows asks you to say yes. |
+
+**Chosen programs.** In the program, look for its network or proxy settings. Choose SOCKS5 or HTTP
+and use address 127.0.0.1, port 1080. Home has a button that copies this.
+
+**Everything on this PC.** The first time, it turns on for one minute on trial. Press **Keep** if
+your internet works. Press **Go back now** if not. If you do nothing, it goes back by itself. Do
+not choose "Everything" on a computer you reach over Remote Desktop from another network.
+
+**Kill switch** (Settings, on at the start). It works with "Everything" only. If the tunnel drops,
+traffic stops instead of going out from home. Your home network and what you set to go direct are
+still allowed. With the kill switch off, your normal connection comes back after 10 seconds without
+the tunnel. WSL and Hyper-V machines go past the kill switch.
+
+**Approve once.** You can let knet install a small Windows service, with one yes. After that
+"Everything" starts without a question. Know this first: a harmful program running under your
+account could then use it too, without a question. Uninstalling knet removes it. You can also
+remove it in Settings, "Windows approval", **Remove**.
+
+In the other two choices there is no kill switch. If the tunnel drops while knet is on, what uses
+knet stops loading. If knet itself ends or crashes, Windows goes back to your normal connection.
+Nothing is blocked before you turn knet on, also not after a restart.
+
+## Servers
+
+Choose a country on Home or on the Servers page.
+
+**Riseup.** The first time, knet shows a card that says who runs these servers. Choose **Use
+Riseup** or **Not now**. Until you say yes, knet uses none of Riseup's servers. You can take the yes
+back in Settings, "Riseup's servers". Its servers are in a few countries, such as the Netherlands,
+France, Canada and the United States. Please [donate](https://riseup.net/donate) if you use them.
+
+**Fastest** takes the quickest Riseup server outside your country. "Your country" is the one set in
+Windows (Settings, Time and language, Language and region). If that is not where you are, pick a
+country yourself.
+
+**Volunteers' servers.** VPN Gate, a project of a university in Japan, lists computers that people
+share. They add more countries, such as Japan and South Korea. They are off until you say yes.
+These are strangers who can see your home address and which sites you visit. What you type on https
+sites stays private. They are often slow, and many do not answer. knet never picks them as
+"Fastest".
+
+**New address** (on Home, or the N key) moves to another free server. Under "Address changes" you
+can have knet do that every 10, 30 or 60 minutes. Running downloads and calls stop each time.
+
+**When a server stops answering**, knet takes the next one. If a whole country does not answer, it
+takes the fastest one that does, and Home says so. You can turn that off under Settings, "Use
+another country when one does not answer".
+
+**Files from other VPN services.** For this you need an account with that company. On Servers,
+under "Your own", press **Choose files**, or drop the files into the window. Add one file for each
+country you want. Some services also need a user name and password, and knet asks for them. A file
+holds a key to your account. knet keeps its own copy protected by Windows, so delete the download
+afterwards. Commands inside a file are never run. **Use the fastest file** tries your files and
+picks the quickest.
+
+**Your own server.** A small Linux server that you rent is yours alone. knet can set it up from the
+window. With a routed IPv6 block, knet can show sites a new address for each site, for each
+connection, on a timer, or when you ask. See [Renting a server](docs/rented-server.md).
+
+## Rules and trackers
+
+On the Rules page, or with the buttons on the Connections page, choose for a program or a site:
+
+- **Tunnel**: through the server.
+- **Direct**: from your home connection. The site sees your home address.
+- **Block**: it does not load.
+
+A program rule wins over a site rule. Rules only reach programs that use knet, so with "Chosen
+programs" only those.
+
+**Home network** (Settings): reach printers and other devices near you directly, or block them.
+
+**Trackers.** "Block known trackers" on the Rules page is on at the start. It stops names on a
+tracker list (the AdGuard DNS filter) from loading. Now and then a page breaks because of it. Turn
+it off, or add a rule for that site. **Update the list** fetches a newer list. knet does not do
+that by itself.
+
+<img src="docs/pictures/rules.png" width="700" alt="The Rules page">
+
+## Tools
+
+Nothing runs until you press the button.
+
+| Tool | What it does |
+| --- | --- |
+| Leak check | Looks for your home address showing through. |
+| Speed test | Measures with and without the tunnel. It uses some data. |
+| My addresses | Asks a web service five times which address it sees. |
+| Devices on my Wi-Fi | Lists what answers on your home network. |
+| Open doors on a machine (port check) | Sees which ports on a machine answer. Only check machines you are allowed to. |
+| Look up a name (DNS) | Turns a name into addresses. |
+| Stops on the way (trace) | Shows the path to a site. |
+| Time to reach a site (ping) | Shows how fast a site answers. |
+
+## Every day
+
+**Pause** on Home gives you your normal connection for 5 minutes, 15 minutes or an hour. Then knet
+turns on again by itself. It never brings up a Windows question for this. If Windows would have to
+ask, knet stays off and says so.
+
+**New networks.** When you join a Wi-Fi or cable network that knet does not know, Home says so.
+Choose **It is mine** to trust it, **Turn on**, or **Not now**. Under Settings, "Turn on by itself
+on new networks" makes knet turn on for every network you have not marked as trusted.
+
+**Starting and the icon by the clock.** Under Settings you can have knet start when you sign in,
+turn on when it starts, and keep running when the window is closed. The icon by the clock opens
+knet, turns it on or off, gives a new address, and quits. "Quit knet" at the bottom of Settings
+stops the tunnel and puts your normal connection back.
+
+knet is made for one Windows account on each PC.
+
+## When something does not work
+
+| What you see | What to do |
+| --- | --- |
+| Hotel, train or cafe Wi-Fi does not let you in | Turn knet off. Sign in to the Wi-Fi in your browser. Turn knet on. |
+| "A firewall or security program on this PC keeps knet offline." | Allow knet in that program. knet goes on by itself. |
+| Port 1080 is taken | Another program uses the port knet wants. Pick another number under Settings, "Port for programs". Programs you set up yourself need that number. |
+| The free servers do not connect | They belong to others and can be down. Press **Try again**, or pick another country. Riseup's [status page](https://riseupstatus.net) says if Riseup has trouble. The free servers need IPv4, and some networks and countries block them. |
+| A site refuses you or asks if you are human | Many people share a free server's address. Press **New address**, or make a rule that sends that site direct. |
+| Another VPN is running | Turn it off. Two VPNs at once were not tested. |
+| Company or school network | knet does not work on a network that requires its own proxy. Ask whether you are allowed to use a VPN there. |
+
+**The internet is blocked or pages do not load.** Get it back by hand, in this order:
+
+1. Turn knet off, or choose Quit.
+2. If Home offers **Restore my connection**, press it.
+3. Browsers still show errors: run `%LOCALAPPDATA%\Programs\knet\knet.exe restore`, or open Windows
+   Settings, Network and internet, Proxy, and switch the manual proxy off.
+4. Still nothing: restart the PC. A restart removes the block, the adapter and its routes. If the
+   block comes back, turn off "Turn on when it starts" and "Turn on by itself on new networks".
+
+More in [docs/using.md](docs/using.md#when-something-does-not-work). If that does not help,
+[open an issue](https://github.com/NORTHTEKDevs/knet/issues).
 
 ## What it does not hide
 
@@ -101,6 +309,8 @@ which sites you visit through the tunnel.
 - **Sites still know you** by cookies, your browser and the accounts you sign in to.
 - **The kill switch works with "Everything" only.** WSL and Hyper-V machines go past it.
 - **The tunnel is not disguised** from a network that wants to block VPNs.
+- **Other Windows accounts signed in to the PC at the same time** can send their traffic through
+  your server while knet is on.
 
 The full list is in [docs/privacy.md](docs/privacy.md).
 
@@ -125,6 +335,63 @@ knet has no account, sends no statistics and never looks for updates by itself.
 With a rented server and "Everything on this PC" you can also pick who looks up names (Cloudflare,
 Quad9 or an address you type). Links you click open in your browser.
 
+## What is stored on your PC
+
+| Where | What |
+| --- | --- |
+| `%LOCALAPPDATA%\knet` | Settings, your servers, your rules, the lists of free servers, your own tracker list after an update, and small notes knet needs while it runs |
+| `%LOCALAPPDATA%\Programs\knet` | The program |
+| `%ProgramFiles%\knet` | A copy that runs with administrator rights, only if you used "Everything", spare addresses or "Approve once" |
+| Windows registry | The entry in Installed apps, start at sign-in if you chose it, and your proxy setting while knet is on |
+
+- Server keys and pairing secrets, files you imported, their user names and passwords, and the free
+  servers' passes are encrypted with Windows data protection (DPAPI) for your Windows account. That
+  does not protect against programs that run as you.
+- The other settings are plain text. That includes your rules, so the site names and program names
+  you typed into rules can be read in the file.
+- Networks you trust are stored as a scrambled value (a salted hash), not by name.
+- knet writes no record of where you go. The list of connections and "What happened" are kept in
+  memory only.
+
+## How it works
+
+1. knet is one ordinary program, written in [Kryos](https://github.com/NORTHTEKDevs/kryos-lang).
+   It draws its own window. There is no browser inside.
+2. It opens an encrypted tunnel to a server: WireGuard, OpenVPN, or TLS 1.3 to your own server.
+3. Programs reach the tunnel through a proxy on your PC (127.0.0.1, port 1080). In "Browsers and
+   most apps", knet sets the Windows proxy setting to it and puts your setting back afterwards.
+4. "Everything on this PC" adds a network adapter (Wintun) and a kill switch. That needs
+   administrator rights, so Windows asks you.
+5. You can switch it off at any time, from the window or the icon by the clock, or pause it for a
+   while on the Home page.
+
+The one file `knet.exe` runs as several processes, so that a fault in one part cannot touch the
+others and only one small part has administrator rights.
+
+| Process | Rights | What it does |
+| --- | --- | --- |
+| main | yours | the switch, the local proxy, the icon by the clock, and what the window asks |
+| window | yours | draws the window |
+| watch | yours | puts the Windows proxy back when the main process ends without doing it |
+| tunnel | yours | one WireGuard or OpenVPN tunnel |
+| helper | administrator | kill switch, adapter, routes and name servers. Only for "Everything" and spare addresses |
+| packet process | started by the helper | turns the adapter's packets into connections. After it has opened the adapter it gives up its privileges |
+
+With administrator rights the helper runs only from `%ProgramFiles%\knet`, where other programs of
+yours cannot swap the file. It takes a fixed set of words: no path, command or registry name ever
+comes in from outside.
+
+Commands for people and scripts:
+
+| Command | What it does |
+| --- | --- |
+| `knet` | Opens knet |
+| `knet --background` | Starts it without the window |
+| `knet restore` | Puts the Windows proxy back after a crash |
+| `knet setup`, `knet server` | For a rented server: see [docs/rented-server.md](docs/rented-server.md) |
+
+All of it, with the reasons: [docs/architecture.md](docs/architecture.md).
+
 ## What it is written in
 
 The program is about 58,000 lines of Kryos (`src/`): the WireGuard and OpenVPN protocols, a TCP/IP
@@ -147,9 +414,18 @@ so that knet builds with an official Kryos and holds no Rust (see [ROADMAP.md](R
 
 ## Build it yourself
 
-In Git Bash, with Git, Python 3.9 or newer, Rust (installed with rustup) and the Microsoft C++ build
-tools with the Windows SDK. You need about 6 GB of free space, and a folder near the root of the
-drive (for example C:/src/knet):
+On Windows 10 or 11 (64-bit), in Git Bash. No administrator is needed.
+
+| You need | Where from |
+| --- | --- |
+| Git with Git Bash | https://git-scm.com/download/win |
+| Python 3.9 or newer, as the command `python` | https://www.python.org/downloads/ (tick "Add python.exe to PATH") |
+| Rust, installed with rustup | https://rustup.rs/ |
+| Visual Studio Build Tools with "Desktop development with C++" and a Windows SDK | https://visualstudio.microsoft.com/visual-cpp-build-tools/ |
+| About 6 GB of free disk space | |
+
+Put the folder near the root of the drive (for example C:/src/knet): the path of its `.tools`
+folder can have at most 90 letters.
 
 ```sh
 git clone https://github.com/NORTHTEKDevs/knet && cd knet
@@ -157,16 +433,108 @@ sh setup.sh      # once: checks the tools, fetches what is pinned, builds the co
 sh package.sh    # makes dist/knet and the zip
 ```
 
-Details and tests: [docs/building.md](docs/building.md). How the parts fit:
-[docs/architecture.md](docs/architecture.md).
+The first `sh setup.sh` is the long step: it builds a compiler. A second run downloads nothing and
+builds only what changed. `sh package.sh` is much shorter. It fills `dist/knet`, which is the whole
+program, and writes `dist/knet-<version>-windows-x64.zip` with its `.sha256`.
+
+```sh
+dist/knet/knet.exe                               # start it without installing
+./kryos/bin/kryos.exe build . -o out/knet.exe    # after a change in src/: does it compile?
+KNET_BUILD=debug sh package.sh                   # your change as the whole program, with that plain build
+```
+
+**What is downloaded.** Everything has a fixed version, and all of it is kept in `.tools/`.
+
+| What | From | Fixed by |
+| --- | --- | --- |
+| Kryos, one commit | https://github.com/NORTHTEKDevs/kryos-lang | the commit |
+| zig 0.17.1 (C compiler and linker) | the `ziglang` package on https://pypi.org | SHA-256 in `pack/fetch.py` |
+| wintun 0.14.1 (the network adapter's DLL) | https://www.wintun.net | SHA-256 in `pack/fetch.py` |
+| The AdGuard DNS filter, one version of it | https://github.com/AdguardTeam/AdGuardSDNSFilter | SHA-256 in `pack/fetch.py` |
+| Rust 1.96.0 and its Linux target | rustup | `rust-toolchain.toml` |
+| Rust crates | https://crates.io | the checksums in Kryos's `Cargo.lock` |
+
+**Is your build the published one?** The zip has fixed dates and a fixed order, so the same files
+give the same bytes. But `knet.exe` does not always come out the same, because the Kryos compiler
+does not put all functions and texts in the same order every time. So a matching SHA-256 proves
+that your build is the published one, and a different SHA-256 proves nothing. How to compare file
+by file: [docs/building.md](docs/building.md#compare-a-build-with-the-published-zip).
+
+Everything else about building, and what to do when a step fails:
+[docs/building.md](docs/building.md).
+
+## Tests
+
+Build knet first. Then one command runs the tests:
+
+```
+python -u test/one.py                  the default set
+python -u test/one.py --all            everything
+python -u test/one.py --only far,ovpn  some suites
+python -u test/one.py --list           the suites, what each needs, rough minutes
+```
+
+The default set needs no administrator, no virtual machine and no packaged program, and its tests
+reach no server on the internet. A suite whose needs are missing is shown as SKIPPED with the
+reason. It never counts as passed.
+
+| What is tested | How |
+| --- | --- |
+| The protocols | WireGuard against BoringTun, OpenVPN against a small VPN service written for the tests, and the protocol to your own server |
+| Proxy, rules, name lookups, the local API, the TCP/IP stack | Against stand-ins on this PC. `127.77.0.0/16` plays the internet |
+| The Windows part with administrator rights | Dry: every call it would make is written down and compared with a list. A second script breaks a copy of the code and checks that the tests notice |
+| The window | Driven without showing it, and measured against a web page that shows the same things: texts, layout and painting |
+| The installer, real web sites, the real free servers | With `--all`, on the packaged program |
+| "Everything on this PC", the kill switch and the service | With `--all`, in a test Windows (QEMU) where the administrator's Yes is really pressed and the machine's network card is recorded. About 90 minutes |
+
+The suites one by one, and what each needs: [test/README.md](test/README.md).
+
+## What is in the repository
+
+| Folder or file | What it is |
+| --- | --- |
+| `src/` | The program, in Kryos. One line for every file: [docs/source-map.md](docs/source-map.md) |
+| `runtime/` | What knet adds to Kryos's runtime (Rust), and a patch to Kryos: [runtime/README.md](runtime/README.md) |
+| `ui/` | The style sheet that says how the window looks, and the font |
+| `linux/` | The program for a rented Linux server: how it is built, its install and uninstall scripts, and a Linux machine for tests |
+| `pack/` | What makes the download: the installer, the pinned downloads, the zip, the licence texts, and the check that no path of the build PC is in what was built |
+| `design/` | A web page that shows what the window shows, and a stand-in for `knet.exe`. For tests only: [design/README.md](design/README.md) |
+| `test/` | The tests |
+| `tools/` | The script that writes the table of device makers |
+| `docs/` | The guides below |
+| `setup.sh`, `package.sh` | The two build commands |
+| `kryos.toml` | The name and the version |
+| `rust-toolchain.toml` | The Rust version the build uses |
+
+Made by the build and not in the repository: `.tools/` (downloads and build folders), `kryos/` (the
+compiler), `dist/` (the program and the zip).
+
+## More to read
+
+| For | Page |
+| --- | --- |
+| Using knet, page by page | [docs/using.md](docs/using.md) |
+| Who can see what, and what is stored | [docs/privacy.md](docs/privacy.md) |
+| Renting and setting up your own server | [docs/rented-server.md](docs/rented-server.md) |
+| What knet protects against, what not, and how to report a hole | [SECURITY.md](SECURITY.md) |
+| Building | [docs/building.md](docs/building.md) |
+| Tests | [test/README.md](test/README.md) |
+| How the parts fit | [docs/architecture.md](docs/architecture.md) |
+| Every source file | [docs/source-map.md](docs/source-map.md) |
+| How the window draws itself | [docs/window.md](docs/window.md) |
+| What to know before calling a module | [docs/calling.md](docs/calling.md) |
+| Pitfalls of the Kryos language | [docs/kryos-notes.md](docs/kryos-notes.md) |
+| What changed in each version | [CHANGELOG.md](CHANGELOG.md) |
+| What knet does not do yet | [ROADMAP.md](ROADMAP.md) |
 
 ## Help and contributing
 
-- Something does not work: [what to try](docs/using.md#when-something-does-not-work), then
+- Something does not work: [what to try](#when-something-does-not-work), then
   [open an issue](https://github.com/NORTHTEKDevs/knet/issues).
 - A security hole: report it privately, see [SECURITY.md](SECURITY.md).
 - Changes: see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
-- What knet does not do yet: [ROADMAP.md](ROADMAP.md).
+- What knet does not do yet: [ROADMAP.md](ROADMAP.md). If you want to work on one of those, open an
+  issue first, so that two people do not write the same thing.
 
 Use of a VPN is not allowed everywhere. Check the law where you are, and the rules of the server
 you use.
