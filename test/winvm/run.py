@@ -623,11 +623,19 @@ if (-not ('Winvm.W' -as [type])) { Add-Type -Namespace Winvm -Name W -MemberDefi
     [DllImport("shell32.dll")] public static extern int Shell_NotifyIconGetRect(ref Icon i, int[] r);' }
 """
 
-# The dialogs that can be seen: "2" for each that Windows draws for the display it is on and does not stretch.
+# The dialogs that can be seen, each as "2:knet": the program it belongs to, and before it 2 when Windows
+# draws it for the display it is on and does not stretch it. Windows and other programs keep dialogs of
+# their own that count as seen without being on the screen: what is asked of knet is asked of knet's.
 DIALOGS = WINDOWS_API + """
+if (-not ('Winvm.P' -as [type])) { Add-Type -Namespace Winvm -Name P -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);' }
 $h = [IntPtr]0
 while (($h = [Winvm.W]::FindWindowExW([IntPtr]0, $h, '#32770', [NullString]::Value)) -ne [IntPtr]0) {
-    if ([Winvm.W]::IsWindowVisible($h)) { [Winvm.W]::GetAwarenessFromDpiAwarenessContext([Winvm.W]::GetWindowDpiAwarenessContext($h)) }
+    if ([Winvm.W]::IsWindowVisible($h)) {
+        [uint32]$p = 0
+        [void][Winvm.P]::GetWindowThreadProcessId($h, [ref]$p)
+        $n = (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName
+        "" + [Winvm.W]::GetAwarenessFromDpiAwarenessContext([Winvm.W]::GetWindowDpiAwarenessContext($h)) + ":" + $(if ($n) { $n } else { "process-" + $p })
+    }
 }
 """
 
@@ -876,16 +884,25 @@ def stage_window(g):
 
     def front():
         return g.owner(WINDOWS_API + "$s = New-Object Text.StringBuilder 200; [void][Winvm.W]::GetClassNameW([Winvm.W]::GetForegroundWindow(), $s, 200); \"$s\"")
+
+    def dialogs():
+        """Knet's own dialogs and those of other programs, each as "awareness:program"."""
+        seen = g.owner(DIALOGS).split()
+        return [x for x in seen if x.lower().endswith(":knet")], [x for x in seen if not x.lower().endswith(":knet")]
     if check(wait(lambda: front() == "#32770" and g.owner(DIALOGS), 300, 3), "Windows' dialog for files is open", front()):
         time.sleep(15)
-        check(g.owner(DIALOGS).split() == ["2"], "a double click opens one, and it is not stretched", g.owner(DIALOGS))
+        mine, others = dialogs()
+        check(mine == ["2:knet"], "a double click opens one, and it is not stretched", " ".join(mine + others))
+        if others:
+            say("a dialog of another program counts as seen too:", " ".join(others))
         say("picture:", g.picture("window-files"))
         g.m.type("C:\\t\\oslo.conf")
         g.m.key("ret")
         ways = r"@(Get-ChildItem $env:LOCALAPPDATA\knet\ways -File -ErrorAction SilentlyContinue).Count"
         check(wait(lambda: g.owner(ways) == "1", 90, 2), "the file chosen in it is taken in", g.owner(ways))
         time.sleep(8)
-        if not check(g.owner(DIALOGS) == "", "and no second dialog comes after it", g.owner(DIALOGS)):
+        mine, others = dialogs()
+        if not check(mine == [], "and no second dialog comes after it", " ".join(mine + others)):
             g.m.key("esc")
     say("picture:", g.picture("window-servers"))
 

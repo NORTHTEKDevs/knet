@@ -68,7 +68,7 @@ def banner(phone):
 
 CHECKED = [
     ("test suites passed on the build you download", "51 of 51"),
-    ("checks in a test Windows, as administrator: kill switch, service, restart, uninstall", "222 of 223"),
+    ("checks in a test Windows, as administrator: kill switch, service, restart, uninstall", "221 of 223"),
     ("known holes in the 175 libraries inside, asked at osv.dev", "0"),
     ("accounts, payments, statistics sent home", "0"),
 ]

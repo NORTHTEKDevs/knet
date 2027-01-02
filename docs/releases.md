@@ -36,6 +36,37 @@ A check that failed is named below, with what was found.
 
 ## What ran on each release
 
+### 1.0.2, 1 January 2027
+
+| What | Result |
+| --- | --- |
+| Suites on the packaged program | 51 of 51, more than 3,200 checks |
+| Of these: the whole program against stand-ins | 980 checks |
+| Of these: the proxy | 354 checks |
+| Of these: the installer | 175 checks |
+| Of these: a real browser through knet, and the real free servers | passed |
+| Libraries asked at osv.dev | 175; no known hole; one library no longer maintained ([SECURITY.md](../SECURITY.md)) |
+| The test Windows | 221 of 223 |
+| SHA-256 of the zip | `d9e88e4614e0191b32fe43abbb44feb49c21e40ab9892b435dbd8314958c71fa` |
+
+The two checks of the test Windows that did not pass are one thing. After a
+double click on "Choose files" the check counts the dialogs that Windows says
+can be seen, and expects one. It counted two, and one was still counted after
+the file had been chosen. The pictures taken at those two moments show knet's
+dialog once and then none, and the file chosen in it was taken in. The second
+one had another setting for sharp drawing than any window of knet has. The
+check now names the program each dialog belongs to and asks of knet only what
+is knet's; the step was run again that way and passed, 55 of 55, with no
+dialog of another program there.
+
+A first round of the suites on this version stopped at 47 of 51. None of the
+four was a fault in the program: two tests still expected the version number
+1.0.1, one asked knet for a port before it had moved to the port before, one
+test program had to follow a function that had changed, and one gave the
+server's threads too little time on a busy PC. The tests were put right,
+everything was built anew and the whole round was run again. The numbers above
+are of that build, which is the one in the download.
+
 ### 1.0.1, 1 January 2027
 
 | What | Result |
