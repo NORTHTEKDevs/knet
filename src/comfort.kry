@@ -22,6 +22,8 @@ use std::ffi::{call0, read_i64, write_i64}
 let COMFORT: i64 = comfort_new()
 // slot in the shared block: 1 while GitHub is being asked for the newest release
 let COMFORT_G_LOOKING = 59
+// how many tries to find out about a later knet have failed in a row
+let COMFORT_G_FAILED = 56
 
 @capabilities(all)
 fn comfort_new() -> i64 {
@@ -183,7 +185,8 @@ fn comfort_sweep() {
 // Ends a pause when its time is up and keeps the status file, at most one write
 // a second and only when something changed, or when it is gone.
 // Asks GitHub whether a later knet is there, and says so in What happened. When is written down
-// first, so that a GitHub that does not answer is not asked again at once: then in an hour.
+// first, so that a GitHub that does not answer is not asked again at once. After a try that
+// failed it is asked again in an hour, then ever more seldom, down to once a day (update_wait).
 @capabilities(all)
 fn comfort_look() {
     cfg_put(24, time_now())
@@ -191,8 +194,10 @@ fn comfort_look() {
     // while knet is on, nothing of ours goes around the tunnel
     let tag = update_ask(if core_wanted() { 1 } else { 0 })
     if tag == "" {
-        cfg_put(24, time_now() - 82800)
+        cfg_put(24, update_asked_failed(time_now(), g_add(COMFORT_G_FAILED, 1)))
         cfg_save()
+    } else {
+        g_set(COMFORT_G_FAILED, 0)
     }
     let says = update_says(about_version(), tag)
     if says != "" { event_add(1, says) }

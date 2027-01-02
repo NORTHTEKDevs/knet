@@ -1622,11 +1622,10 @@ fn core_port_free(port: i64) -> bool {
     return fd > 0
 }
 
-// The local proxy on the port in the settings. When that port is taken the one
-// that listens goes on listening.
+// The local proxy on this port. When that port is taken the one that listens goes on
+// listening.
 @capabilities(all)
-fn core_listen() -> bool {
-    let port = cfg_num(6)
+fn core_listen_at(port: i64) -> bool {
     let old = proxy_port()
     g_set(10, port)
     if old == port { return true }
@@ -1635,19 +1634,25 @@ fn core_listen() -> bool {
     return false
 }
 
+// The local proxy on the port in the settings.
+@capabilities(all)
+fn core_listen() -> bool { return core_listen_at(cfg_num(6)) }
+
 // core_listen for turning on. When nothing listens yet and another program has the port of the
 // settings, knet takes the next free one of the twenty after it: the setting follows, and What
 // happened says which one it is. Programs the user set up by hand need to hear that.
+// The setting is written only once a port listens: nobody reads, or saves, one that was only
+// tried.
 @capabilities(all)
 fn core_listen_near() -> bool {
     let wanted = cfg_num(6)
     let fresh = proxy_port() == 0
-    if core_listen() { return true }
+    if core_listen_at(wanted) { return true }
     if not fresh { return false }
     let mut port = wanted + 1
     while port <= wanted + 20 and port < 65536 {
-        cfg_put(6, port)
-        if core_listen() {
+        if core_listen_at(port) {
+            cfg_put(6, port)
             cfg_save()
             core_changed()
             event_add(3, "Port {wanted} on this PC is used by another program, so knet took {port}. Programs you set up yourself need the new number.")
@@ -1655,7 +1660,6 @@ fn core_listen_near() -> bool {
         }
         port = port + 1
     }
-    cfg_put(6, wanted)
     g_set(10, wanted)
     return false
 }

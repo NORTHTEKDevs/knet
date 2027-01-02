@@ -5,19 +5,77 @@
 // one. It never downloads or installs anything: it says so in What happened, and the user goes
 // and gets it.
 use mem
-use json
 use about
 use web
 
-// The tag of the release in GitHub's answer, "v1.0.2". "" when the answer is anything else.
+// Whether the bytes at `at` are this text.
 @capabilities(ffi)
-fn update_tag(answer: str) -> str {
-    let d = json_read(answer)
-    if d == 0 { return "" }
-    let tag = json_text(d, json_get(d, 0, "tag_name"))
-    json_done(d)
-    return if len(tag) <= 32 { tag } else { "" }
+fn update_is(at: i64, text: str) -> bool {
+    let p = str_to_ptr(text)
+    for i in 0..len(text) {
+        if get8(at + i) != get8(p + i) { return false }
+    }
+    return true
 }
+
+// space, tab, line end
+fn update_blank(b: i64) -> bool { return b == 32 or b == 9 or b == 10 or b == 13 }
+
+// The letters a tag of ours can have: a-z, A-Z, 0-9, point, hyphen, underscore.
+fn update_letter(b: i64) -> bool {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 46 or b == 45 or b == 95
+}
+
+// The tag of the release in GitHub's answer of n bytes, "v1.0.2": the text that belongs to the
+// name "tag_name" of the release itself (not of something it holds). "" when the answer is not
+// one release (it begins with a brace), has no such name, or the tag is not made of at most 32
+// of a tag's letters.
+// Read byte by byte, and only as far as the tag: the answer holds what a release says about
+// itself and the files of it, so it can be long, be cut off at the end, and hold any letters.
+// Texts are stepped over whole (a backslash takes the byte after it along), and braces and
+// brackets outside of texts are counted, so the name is only found where a name of the release
+// can stand.
+@capabilities(ffi)
+fn update_tag_in(at: i64, n: i64) -> str {
+    if n < 2 or get8(at) != 123 { return "" }
+    let mut depth = 0
+    let mut i = 0
+    while i < n {
+        let b = get8(at + i)
+        if b != 34 {
+            if b == 123 or b == 91 { depth = depth + 1 }
+            if b == 125 or b == 93 { depth = depth - 1 }
+            i = i + 1
+            continue
+        }
+        // a text, from i + 1 to the quote that closes it
+        let from = i + 1
+        let mut k = from
+        while k < n and get8(at + k) != 34 {
+            if get8(at + k) == 92 { k = k + 1 }
+            k = k + 1
+        }
+        if k >= n { return "" }
+        i = k + 1
+        if depth != 1 or k - from != 8 or not update_is(at + from, "tag_name") { continue }
+        let mut j = i
+        while j < n and update_blank(get8(at + j)) { j = j + 1 }
+        // no colon after it: it is what another name holds
+        if j >= n or get8(at + j) != 58 { continue }
+        j = j + 1
+        while j < n and update_blank(get8(at + j)) { j = j + 1 }
+        if j >= n or get8(at + j) != 34 { return "" }
+        let first = j + 1
+        let mut e = first
+        while e < n and e - first <= 32 and update_letter(get8(at + e)) { e = e + 1 }
+        if e >= n or get8(at + e) != 34 or e == first or e - first > 32 { return "" }
+        return buf_to_str(at + first, e - first)
+    }
+    return ""
+}
+
+@capabilities(ffi)
+fn update_tag(answer: str) -> str { return update_tag_in(str_to_ptr(answer), len(answer)) }
 
 // Whether to ask now. on: the setting. now and asked: seconds; asked 0 for never. A clock that
 // was set back does not keep knet silent for longer than an hour.
@@ -25,7 +83,25 @@ fn update_due(on: bool, now: i64, asked: i64) -> bool {
     return on and (asked == 0 or now - asked >= 86400 or asked > now + 3600)
 }
 
+// How long to wait after a try that failed before the next one, in seconds. fails: how many have
+// failed in a row. An hour, then twice as long each time, and never longer than a day: a GitHub
+// that turns knet away for good (as it does with an address many share) is asked once a day.
+fn update_wait(fails: i64) -> i64 {
+    let mut wait = 3600
+    let mut i = 1
+    while i < fails and wait < 86400 {
+        wait = wait * 2
+        i = i + 1
+    }
+    return if wait > 86400 { 86400 } else { wait }
+}
+
+// What to write down as the time of the last asking after such a try, so that update_due says
+// yes again when that wait is over.
+fn update_asked_failed(now: i64, fails: i64) -> i64 { return now - 86400 + update_wait(fails) }
+
 // What to say about this tag to a knet of version `mine`. "" when it is not a later version.
+@capabilities(ffi)
 fn update_says(mine: str, tag: str) -> str {
     if not about_newer(mine, tag) { return "" }
     let version = if tag.starts_with("v") { substr(tag, 1, len(tag)) } else { tag }
@@ -45,10 +121,13 @@ fn update_ask(way: i64) -> str {
     let mut tag = ""
     // "https://github.com" is 18 letters: what follows is the repository
     if web_ask(2, fd, "GET", host, "/repos" + substr(home, 18, len(home)) + "/releases/latest", -1, about_agent()) {
-        let out = mem_new(65536)
-        let (status, n) = web_answer(2, fd, until, out, 65536)
-        if status == 200 and n > 0 { tag = update_tag(buf_to_str(out, n)) }
-        free_bytes(out, 65536)
+        // GitHub lets a release say 125,000 letters about itself, and lists its files. An answer
+        // longer than this room is not read at all, and counts as a try that failed.
+        let room = 524288
+        let out = mem_new(room)
+        let (status, n) = web_answer(2, fd, until, out, room)
+        if status == 200 and n > 0 { tag = update_tag_in(out, n) }
+        free_bytes(out, room)
     }
     web_close(2, fd)
     return tag

@@ -80,10 +80,21 @@ Related pages: [architecture.md](architecture.md), [kryos-notes.md](kryos-notes.
 - `win_run_admin(path, args)` gives a handle, 0 when the user said no, -1 when Windows could not start it.
 - `win_ask` has fixed Yes and No buttons, so the text says what each does.
 - `win_proxy_read(key)` gives the setting to save; `""` as key means the real setting.
-- `win_pid_session(pid)` gives the Windows session of a process, 0 for Windows' services; -2 when the process
-  is gone or belongs to a sign-in that is not ours to look into; -1 when Windows cannot be asked. With an
-  ordinary user's rights Windows' own processes cannot be opened, and it reads the list of all processes
-  instead: a few milliseconds, so ask once for a connection.
+- `win_pid_facts(pid)` gives the Windows session of a process and when it started (0 for Windows' services);
+  (-2, 0) when the process is gone or not in Windows' list; (-1, 0) when Windows cannot be asked. The start
+  is 0 when only the session could be found out. With an ordinary user's rights Windows' own processes
+  cannot be opened, and it reads the list of all processes instead: a few milliseconds, so ask once for a
+  connection. `win_pid_session(pid)` gives the session alone.
+- `win_peer_owner(fd)` gives the process that made the socket at the other end of a loopback connection,
+  and when; `win_peer_pid(fd)` the id alone, 0 when it is not known. That process may have ended: Windows
+  keeps it, and its id, while the connection lives. Underneath, `win_tcp_owner(local, port, remote, peer)`
+  looks a connection up by both ends, addresses as 16 bytes (0 for any): (0, 0) when there is no such
+  connection, (-1, 0) when the table cannot be read. Ask with the addresses wherever the answer decides who
+  may do something: two port numbers can be had a second time at another address of the PC.
+  `win_port_pid(port, peer)` goes by the numbers alone and only names the program of a flow. `win_now()` is
+  the time in the same count.
+- Every Windows function `win.kry` looks up has a numbered slot of its own (`win_fn`, `win_k`, `win_a`,
+  `win_user`). Take a free number for a new one; `test/win/run.py` fails when two share a slot.
 - JSON writer: `json_new`, then `json_obj`, `json_kstr` and so on, then `json_take` (which frees). Reader:
   `d = json_read(text)`, 0 means refused; root node 0; `json_done(d)` when finished.
 - `http_open` gives 0 when it cannot listen. The handler is

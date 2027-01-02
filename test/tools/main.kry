@@ -186,9 +186,34 @@ fn words_check() {
 @capabilities(ffi)
 fn update_words() {
     check(update_tag("{{\"url\":\"https://api.github.com/x\",\"tag_name\":\"v1.0.2\",\"name\":\"knet 1.0.2\",\"assets\":[{{\"name\":\"a.zip\"}}]}}") == "v1.0.2", "the tag of the newest release is read")
-    check(update_tag("{{\"name\":\"x\"}}") == "" and update_tag("[\"tag_name\"]") == "" and update_tag("{{\"tag_name\":7}}") == "" and update_tag("{{\"tag_name\":null}}") == "", "an answer without a tag gives none")
-    check(update_tag("") == "" and update_tag("<html>Not Found</html>") == "" and update_tag("{{\"tag_name\":\"v1.0.2\"") == "", "an answer that is not JSON gives none")
-    check(update_tag("{{\"tag_name\":\"v1111111111111111111111111111111111111111\"}}") == "", "a tag longer than a version can be gives none")
+    check(update_tag("{{ \"tag_name\" : \"v1.0.2\" }}") == "v1.0.2" and update_tag("{{\"tag_name\":\n\t\"v1.0.2\"}}") == "v1.0.2", "with room around it too")
+    check(update_tag("{{\"name\":\"x\"}}") == "" and update_tag("[\"tag_name\"]") == "" and update_tag("{{\"tag_name\":7}}") == "" and update_tag("{{\"tag_name\":null}}") == "" and update_tag("{{\"tag_name\":[\"v1.0.2\"]}}") == "", "an answer without a tag gives none")
+    check(update_tag("") == "" and update_tag("{{") == "" and update_tag("<html>Not Found</html>") == "" and update_tag("[{{\"tag_name\":\"v1.0.2\"}}]") == "" and update_tag(" {{\"tag_name\":\"v1.0.2\"}}") == "", "an answer that is not one release gives none")
+    check(update_tag("{{\"tag_name\":\"v1111111111111111111111111111111111111111\"}}") == "" and update_tag("{{\"tag_name\":\"\"}}") == "", "a tag longer than a version can be, or an empty one, gives none")
+    check(update_tag("{{\"tag_name\":\"v12345678901234567890123456789.1\"}}") == "v12345678901234567890123456789.1", "a tag of 32 letters is still read")
+    // GitHub's answer can be long (what a release says about itself is in it) and may be cut off
+    check(update_tag("{{\"tag_name\":\"v1.0.2\",\"body\":\"cut he") == "v1.0.2", "an answer that is cut off after the tag still gives it")
+    check(update_tag("{{\"tag_name\":\"v1.0.") == "" and update_tag("{{\"tag_name\":") == "" and update_tag("{{\"tag_name\"") == "" and update_tag("{{\"tag_nam") == "", "one that is cut off inside the tag gives none")
+    let mut many = "{{\"assets\":["
+    for i in 0..3000 { many = many + "1," }
+    check(update_tag(many + "1],\"tag_name\":\"v1.0.2\"}}") == "v1.0.2", "an answer with thousands of values still gives it")
+    // only the name "tag_name" counts, not the same letters inside another text
+    check(update_tag("{{\"name\":\"tag_name\",\"tag_name\":\"v1.0.2\"}}") == "v1.0.2", "a text that reads tag_name is not the name")
+    check(update_tag("{{\"body\":\"\\\"tag_name\\\":\\\"v9.9.9\\\"\",\"tag_name\":\"v1.0.2\"}}") == "v1.0.2", "nor is one inside what the release says about itself")
+    check(update_tag("{{\"x\\\"tag_name\":\"v9.9.9\",\"tag_name\":\"v1.0.2\"}}") == "v1.0.2", "nor a name that only ends in those letters, after a quote of its own")
+    check(update_tag("{{\"a\":{{\"tag_name\":\"v9.9.9\"}},\"tag_name\":\"v1.0.2\"}}") == "v1.0.2" and update_tag("{{\"a\":[{{\"tag_name\":\"v9.9.9\"}}],\"tag_name\":\"v1.0.2\"}}") == "v1.0.2", "nor the same name one level down, in something the release holds")
+    check(update_tag("{{\"a\":{{\"tag_name\":\"v9.9.9\"}}}}") == "" and update_tag("{{\"a\":\"b\\\\\",\"tag_name\":\"v1.0.2\"}}") == "v1.0.2", "a release without the name has no tag; a text that ends in a backslash does not hide the next name")
+    // a tag is taken only when it is made of plain letters, digits, points, hyphens and underscores
+    for bad in ["v1.0.2 ", "v1<b>", "v1\\\"x", "v1\\n", "v1/2", "v1.0.é", "é", "v１.0.1", "v1.0.2😀"] {
+        check(update_tag("{{\"tag_name\":\"" + bad + "\"}}") == "", "a tag with other letters gives none: '" + bad + "'")
+    }
+    check(update_tag("{{\"tag_name\":\"v1.0.2-rc_1\"}}") == "v1.0.2-rc_1", "hyphen and underscore are plain")
+
+    // after a try that failed: an hour, then twice as long each time, at most a day
+    check(update_wait(1) == 3600 and update_wait(2) == 7200 and update_wait(3) == 14400 and update_wait(4) == 28800 and update_wait(5) == 57600, "after a failed try knet waits an hour, then two, four, eight, sixteen")
+    check(update_wait(6) == 86400 and update_wait(7) == 86400 and update_wait(1000000) == 86400 and update_wait(0) == 3600 and update_wait(-5) == 3600, "and never longer than a day, nor shorter than an hour")
+    check(not update_due(true, 1000000, update_asked_failed(1000000, 1)) and update_due(true, 1000000 + 3600, update_asked_failed(1000000, 1)), "the first failed try is tried again in an hour")
+    check(not update_due(true, 1000000 + 86399, update_asked_failed(1000000, 9)) and update_due(true, 1000000 + 86400, update_asked_failed(1000000, 9)), "the ninth in a day")
 
     check(not update_due(false, 1000000, 0) and not update_due(false, 1000000, 1), "switched off: knet never asks")
     check(update_due(true, 1000000, 0), "switched on and never asked: now")
@@ -198,6 +223,7 @@ fn update_words() {
     let says = update_says("1.0.0", "v1.0.2")
     check(says == "knet 1.0.2 is there. This is 1.0.0. Get it at github.com/NORTHTEKDevs/knet/releases.", "what it says: " + says)
     check(update_says("1.0.0", "v1.0.0") == "" and update_says("1.0.0", "v0.9") == "" and update_says("1.0.0", "") == "" and update_says("1.0.0", "v2<b>") == "", "it says nothing when the tag is not a later version")
+    check(update_says("1.0.0", "v2.é") == "" and update_says("1.0.0", "é") == "" and update_says("é", "v2") == "", "nor when a letter of several bytes is in it")
 }
 
 // Which release tag names a later version than this knet.
@@ -211,10 +237,18 @@ fn versions() {
         check(not about_newer("1.0.0", tag), "not later than 1.0.0: " + tag)
     }
     // a tag that is not a plain version says nothing: knet never announces it
-    for tag in ["", "v", "latest", "v1.0.1-rc1", "v1.0.1 ", "v1..1", "v1.0.1.", ".1.0.1", "v1.0.1.0.0", "v1.x.0", "v99999999.0.0", "vv1.0.1", "v1.0.1<b>"] {
+    for tag in ["", "v", "latest", "v1.0.1-rc1", "v1.0.1 ", "v1..1", "v1.0.1.", ".1.0.1", "v1.0.1.0.0", "v1.x.0", "v99999999.0.0", "vv1.0.1", "v1.0.1<b>", "v1.0.é", "vé", "é", "v1.0.1é", "v１.0.1", "v2.😀", "v1.0.1\n"] {
         check(not about_newer("1.0.0", tag), "says nothing: '" + tag + "'")
     }
     check(not about_newer("", "v1.0.1") and not about_newer("one", "v1.0.1"), "a knet that does not know its own version announces nothing")
+    // bytes that are no letters at all, as an answer from outside can hold them
+    let torn = mem_new(4)
+    put8(torn, 118)
+    put8(torn + 1, 195)
+    put8(torn + 2, 49)
+    put8(torn + 3, 255)
+    check(not about_newer("1.0.0", buf_to_str(torn, 2)) and not about_newer("1.0.0", buf_to_str(torn, 4)) and not about_newer(buf_to_str(torn + 1, 3), "v2") and update_says("1.0.0", buf_to_str(torn, 4)) == "", "a tag or a version of torn bytes says nothing")
+    free_bytes(torn, 4)
     check(about_newer(about_version(), "v999.0.0") and not about_newer(about_version(), "v" + about_version()), "this knet's own version is a plain one")
 }
 

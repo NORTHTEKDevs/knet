@@ -152,7 +152,16 @@ fn run(w: [str]) -> str {
         link_put(LINK_DRY_SERVICE, 200, if len(w) > 2 { rest(w, 2) } else { "" })
         return "ok"
     }
-    if cmd == "peeris" { return to_string(link_peer_is(parse_int(w[1]), parse_int(w[2]), rest(w, 3))) }
+    if cmd == "peeris" {
+        // peeris <its port> <the listener's port> <path>: is the program that made the connection from
+        // 127.0.0.1:<its port> to 127.0.0.1:<the listener's port> this one? As link_peer_is asks for
+        // the other end of a connection of its own.
+        let lo = mem_new(16)
+        addr_read("127.0.0.1", lo)
+        let (pid, _) = win_tcp_owner(lo, parse_int(w[1]), lo, parse_int(w[2]))
+        free_bytes(lo, 16)
+        return to_string(link_program_is(if pid > 0 { pid } else { 0 }, rest(w, 3)))
+    }
     if cmd == "source" {
         let a = mem_new(32)
         net_parse(w[1], a)

@@ -33,7 +33,12 @@ reviewed by others:
 - the local proxy and the window's control interface
 - the protocol between knet and your own server
 
-The Rust libraries inside knet 1.0.1 were checked against the advisory database at
+What 1.0.1 added was read again inside the project, twice, by readers who had not written it. That
+found the weak spots which 1.0.2 closes, one of them a way around the rule that keeps other
+people's programs out of the local proxy (see the [changelog](CHANGELOG.md)). It is not an audit
+from outside.
+
+The Rust libraries inside knet 1.0.2 were checked against the advisory database at
 [osv.dev](https://osv.dev) on 2027-01-01. No known hole was open. One library, rustls-pemfile, is no
 longer maintained by its authors; Kryos's runtime reads certificate files with it (see
 [ROADMAP.md](ROADMAP.md)). `python -I pack/advisories.py` asks the database again.
@@ -55,11 +60,17 @@ longer maintained by its authors; Kryos's runtime reads certificate files with i
 ## What it does not protect against
 
 - **Other people on the PC using the tunnel, in the ways that are left.** The local proxy turns
-  away the programs of somebody else who is signed in to the PC at the same time. It still serves
-  Windows' own services, whoever asked them to fetch something, and a program of another account
-  that you started yourself inside your sign-in ("Run as"). With "Everything on this PC" the
-  traffic of everybody who is signed in goes through your server, as the name says. The rule was
-  tested with a stand-in for the other person, not yet with two people signed in to one PC.
+  away the programs of somebody else who is signed in to the PC at the same time, and any
+  connection of which Windows does not say which program made it. It goes by the program that made
+  a connection: one that was handed a connection by another program counts as that other. It
+  still serves Windows' own services and whatever else runs beside them outside any sign-in,
+  whoever asked them to fetch something. As a rule only an administrator can put a program there,
+  but where the PC lets people sign in from afar without a desktop (an SSH server, for one), their
+  programs run there too, and with an ordinary user's rights knet cannot tell them from Windows'
+  services. It also serves a program of another account that you started yourself inside your
+  sign-in ("Run as"). With "Everything on this PC" the traffic of everybody who is signed in goes through your
+  server, as the name says. The rule was tested with a stand-in for the other person, not yet with
+  two people signed in to one PC.
 - **Programs running as you.** They can read your saved secrets, change knet's settings, run
   knet.exe or alter a running knet.
 - **The optional service** ("Approve once"): with it installed, such a program can also send all

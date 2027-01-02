@@ -298,9 +298,7 @@ fn helper_program() -> str { return if g_get(186) == 0 { "" } else { text_get(he
 // Windows does not say.
 @capabilities(ffi, net)
 fn helper_find_program(fd: i64, port: i64) -> str {
-    let names = kryos_tcp_names(fd, 0, 0)
-    if names < 0 { return "" }
-    let pid = win_port_pid(port, names / 65536)
+    let pid = win_peer_pid(fd)
     return if pid == 0 { "" } else { win_pid_path(pid) }
 }
 
@@ -2005,7 +2003,7 @@ fn helper_serve(port_text: str, secret: str) -> i64 {
 // The Windows session of the program at the other end.
 @capabilities(ffi, net)
 fn helper_session(fd: i64, port: i64) -> i64 {
-    let pid = win_port_pid(port, helper_names(fd) / 65536)
+    let pid = win_peer_pid(fd)
     let out = mem_new(8)
     net_call("kernel32.dll", "ProcessIdToSessionId", [pid, out])
     let s = read_i32(out) & 4294967295

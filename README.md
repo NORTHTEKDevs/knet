@@ -254,7 +254,7 @@ It holds the SHA-256 of the zip. In PowerShell this shows the SHA-256 of your
 download:
 
 ```
-Get-FileHash knet-1.0.1-windows-x64.zip
+Get-FileHash knet-1.0.2-windows-x64.zip
 ```
 
 Both files come from the same page, so this finds a damaged download. It does
@@ -370,6 +370,7 @@ VPN Gate did not make knet and do not answer for it.
 | The free servers do not connect | They belong to others and can be down. Press **Try again**, or pick another country. Riseup's [status page](https://riseupstatus.net) says if Riseup has trouble. |
 | The speed test says it was turned away | The service behind the test refuses some addresses, those of shared servers more often. Take another server, or try again later. |
 | A site refuses you or asks if you are human | Many people share a free server's address. Press **New address**, or make a rule that sends that site direct. |
+| A program gets "403" from knet, or "not allowed" | knet carries a connection only when Windows names the program that made it and that program runs in your sign-in, or is one of Windows' services. Everything else is turned away, and "What happened" says so the first time. |
 | Another VPN is running | Turn it off. Two VPNs at once were not tested. |
 | Company or school network | knet does not work on a network that requires its own proxy. Ask whether you are allowed to use a VPN there. |
 

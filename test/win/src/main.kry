@@ -97,6 +97,23 @@ fn gone(hwnd: i64) -> bool {
     return r
 }
 
+// 16 bytes from 32 hex digits; 0 for "-".
+@capabilities(ffi)
+fn hex_address(text: str) -> i64 {
+    if text == "-" { return 0 }
+    let at = mem_new(16)
+    let p = win_ptr(text)
+    for i in 0..16 {
+        let mut v = 0
+        for j in 0..2 {
+            let c = get8(p + i * 2 + j)
+            v = v * 16 + (if c >= 97 { c - 87 } else { if c >= 65 { c - 55 } else { c - 48 } })
+        }
+        put8(at + i, v)
+    }
+    return at
+}
+
 @capabilities(ffi, process, fs)
 fn main() {
     let a = args()
@@ -122,6 +139,28 @@ fn main() {
         i = 0
         while i < 2000 { win_pid_name(pid)  i = i + 1 }
         println(to_string(pid) + " " + win_pid_name(pid) + " lookups50_ms=" + to_string(ms) + " names2000_ms=" + to_string(time_now_millis() - t1))
+        exit(0)
+    }
+    if mode == "owner" {
+        // who made the connection with these two ends, and when: "pid stamp".
+        // owner <local address> <local port> <remote address> <remote port>; an address is 32 hex
+        // digits, or - for any
+        let local = hex_address(a[2])
+        let remote = hex_address(a[4])
+        let (pid, made) = win_tcp_owner(local, parse_int(a[3]), remote, parse_int(a[5]))
+        println(to_string(pid) + " " + to_string(made))
+        exit(0)
+    }
+    if mode == "facts" {
+        // "session:started" of each process id given
+        let mut line = ""
+        let mut i = 2
+        while i < len(a) {
+            let (session, started) = win_pid_facts(parse_int(a[i]))
+            line = line + (if i > 2 { " " } else { "" }) + to_string(session) + ":" + to_string(started)
+            i = i + 1
+        }
+        println(line)
         exit(0)
     }
     if mode == "session" {

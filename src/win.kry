@@ -11,11 +11,14 @@ use std::ffi::{open, sym, call0, call1, call2, call3, call4, call5, call6, callv
 extern {
     fn kryos_ffi_calln(f: i64, argv: i64, argc: i64) -> i64
     fn kryos_ffi_last_error() -> i64
+    fn kryos_tcp_names(fd: i64, local: i64, peer: i64) -> i64
 }
 
 // --- function table ----------------------------------------------------------
 
 // Two threads may look up the same function at once; both store the same value.
+// 256 slots, and each belongs to ONE function: a slot given to a second one calls the first
+// one's address. test/win/run.py reads all of knet for that.
 let WIN_FN: i64 = mem_new(2048)
 let WIN_LOCK: i64 = lock_new()
 
@@ -470,6 +473,16 @@ fn win_started(h: i64) -> i64 {
     return v
 }
 
+// The time now, as Windows counts it: 100 ns steps since 1601.
+@capabilities(ffi)
+fn win_now() -> i64 {
+    let t = mem_new(8)
+    call1(win_k(165, "GetSystemTimeAsFileTime"), t)
+    let v = read_i64(t)
+    free_bytes(t, 8)
+    return v
+}
+
 // 256 slots: pid, start time, then the path as a text slot.
 let WIN_NAMES: i64 = mem_new(256 * 1056)
 
@@ -529,23 +542,81 @@ fn win_pid_name(pid: i64) -> str {
 @capabilities(ffi)
 fn win_session() -> i64 { return win_pid_session(win_own_pid()) }
 
-// The session a process runs in; Windows' services are in session 0. -2 when this process
-// may not see it: it has ended, or it belongs to a sign-in that is not ours to look into.
-// -1 when Windows cannot be asked at all.
+// Session and start of a process, from Windows' own list of all processes
+// (NtQuerySystemInformation, class 5), which also holds those we may not open. Its layout is
+// not in Microsoft's documents, so every answer is first held against the documented calls
+// for this very process. (-1, 0): the list cannot be had, or does not say of this process what
+// the documented calls say: do not rely on it. (-2, 0): the process is not in it.
 @capabilities(ffi)
-fn win_pid_session(pid: i64) -> i64 {
-    if pid <= 0 { return -2 }
+fn win_listed(pid: i64) -> (i64, i64) {
+    let size = mem_new(8)
+    let mut room = 1048576
+    let mut buf = 0
+    let mut have = 0
+    let mut tries = 0
+    while tries < 4 and have == 0 {
+        tries = tries + 1
+        buf = alloc(room)
+        write_i64(size, 0)
+        let status = win_u32(call4(win_fn(164, "ntdll.dll", "NtQuerySystemInformation"), 5, buf, room, size))
+        if status == 0 {
+            have = win_u32(read_i32(size))
+            if have <= 0 or have > room { have = room }
+        } else {
+            free_bytes(buf, room)
+            // 0xC0000004: it needs more room, and says how much
+            if status != 3221225476 { break }
+            room = win_u32(read_i32(size)) + 262144
+            if room > 67108864 { break }
+        }
+    }
+    free_bytes(size, 8)
+    if have == 0 { return (-1, 0) }
+    // An entry: at 0 how far the next one is, at 32 the start, at 80 the id, at 100 the session.
+    let me = win_own_pid()
+    let mut found = -2
+    let mut started = 0
+    let mut my_session = -1
+    let mut my_start = 0
+    let mut at = 0
+    while at >= 0 and at + 104 <= have {
+        let id = read_i64(buf + at + 80)
+        if id == pid {
+            found = win_u32(read_i32(buf + at + 100))
+            started = read_i64(buf + at + 32)
+        }
+        if id == me {
+            my_session = win_u32(read_i32(buf + at + 100))
+            my_start = read_i64(buf + at + 32)
+        }
+        let step = win_u32(read_i32(buf + at))
+        if step == 0 { break }
+        at = at + step
+    }
+    free_bytes(buf, room)
+    // what the documented calls say of this process
+    let out = mem_new(8)
+    write_i64(out, 0)
+    let known = win_u32(call2(win_k(30, "ProcessIdToSessionId"), me, out)) != 0
+    let session = win_u32(read_i32(out))
+    free_bytes(out, 8)
+    let h = call3(win_k(15, "OpenProcess"), 4096, 0, me)
+    let start = if h != 0 { win_started(h) } else { 0 }
+    if h != 0 { win_close(h) }
+    if not known or start == 0 or my_session != session or my_start != start { return (-1, 0) }
+    if found < 0 { return (-2, 0) }
+    return (found, started)
+}
+
+// The session of a process from the documented list of processes, which holds no start.
+// -2: not in it. -1: the list cannot be had.
+@capabilities(ffi)
+fn win_listed_session(pid: i64) -> i64 {
     let out = mem_new(16)
     write_i64(out, 0)
     write_i64(out + 8, 0)
-    if win_u32(call2(win_k(30, "ProcessIdToSessionId"), pid, out)) != 0 {
-        let session = win_u32(read_i32(out))
-        free_bytes(out, 16)
-        return session
-    }
-    // Not ours to open: one of Windows' own, or somebody else's. The list of processes says
-    // which. A row is 24 bytes: session, process id, name, owner.
     let mut found = -1
+    // A row is 24 bytes: session, process id, name, owner.
     if win_u32(call5(win_fn(31, "wtsapi32.dll", "WTSEnumerateProcessesW"), 0, 0, 1, out, out + 8)) != 0 {
         found = -2
         let rows = read_i64(out)
@@ -564,59 +635,155 @@ fn win_pid_session(pid: i64) -> i64 {
     return found
 }
 
+// The session a process runs in and when it started, as Windows counts time. Windows' services
+// are in session 0. (-2, 0): there is no such process for us: it has ended, or it is not in
+// Windows' list. (-1, 0): Windows could not be asked at all. The start is 0 when only the
+// session could be found out.
+@capabilities(ffi)
+fn win_pid_facts(pid: i64) -> (i64, i64) {
+    if pid <= 0 { return (-2, 0) }
+    // ours to open: the quick way
+    let h = call3(win_k(15, "OpenProcess"), 4096, 0, pid)
+    if h != 0 {
+        let started = win_started(h)
+        win_close(h)
+        let out = mem_new(8)
+        write_i64(out, 0)
+        let known = win_u32(call2(win_k(30, "ProcessIdToSessionId"), pid, out)) != 0
+        let session = win_u32(read_i32(out))
+        free_bytes(out, 8)
+        if known and started != 0 { return (session, started) }
+    }
+    // Not ours to open: one of Windows' own, or somebody else's.
+    let (session, started) = win_listed(pid)
+    if session != -1 { return (session, started) }
+    return (win_listed_session(pid), 0)
+}
+
+@capabilities(ffi)
+fn win_pid_session(pid: i64) -> i64 {
+    let (session, _) = win_pid_facts(pid)
+    return session
+}
+
 // --- who owns a TCP port -----------------------------------------------------
 
 // Port fields hold the port in network order in their first two bytes.
+// Whether these 16 bytes are an IPv4 address in its long form, ::ffff:a.b.c.d.
 @capabilities(ffi)
-fn win_tcp_find(family: i64, port: i64, peer: i64) -> i64 {
+fn win_v4(a: i64) -> bool {
+    return read_i64(a) == 0 and get8(a + 8) == 0 and get8(a + 9) == 0 and get8(a + 10) == 255 and get8(a + 11) == 255
+}
+
+// Who made the TCP connection with this local end and this other end, and when: (process id,
+// time as Windows counts). local and remote: 16 bytes each, IPv4 in its long form, or 0 for any
+// address; peer 0 for any port. Port numbers alone do not name a connection: another program can
+// take the same two numbers at another address of this PC, so whoever decides something by the
+// answer gives the addresses.
+// The id is that of the process that MADE the socket. It may have ended since: Windows keeps an
+// ended process, and its id, for as long as a connection it made lives, so win_pid_facts still
+// tells of it. The time says when the socket was made; a process that started later than that is
+// not the one that made it. (0, 0): no such connection. (-1, 0): the table could not be read.
+@capabilities(ffi)
+fn win_tcp_made(family: i64, local: i64, port: i64, remote: i64, peer: i64) -> (i64, i64) {
+    // the IPv4 table holds IPv4 addresses only
+    if family == 2 and ((local != 0 and not win_v4(local)) or (remote != 0 and not win_v4(remote))) { return (0, 0) }
     let size = mem_new(8)
-    // Room for about 10,000 rows. Windows walks every connection on each call
+    // Room for about 13,000 rows. Windows walks every connection on each call
     // (7 ms with 3,500 of them, mostly closed ones), so never ask twice.
-    let mut room = 262144
+    let mut room = 2097152
     let mut tries = 0
     let mut pid = 0
-    while tries < 4 and pid == 0 {
+    let mut made = 0
+    let mut read = false
+    while tries < 4 and not read {
         tries = tries + 1
         let table = alloc(room)
         write_i32(size, room)
-        // 4 is TCP_TABLE_OWNER_PID_CONNECTIONS.
-        let r = win_u32(call6(win_fn(18, "iphlpapi.dll", "GetExtendedTcpTable"), table, size, 0, family, 4, 0))
+        // 8 is TCP_TABLE_OWNER_MODULE_CONNECTIONS: the rows that hold the time.
+        let r = win_u32(call6(win_fn(18, "iphlpapi.dll", "GetExtendedTcpTable"), table, size, 0, family, 8, 0))
         if r == 0 {
+            read = true
             let count = win_u32(read_i32(table))
-            let row = if family == 2 { 24 } else { 56 }
+            let row = if family == 2 { 160 } else { 192 }
             let at_local = if family == 2 { 8 } else { 20 }
             let at_remote = if family == 2 { 16 } else { 44 }
             let at_pid = if family == 2 { 20 } else { 52 }
+            let at_made = if family == 2 { 24 } else { 56 }
+            // the addresses: 4 bytes in an IPv4 row (the last 4 of the 16 given), 16 in the other
+            let at_here = if family == 2 { 4 } else { 0 }
+            let at_there = if family == 2 { 12 } else { 24 }
+            let bytes = if family == 2 { 4 } else { 16 }
+            let from = 16 - bytes
             let mut i = 0
-            while i < count and 4 + (i + 1) * row <= room {
-                let p = table + 4 + i * row
-                if get16(p + at_local) == port and (peer == 0 or get16(p + at_remote) == peer) {
+            while i < count and 8 + (i + 1) * row <= room {
+                let p = table + 8 + i * row
+                if get16(p + at_local) == port and (peer == 0 or get16(p + at_remote) == peer) and (local == 0 or mem_same(p + at_here, local + from, bytes)) and (remote == 0 or mem_same(p + at_there, remote + from, bytes)) {
                     pid = win_u32(read_i32(p + at_pid))
-                    if pid != 0 { break }
+                    if pid != 0 {
+                        made = read_i64(p + at_made)
+                        break
+                    }
                 }
                 i = i + 1
             }
-            free_bytes(table, room)
-            break
         }
         free_bytes(table, room)
         // 122: the table grew past our room.
-        if r != 122 { break }
-        room = win_u32(read_i32(size)) + 4096
-        if room > 4194304 { break }
+        if not read {
+            if r != 122 { break }
+            room = win_u32(read_i32(size)) + 65536
+            if room > 33554432 { break }
+        }
     }
     free_bytes(size, 8)
-    return pid
+    if not read { return (-1, 0) }
+    return (pid, made)
 }
 
-// The id of the process whose connection has this local port, 0 if unknown.
-// Give the other end's port too (the proxy's own) so only that connection
-// matches; 0 takes any.
+// The same, whichever table of Windows holds the connection: the IPv4 one first, then the other
+// (where an IPv4 address would stand in its long form).
+@capabilities(ffi)
+fn win_tcp_owner(local: i64, port: i64, remote: i64, peer: i64) -> (i64, i64) {
+    let (p4, m4) = win_tcp_made(2, local, port, remote, peer)
+    if p4 > 0 { return (p4, m4) }
+    let (p6, m6) = win_tcp_made(23, local, port, remote, peer)
+    if p6 > 0 { return (p6, m6) }
+    return (if p4 < 0 or p6 < 0 { -1 } else { 0 }, 0)
+}
+
+// Who made the socket at the other end of our connection fd (both ends on this PC), and when:
+// the connection of Windows' table whose own end is our other end, address and port, and whose
+// other end is ours. (-1, 0) also when fd is no connection.
+@capabilities(ffi, net)
+fn win_peer_owner(fd: i64) -> (i64, i64) {
+    let a = mem_new(32)
+    let names = kryos_tcp_names(fd, a, a + 16)
+    let mut pid = -1
+    let mut made = 0
+    if names >= 0 {
+        let (p, m) = win_tcp_owner(a + 16, names % 65536, a, names / 65536)
+        pid = p
+        made = m
+    }
+    free_bytes(a, 32)
+    return (pid, made)
+}
+
+// Its id alone, 0 when it is not known.
+@capabilities(ffi, net)
+fn win_peer_pid(fd: i64) -> i64 {
+    let (pid, _) = win_peer_owner(fd)
+    return if pid > 0 { pid } else { 0 }
+}
+
+// The id of the process whose connection has this local port, 0 if unknown. By the port numbers
+// alone: for naming the program of a flow. Where the answer decides who may do something, ask
+// with the addresses (win_tcp_owner, win_peer_pid).
 @capabilities(ffi)
 fn win_port_pid(port: i64, peer: i64) -> i64 {
-    let v4 = win_tcp_find(2, port, peer)
-    if v4 != 0 { return v4 }
-    return win_tcp_find(23, port, peer)
+    let (pid, _) = win_tcp_owner(0, port, 0, peer)
+    return if pid > 0 { pid } else { 0 }
 }
 
 // --- only one knet -----------------------------------------------------------

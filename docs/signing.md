@@ -36,12 +36,33 @@ PC.
 - **What is inside.** [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) names
   every part made by others, with its version.
 
+## Who may sign, and what
+
+This is the policy for the day a certificate exists. It is short on purpose.
+
+- **What is signed:** `knet.exe`, as the release workflow of this repository
+  built it from a tag. Nothing built elsewhere, and nothing that is not in this
+  repository. `wintun.dll` is signed by its maker, WireGuard LLC, and is shipped
+  unchanged.
+- **Who:** the project has one maintainer, NORTHTEKDevs, who writes the
+  changes, looks at what others send, and approves a release. A release is
+  approved after the tests of [releases.md](releases.md) have passed on the
+  very zip that is published.
+- **Where the key is:** never in this repository and never on a contributor's
+  PC. The workflow reads it from the repository's secrets, or a signing service
+  keeps it.
+- **What the program sends:** no statistics and nothing to the project. All of
+  it is in [privacy.md](privacy.md).
+- **Removing it:** Windows Settings, Apps, Installed apps, knet, Uninstall.
+
 ## What is planned
 
 In this order, and none of it is promised:
 
 1. Builds made by GitHub from this repository for every change, so that a
-   download no longer depends on one PC.
+   download no longer depends on one PC. With them every zip gets a statement
+   signed by GitHub that says which workflow built it from which commit, which
+   anybody can check.
 2. An application to a programme that signs open source projects for free.
 3. Signed releases, and this page saying how to check the signature.
 

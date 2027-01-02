@@ -3,8 +3,10 @@
 // What knet is, in one place: its version, where it lives, and what it calls itself when it
 // asks a service for something.
 
+use mem
+
 // package.sh compares this with kryos.toml.
-fn about_version() -> str { return "1.0.1" }
+fn about_version() -> str { return "1.0.2" }
 
 fn about_home() -> str { return "https://github.com/NORTHTEKDevs/knet" }
 
@@ -12,18 +14,29 @@ fn about_home() -> str { return "https://github.com/NORTHTEKDevs/knet" }
 // turn knet away. The check of what sites see says "Mozilla/5.0", like any program.
 fn about_agent() -> str { return "knet/" + about_version() + " (+" + about_home() + ")" }
 
+// True when text is made of digits and points only. Read byte by byte: a text from outside can
+// hold letters of several bytes, and cutting into one of those ends the program.
+@capabilities(ffi)
+fn about_plain(text: str) -> bool {
+    let p = str_to_ptr(text)
+    for i in 0..len(text) {
+        let b = get8(p + i)
+        if b != 46 and (b < 48 or b > 57) { return false }
+    }
+    return true
+}
+
 // The numbers of a plain version, "1.0.2": up to four, each below a million. None when the text
 // is anything else.
+@capabilities(ffi)
 fn about_numbers(text: str) -> [i64] {
     let nothing: [i64] = []
     let mut out: [i64] = []
+    if not about_plain(text) { return nothing }
     let parts = text.split(".")
     if len(parts) > 4 { return nothing }
     for part in parts {
         if len(part) < 1 or len(part) > 6 { return nothing }
-        for i in 0..len(part) {
-            if not contains("0123456789", substr(part, i, i + 1)) { return nothing }
-        }
         push(out, parse_int(part))
     }
     return out
@@ -31,6 +44,7 @@ fn about_numbers(text: str) -> [i64] {
 
 // True when `theirs`, a release tag such as "v1.0.2", names a later version than `mine`. A tag
 // that is not a plain version says nothing.
+@capabilities(ffi)
 fn about_newer(mine: str, theirs: str) -> bool {
     let a = about_numbers(mine)
     let b = about_numbers(if theirs.starts_with("v") { substr(theirs, 1, len(theirs)) } else { theirs })

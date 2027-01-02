@@ -1575,7 +1575,8 @@ async def f01_first_press(t):
     assert sent(t)[-1] == ['PUT settings', {'riseup': True}], sent(t)
     # What knet is, and where its source is.
     about = t.k('g:about')
-    await expect(about).to_contain_text('knet 1.0.1')
+    with open(os.path.join(ROOT, 'kryos.toml'), encoding='utf-8') as f:
+        await expect(about).to_contain_text('knet ' + re.search(r'^version = "([0-9.]+)"', f.read(), re.M).group(1))
     await expect(about).to_contain_text('Free software under the GNU General Public License, version 3 or later. It comes without any warranty.')
     await expect(about.get_by_role('link', name='Source and help')).to_have_attribute('href', 'https://github.com/NORTHTEKDevs/knet')
     await t.close()

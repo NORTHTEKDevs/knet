@@ -167,6 +167,12 @@ knet goes on by itself.
 one, and "What happened" says which. Settings, "Port for programs" shows it, and you can pick a
 number yourself there. Programs you set up yourself need the new number.
 
+**A program gets "403" from knet, or "not allowed".** knet carries a connection only when Windows
+names the program that made it and that program runs in your sign-in, or is one of Windows'
+services. Everything else is turned away: the programs of somebody else who is signed in to the PC
+at the same time, and a connection for which Windows names no program. "What happened" says so the
+first time.
+
 **The speed test says it was turned away.** The service behind the test (Cloudflare) refuses some
 addresses, those of shared servers more often. Take another server, or try again later.
 

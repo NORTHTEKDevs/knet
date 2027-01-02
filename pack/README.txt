@@ -1,4 +1,4 @@
-knet 1.0.1
+knet 1.0.2
 
 knet is a VPN and network toolbox for Windows. It sends your internet traffic,
 encrypted, to a server somewhere else, so that sites see that server's address

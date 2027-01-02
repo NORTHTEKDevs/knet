@@ -340,13 +340,16 @@ fn link_conn(fd: i64, at: i64) {
 
 // The secret is on the helper's command line, which other programs may read, so
 // the helper must also be our copy of knet: the program at the other end of the
-// loopback connection from peer_port to my_port.
+// loopback connection fd.
 @capabilities(ffi)
-fn link_peer_is(peer_port: i64, my_port: i64, path: str) -> bool {
+fn link_program_is(pid: i64, path: str) -> bool {
     if len(path) == 0 { return false }
-    let got = win_pid_path(win_port_pid(peer_port, my_port))
+    let got = win_pid_path(pid)
     return len(got) > 0 and got.to_lower() == path.to_lower()
 }
+
+@capabilities(ffi, net)
+fn link_peer_is(fd: i64, path: str) -> bool { return link_program_is(win_peer_pid(fd), path) }
 
 @capabilities(all)
 fn link_ours(fd: i64) -> bool {
@@ -357,10 +360,10 @@ fn link_ours(fd: i64) -> bool {
     if names < 0 { return false }
     // the service: the process Windows names as it
     if via == 1 {
-        let pid = win_port_pid(names & 65535, names / 65536)
+        let pid = win_peer_pid(fd)
         return if len(link_text(LINK_DRY_SERVICE)) > 0 { pid != 0 and pid == link_service_pid() } else { service_is_peer(pid) }
     }
-    return link_peer_is(names & 65535, names / 65536, helper_copy())
+    return link_peer_is(fd, helper_copy())
 }
 
 // --- the packet process's connections ----------------------------------------

@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.0.2
+
+Two rounds of reading what 1.0.1 added found the weak spots below. This release closes them. The
+first one matters if other people sign in to your PC: take this version then.
+
+- The local proxy tells whose a connection is by both of its addresses and both of its port
+  numbers. Before, it went by the two port numbers alone. A program of somebody else signed in to
+  the PC could take the same two numbers at another address of the PC (127.0.0.2 instead of
+  127.0.0.1) and was then taken for knet itself or for one of your programs, so the rule of 1.0.1
+  could be got around, and a rule that blocks a program too. knet's helper and its service look at
+  who is at the other end of their connection in the same stricter way now.
+- The local proxy turns a connection away when Windows does not say which program it belongs
+  to, and when knet cannot find out its own sign-in. Before, such connections were served. "What
+  happened" says so the first time.
+- The local proxy goes by the program that made a connection, which is the one Windows names, also
+  when that program has ended and another uses the connection. It makes sure that the program is
+  older than the connection, so that a number Windows gave to a newer program is not mistaken for
+  it.
+- "Look for new versions": a release name with letters that are not plain ones can no longer end
+  knet. Such a name is ignored.
+- "Look for new versions": after a try that failed, knet waits an hour, then two, four and so on,
+  up to a day. Before, it asked every hour for as long as the tries failed. A long answer from
+  GitHub is read too; before, knet gave up on it.
+- When another program has the port and knet tries the next ones, the setting changes only once a
+  free port is found. Before, it changed with every try.
+
 ## 1.0.1
 
 - When another program has the port knet wants, knet takes the next free one and says which.

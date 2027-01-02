@@ -159,10 +159,10 @@ fn service_program_why(pid: i64, owner: str, reference: str) -> str {
 fn service_peer_why(fd: i64, port: i64, owner: str, reference: str) -> str {
     let names = helper_names(fd)
     if names < 0 { return "Windows did not name the connection" }
-    let pid = win_port_pid(port, names / 65536)
+    let pid = win_peer_pid(fd)
     let why = service_program_why(pid, owner, reference)
     // the connection is still that process's after we looked at it
-    if why == "" and win_port_pid(port, names / 65536) != pid { return "the connection changed hands" }
+    if why == "" and win_peer_pid(fd) != pid { return "the connection changed hands" }
     return why
 }
 

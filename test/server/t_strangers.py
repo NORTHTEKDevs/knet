@@ -248,10 +248,16 @@ def main():
                 x.close()
             print('ok 600 strangers while a known address signs in: it is not pushed out')
         time.sleep(1)
-        # the runtime lets go of finished threads' handles at the next spawn
-        works(srv, site, '127.77.9.201')
-        time.sleep(0.5)
-        after = usage(srv.p.pid)
+        # the runtime lets go of finished threads' handles at the next spawn. On a PC that is busy with
+        # other tests the last threads need a moment longer to end: up to 20 seconds are waited for them.
+        end = time.time() + 20
+        while True:
+            works(srv, site, '127.77.9.201')
+            time.sleep(0.5)
+            after = usage(srv.p.pid)
+            if (after[2] <= base[2] + 1 and after[1] <= base[1] + 12) or time.time() > end:
+                break
+            time.sleep(1)
         assert after[2] <= base[2] + 1 and after[1] <= base[1] + 12, (base, after)
         print('ok afterwards: %d KB, %d handles, %d threads' % after)
 

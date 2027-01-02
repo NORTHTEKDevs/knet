@@ -230,7 +230,9 @@ def port_taken(k):
         said = [x for x in texts(k) if str(wanted) in x and str(got) in x]
         check(got != wanted and len(said) == 1 and 'another program' in said[0] and said[0].endswith('.'), 'What happened names both ports, once', texts(k)[-3:])
     k.put('settings', {'proxy_port': PORT})
-    check(until(k, lambda x: x['status'] == 'on'), 'another port connects', k.state())
+    # knet refuses a taken port with a sentence while its proxy listens; while it is moving to another
+    # port it takes the number and goes back by itself. So wait until the move is over.
+    check(until(k, lambda x: x['status'] == 'on' and x['proxy']['port'] == PORT and lib.listening(PORT)), 'another port connects', k.state())
     with socket.socket() as taken:
         taken.bind(('127.0.0.1', 0))
         taken.listen()

@@ -16,10 +16,31 @@ def check(name, ok, note=""):
         bad.append(name)
 
 
+def long(address):
+    """An address as the 32 hex digits of its 16 bytes, IPv4 as ::ffff:a.b.c.d."""
+    if ":" in address:
+        return socket.inet_pton(socket.AF_INET6, address.split("%")[0]).hex()
+    return (b"\0" * 10 + b"\xff\xff" + socket.inet_pton(socket.AF_INET, address)).hex()
+
+
 def run(*args, limit=60):
     r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=limit, creationflags=hidden)
     return r.stdout.strip()
 
+
+# win.kry keeps each Windows function it has looked up in a numbered slot. Two functions in one slot
+# would call each other's address: each slot has one function, in all of knet.
+import glob, re
+slots = {}
+for f in glob.glob(os.path.join(root, "src", "*.kry")):
+    with open(f, encoding="utf-8") as fh:
+        for kind, slot, rest in re.findall(r'\bwin_(fn|k|a|user|dpapi)\((\d+),([^\n]*)', fh.read()):
+            names = re.findall(r'"([^"]*)"', rest)
+            # win_fn(slot, dll, name): the name is the second text, or the only one when the dll is a value
+            name = (names[1] if len(names) > 1 and names[0].lower().endswith(".dll") else names[0]) if names else "?"
+            slots.setdefault(int(slot), set()).add(name)
+twice = {s: sorted(n) for s, n in slots.items() if len(n) > 1}
+check("each slot of the function table holds one Windows function", len(slots) > 100 and not twice and max(slots) < 256, "%d slots; twice: %s" % (len(slots), twice or "none"))
 
 for f in ("mem.kry", "win.kry"):
     shutil.copy(os.path.join(root, "src", f), os.path.join(here, "src", f))
@@ -100,7 +121,135 @@ def as_ordinary_user(line, limit=20):
     return True
 
 
+def filetime():
+    """Now, as Windows counts: 100 nanoseconds since 1601."""
+    return int((time.time() + 11644473600) * 10_000_000)
+
+
+def my_start():
+    t = (w.FILETIME * 4)()
+    k32.GetProcessTimes(w.HANDLE(k32.GetCurrentProcess()), *(ctypes.byref(x) for x in t))
+    return (t[0].dwHighDateTime << 32) | t[0].dwLowDateTime
+
+
+def all_processes():
+    """{process id: (session, started)} as Windows' own list of processes says it, for everybody's processes."""
+    import struct
+    nt, size = ctypes.WinDLL("ntdll"), 1 << 20
+    while True:
+        buf, ret = ctypes.create_string_buffer(size), w.ULONG(0)
+        if nt.NtQuerySystemInformation(5, buf, w.ULONG(size), ctypes.byref(ret)) & 0xffffffff != 0xC0000004:
+            break
+        size = ret.value + 65536
+    out, at = {}, 0
+    while True:
+        step = struct.unpack_from("<I", buf, at)[0]
+        out[struct.unpack_from("<Q", buf, at + 0x50)[0]] = (struct.unpack_from("<I", buf, at + 0x64)[0], struct.unpack_from("<q", buf, at + 0x20)[0])
+        if step == 0:
+            return out
+        at += step
+
+
+# Who made a connection, and when. A process id is given to a new process after the old one has ended,
+# so knet holds the time the socket was made against the time the process started.
+for family, host, via in ((socket.AF_INET, "127.0.0.1", "v4"), (socket.AF_INET6, "::1", "v6")):
+    srv = socket.socket(family)
+    srv.bind((host, 0))
+    srv.listen()
+    before = filetime()
+    c = socket.socket(family)
+    c.connect((host, srv.getsockname()[1]))
+    after = filetime()
+    a, _ = srv.accept()
+    near, far = c.getsockname()[:2], srv.getsockname()[:2]
+    got = run("owner", long(near[0]), str(near[1]), long(far[0]), str(far[1])).split()
+    check("who made a connection, and when " + via, len(got) == 2 and got[0] == str(os.getpid()) and before - 20_000_000 <= int(got[1]) <= after + 20_000_000,
+          "%s, made %.1f s after the socket" % (got[:1], (int(got[1]) - before) / 1e7 if len(got) == 2 else 0))
+    got = run("owner", long(near[0]), str(near[1]), long(far[0]), str((far[1] % 60000) + 1)).split()
+    check("no such connection: nobody, and no time " + via, got == ["0", "0"], " ".join(got))
+    other = "127.0.0.9" if family == socket.AF_INET else "::2"
+    got = [run("owner", long(other), str(near[1]), long(far[0]), str(far[1])), run("owner", long(near[0]), str(near[1]), long(other), str(far[1]))]
+    check("the right port numbers at another address are not this connection " + via, got == ["0 0", "0 0"], " | ".join(got))
+    got = run("owner", "-", str(near[1]), "-", str(far[1])).split()
+    check("without addresses the port numbers alone are taken " + via, got[:1] == [str(os.getpid())], " ".join(got))
+    for s in (a, c, srv):
+        s.close()
+
+# Two connections with the same two port numbers: another program takes the listener's own port number
+# as its own, from another loopback address. Then the listener's end and the caller's end have the same
+# pair of numbers, and only the addresses tell whose is whose.
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen()
+srv.settimeout(30)
+port = srv.getsockname()[1]
+caller = subprocess.Popen([sys.executable, "-c", "import os, socket, sys, time\ns = socket.socket()\ns.bind(('127.0.0.2', %d))\ns.connect(('127.0.0.1', %d))\nprint(os.getpid(), flush=True)\ntime.sleep(60)" % (port, port)],
+                          stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, creationflags=hidden)
+a, peer = srv.accept()
+theirs = caller.stdout.readline().split()[0].decode()
+got = [run("owner", long("127.0.0.2"), str(port), long("127.0.0.1"), str(port)).split()[0], run("owner", long("127.0.0.1"), str(port), long("127.0.0.2"), str(port)).split()[0]]
+check("a caller with the listener's own port number, from another address: each end is its own program's",
+      peer == ("127.0.0.2", port) and got == [theirs, str(os.getpid())] and theirs != str(os.getpid()), "caller %s, listener %s: %s" % (theirs, os.getpid(), got))
+caller.kill()
+caller.wait()
+a.close()
+srv.close()
+
+# A program that connects to an IPv4 address with a socket for both kinds of address (many runtimes do):
+# the listener sees a plain IPv4 caller, and it is found as such.
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen()
+c = socket.socket(socket.AF_INET6)
+c.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+c.connect(("::ffff:127.0.0.1", srv.getsockname()[1]))
+a, peer = srv.accept()
+got = run("owner", long(peer[0]), str(peer[1]), long("127.0.0.1"), str(srv.getsockname()[1])).split()
+check("a caller with a socket for both kinds of address is found", got[:1] == [str(os.getpid())], "the listener sees %s: %s" % (peer, " ".join(got)))
+for s in (a, c, srv):
+    s.close()
+
 mine, services = session_of(os.getpid()), process_named("services.exe")
+listed = all_processes()
+
+# A process that made a socket, gave it to another and ended: Windows names it as the owner for as long
+# as the connection lives, and still tells its session and start. knet's proxy relies on that.
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen()
+srv.settimeout(30)
+told = os.path.join(here, "heir.txt")
+begun = filetime()
+subprocess.run([sys.executable, os.path.join(root, "test", "proxy", "heir.py"), "maker", str(srv.getsockname()[1]), "127.0.0.1:9", told], timeout=30, creationflags=hidden)
+a, peer = srv.accept()
+got = run("owner", long(peer[0]), str(peer[1]), long("127.0.0.1"), str(srv.getsockname()[1])).split()
+maker = got[0] if len(got) == 2 else "0"
+facts = run("facts", maker)
+session, _, start = facts.partition(":")
+check("a socket whose maker has ended: the maker is still named, with its session and start",
+      int(maker) > 0 and int(maker) not in listed and session == str(mine) and begun - 20_000_000 <= int(start or 0) <= int(got[1]),
+      "process %s (ended: %s), %s, socket made %.1f s after its start" % (maker, int(maker) not in all_processes(), facts, (int(got[1]) - int(start or 0)) / 1e7))
+a.close()
+srv.close()
+end = time.time() + 20
+while time.time() < end and run("facts", maker) != "-2:0":
+    time.sleep(0.5)
+check("and is gone once the connection is", run("facts", maker) == "-2:0", run("facts", maker))
+if os.path.exists(told):
+    os.remove(told)
+asked = ["facts", str(os.getpid()), "4", str(services), "999999999"]
+want = ["%d:%d" % (mine, my_start()), "0:%d" % listed[4][1], "0:%d" % listed[services][1], "-2:0"]
+check("session and start of a process: this one, Windows itself, a service, none", run(*asked).split() == want and listed[4][1] > 0 and listed[services][1] > 0, run(*asked))
+told = os.path.join(here, "facts.txt")
+if os.path.exists(told):
+    os.remove(told)
+if as_ordinary_user('cmd.exe /c ""%s" %s > "%s""' % (exe, " ".join(asked), told)):
+    with open(told) as f:
+        got = f.read().split()
+    os.remove(told)
+    check("the same with an ordinary user's rights: the start of Windows' own processes is known too", got == want, " ".join(got))
+else:
+    check("the same with an ordinary user's rights", False, "Windows could not start a program that way")
 asked = ["session", str(os.getpid()), "4", str(services), "999999999"]
 want = [str(mine), str(mine), "0", "0", "-2"]
 check("a process's session: this one, its own kind, Windows itself, a service, none", run(*asked).split() == want and mine is not None and services != 0, run(*asked))

@@ -260,6 +260,16 @@ try:
     check(d(f'peeris {ports} {mine.upper()}') == 'true', 'whatever the case of the letters')
     check(d(f'peeris {ports} {os.path.join(here, "linktest.exe")}') == 'false', 'another program: refused')
     check(d(f'peeris 1 2 {mine}') == 'false', 'no such connection: refused')
+    # the same two port numbers at another address of the PC are another connection
+    l2 = socket.socket()
+    l2.bind(('127.0.0.2', 0))
+    l2.listen(1)
+    c2 = socket.socket()
+    c2.bind(('127.0.0.3', 0))
+    c2.connect(l2.getsockname())
+    check(d(f'peeris {c2.getsockname()[1]} {l2.getsockname()[1]} {mine}') == 'false', 'the right port numbers at other addresses: refused')
+    for s in (c, l, c2, l2):
+        s.close()
 
     mode('long')
     d('ask')

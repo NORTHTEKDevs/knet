@@ -92,10 +92,18 @@ into knet's own.
 127.0.0.1, port 1080 unless changed. If another program holds the port when knet turns on, knet takes the
 next free one of the twenty after it, changes the setting and says so (`core_listen_near`). SOCKS5 (CONNECT
 only), HTTP CONNECT and plain `http://` requests, told apart by the first byte. It serves the programs of
-the sign-in (Windows session) knet runs in and Windows' services in session 0. A caller from another session
-gets SOCKS reply 2 or a 403 page, and the first one is noted in What happened (`proxy_ours`; the session
-comes from `win_pid_session`, which falls back to the list of processes when Windows does not let an
-ordinary user open the caller). Loopback destinations are refused. Private addresses follow the `lan`
+the sign-in (Windows session) knet runs in and Windows' services in session 0. Whose a connection is:
+Windows names the process that made its socket (`win_peer_owner`, with the time the socket was made), also
+after that process has ended and another uses the socket, and keeps the ended one and its id for as long
+as the connection lives. The connection is looked up by both addresses and both port numbers: the port
+numbers alone can be had a second time at another loopback address, even those of knet's own end. The session and start of that process come from `win_pid_facts`, which falls back
+to the list of processes when Windows does not let an ordinary user open it. Turned away with SOCKS reply 2
+or a 403 page (`proxy_why`, `proxy_ours`): a caller from another session; a connection for which Windows
+names no process, or none it tells about; any caller while knet does not know its own session; and one
+whose process started more than two seconds after the socket was made, since its id then belonged to
+another. A process that seems to start in the future means
+the clock was set back, and then the session alone decides. The first refusal of each kind is noted in
+What happened. Loopback destinations are refused. Private addresses follow the `lan`
 setting. A request in ordinary web form (`GET /`) gets 400, so a web page cannot use the port.
 
 ### The switch
@@ -339,7 +347,7 @@ did answer is still left alone for half a minute.
 - When a server fails: another one in the country, the same one again, then, with `auto_next` on, the
   fastest anywhere. A server that lets knet in and passes nothing on is left alone for 6 hours.
 - Requests to riseup.net, vpngate.net and for the tracker list (adguardteam.github.io) carry
-  `User-Agent: knet/1.0.1 (+https://github.com/NORTHTEKDevs/knet)`.
+  `User-Agent: knet/1.0.2 (+https://github.com/NORTHTEKDevs/knet)`.
 
 ## Files on disk
 
