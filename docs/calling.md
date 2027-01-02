@@ -93,6 +93,10 @@ Related pages: [architecture.md](architecture.md), [kryos-notes.md](kryos-notes.
   may do something: two port numbers can be had a second time at another address of the PC.
   `win_port_pid(port, peer)` goes by the numbers alone and only names the program of a flow. `win_now()` is
   the time in the same count.
+- `win_pid_service(pid)` says whether a process holds a running service of Windows (1, 0, or -1 when the
+  Service Control Manager cannot be asked); `win_pid_mine(pid)` whether Windows says it runs under our own
+  account (1 or 0; for Windows' own processes an ordinary user is told no account, so 0). Each reads a
+  whole list: ask for a connection, not for a packet.
 - Every Windows function `win.kry` looks up has a numbered slot of its own (`win_fn`, `win_k`, `win_a`,
   `win_user`). Take a free number for a new one; `test/win/run.py` fails when two share a slot.
 - JSON writer: `json_new`, then `json_obj`, `json_kstr` and so on, then `json_take` (which frees). Reader:

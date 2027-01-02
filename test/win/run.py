@@ -264,6 +264,52 @@ if as_ordinary_user('cmd.exe /c ""%s" %s > "%s""' % (exe, " ".join(asked), told)
 else:
     check("the same with an ordinary user's rights", False, "Windows could not start a program that way")
 
+# Processes outside any sign-in (session 0): which of them are Windows' services, and which run under our
+# own account. knet's proxy serves those two kinds there and no other, so that somebody signed in from
+# afar (over SSH) is not taken for a service.
+def service_processes():
+    """The ids of the processes that hold a running service, as the Service Control Manager lists them."""
+    class Status(ctypes.Structure):
+        _fields_ = [(n, w.DWORD) for n in ("type", "state", "controls", "exit", "specific", "checkpoint", "hint", "pid", "flags")]
+
+    class Row(ctypes.Structure):
+        _fields_ = [("name", w.LPWSTR), ("display", w.LPWSTR), ("status", Status)]
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    adv.OpenSCManagerW.restype = w.HANDLE
+    scm = adv.OpenSCManagerW(None, None, 5)
+    buf, need, n, resume, found = ctypes.create_string_buffer(262144), w.DWORD(), w.DWORD(), w.DWORD(0), set()
+    while True:
+        ok = adv.EnumServicesStatusExW(w.HANDLE(scm), 0, 0x30, 1, buf, len(buf), ctypes.byref(need), ctypes.byref(n), ctypes.byref(resume), None)
+        more = ctypes.get_last_error() == 234
+        rows = ctypes.cast(buf, ctypes.POINTER(Row))
+        found.update(rows[i].status.pid for i in range(n.value))
+        if ok or not more:
+            break
+    adv.CloseServiceHandle(w.HANDLE(scm))
+    return found - {0}
+
+
+holders = service_processes()
+system_service = next((p for p in sorted(holders) if session_of(p) in (0, None) and p in listed and listed[p][0] == 0), 0)
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.DEVNULL, creationflags=hidden)
+asked = ["known", str(os.getpid()), str(child.pid), str(system_service), "4", str(services), "999999999"]
+want = ["1:0", "1:0", "0:1", "0:0", "0:0", "0:0"]
+got = run(*asked).split()
+check("whose a process is and whether it is a service: this one, its child, a service of Windows, Windows itself, the keeper of services, none",
+      got == want and len(holders) > 20 and system_service != 0 and services not in holders, "%s (a service: process %d; %d processes hold services)" % (" ".join(got), system_service, len(holders)))
+told = os.path.join(here, "known.txt")
+if os.path.exists(told):
+    os.remove(told)
+if as_ordinary_user('cmd.exe /c ""%s" %s > "%s""' % (exe, " ".join(asked), told)):
+    with open(told) as f:
+        got = f.read().split()
+    os.remove(told)
+    check("the same with an ordinary user's rights, also about a program of ours that has an administrator's", got == want, " ".join(got))
+else:
+    check("the same with an ordinary user's rights", False, "Windows could not start a program that way")
+child.kill()
+child.wait()
+
 tmp = os.path.join(here, "tmp")
 shutil.rmtree(tmp, ignore_errors=True)
 os.makedirs(tmp)

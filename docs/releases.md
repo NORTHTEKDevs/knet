@@ -104,7 +104,7 @@ answering. With the test corrected the check passed.
 Each release has a second file that ends in `.sha256`. In PowerShell:
 
 ```
-Get-FileHash knet-1.0.2-windows-x64.zip
+Get-FileHash knet-1.0.3-windows-x64.zip
 ```
 
 shows the SHA-256 of your download; it should be the one in that file and in

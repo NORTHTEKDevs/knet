@@ -35,6 +35,8 @@ let PROXY_G_SESSION = 286
 let PROXY_G_TOLD = 287
 // how many connections were turned away because Windows names no running program for them
 let PROXY_G_NOBODY = 288
+// how many were turned away as strangers outside any sign-in (somebody signed in over SSH, say)
+let PROXY_G_AFAR = 289
 
 let PROXY_MAX = 1024
 let PROXY_HEAD = 16384
@@ -157,9 +159,18 @@ fn proxy_pid(c: i64) -> (i64, i64) { return win_peer_owner(c) }
 // 0 when Windows names no running program for the connection. started: when that program started.
 // made: when the socket was made. now: the time. All three as Windows counts, 0: not known.
 //
-// Served: programs of the same sign-in, and Windows' own services (session 0), which fetch things
-// for the user.
+// known, for a caller outside any sign-in (theirs 0): 1 when it is a service of Windows, or Windows
+// shows it to run under knet's own account (win_pid_service, win_pid_mine); 0 when neither.
+//
+// Served: programs of the same sign-in. And outside any sign-in: Windows' own services, which
+// fetch things for the user, and programs Windows shows to be the user's own.
 // 1: a program of somebody else who is signed in to this PC at the same time.
+// 3: a stranger outside any sign-in: that is where the programs of people run who are signed in
+//    from afar, over SSH or the like, and those are no services. Windows does not show an
+//    ordinary program whose they are when they have an administrator's rights, not even when they
+//    are the user's own: those are strangers too. (Tried in the test Windows.)
+//    A knet that itself runs outside any sign-in (started over SSH, say) asks the same of its callers
+//    there: being in the same place does not make them its own.
 // 2: nobody's: Windows names no process for the connection, or none that it can tell us about.
 //    Windows names the process that MADE a socket as its owner, also after that process has ended
 //    and another uses the socket, and keeps the ended one and its id for as long as the connection
@@ -169,20 +180,22 @@ fn proxy_pid(c: i64) -> (i64, i64) { return win_peer_owner(c) }
 // A program that seems to have started in the future tells that the PC's clock was set back after
 // it started. Then the times say nothing, and the sign-in alone decides.
 // A knet that does not know its own sign-in (mine below 0) cannot tell anybody's: nobody's too.
-fn proxy_why(mine: i64, theirs: i64, started: i64, made: i64, now: i64) -> i64 {
+fn proxy_why(mine: i64, theirs: i64, started: i64, made: i64, now: i64, known: i64) -> i64 {
     if mine < 0 or theirs < 0 { return 2 }
     if theirs != mine and theirs != 0 { return 1 }
+    if theirs == 0 and known == 0 { return 3 }
     if started != 0 and made != 0 and started > made + 20000000 and started <= now + 20000000 { return 2 }
     return 0
 }
 
-fn proxy_may(mine: i64, theirs: i64, started: i64, made: i64, now: i64) -> bool {
-    return proxy_why(mine, theirs, started, made, now) == 0
+fn proxy_may(mine: i64, theirs: i64, started: i64, made: i64, now: i64, known: i64) -> bool {
+    return proxy_why(mine, theirs, started, made, now, known) == 0
 }
 
 // The sentence a caller gets who is not served.
 fn proxy_refusal(why: i64) -> str {
     if why == 1 { return "knet serves only the programs of the Windows sign-in it runs in." }
+    if why == 3 { return "knet serves only the programs of the Windows sign-in it runs in, and Windows' services. This one runs outside any sign-in at the screen, as the programs of somebody signed in over SSH do." }
     return "knet serves only the programs of the Windows sign-in it runs in, and Windows does not say which program this connection belongs to."
 }
 
@@ -202,9 +215,13 @@ fn proxy_ours(pid: i64, made: i64) -> i64 {
         mine = win_session()
         g_set(PROXY_G_SESSION, mine)
     }
-    let why = proxy_why(mine, theirs, started, made, win_now())
+    // outside any sign-in: a service of Windows, or one of the user's own? Asked only there.
+    let mut known = 1
+    if theirs == 0 { known = if win_pid_mine(pid) == 1 or win_pid_service(pid) == 1 { 1 } else { 0 } }
+    let why = proxy_why(mine, theirs, started, made, win_now(), known)
     if why == 1 and g_add(PROXY_G_TOLD, 1) == 1 { event_add(3, "A program of another Windows sign-in on this PC asked knet to carry its traffic. knet serves only its own sign-in, and turned it away.") }
     if why == 2 and g_add(PROXY_G_NOBODY, 1) == 1 { event_add(3, "knet turned a connection away: Windows could not say which running program it belongs to. knet carries only the programs of its own Windows sign-in.") }
+    if why == 3 and g_add(PROXY_G_AFAR, 1) == 1 { event_add(3, "knet turned away a program that runs outside any sign-in at the screen and is no Windows service, such as one of somebody signed in over SSH.") }
     return why
 }
 

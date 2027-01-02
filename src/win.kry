@@ -635,6 +635,85 @@ fn win_listed_session(pid: i64) -> i64 {
     return found
 }
 
+// 1 when Windows says that this process runs under the same account as we do. 0 when it does not
+// say so: it is another account's, one of Windows' own (whose account an ordinary user is not
+// told), or there is no such process.
+@capabilities(ffi)
+fn win_pid_mine(pid: i64) -> i64 {
+    if pid <= 0 { return 0 }
+    let own = win_own_pid()
+    if pid == own { return 1 }
+    let out = mem_new(16)
+    write_i64(out, 0)
+    write_i64(out + 8, 0)
+    let mut mine = 0
+    // A row is 24 bytes: session, process id, name, owner (0 when we are not told).
+    if win_u32(call5(win_fn(31, "wtsapi32.dll", "WTSEnumerateProcessesW"), 0, 0, 1, out, out + 8)) != 0 {
+        let rows = read_i64(out)
+        let count = win_u32(read_i32(out + 8))
+        let mut ours = 0
+        let mut theirs = 0
+        let mut i = 0
+        while i < count {
+            let id = win_u32(read_i32(rows + i * 24 + 4))
+            if id == own { ours = read_i64(rows + i * 24 + 16) }
+            if id == pid { theirs = read_i64(rows + i * 24 + 16) }
+            i = i + 1
+        }
+        if ours != 0 and theirs != 0 and win_u32(call2(win_a(166, "EqualSid"), ours, theirs)) != 0 { mine = 1 }
+        call1(win_fn(32, "wtsapi32.dll", "WTSFreeMemory"), rows)
+    }
+    free_bytes(out, 16)
+    return mine
+}
+
+// 1 when this process holds a running service of Windows, as the Service Control Manager lists
+// them (an ordinary user may ask it). 0 when it does not. -1 when the manager cannot be asked.
+@capabilities(ffi)
+fn win_pid_service(pid: i64) -> i64 {
+    if pid <= 0 { return 0 }
+    // 5: connect, and list the services
+    let scm = win_calln(win_a(167, "OpenSCManagerW"), [0, 0, 5])
+    if scm == 0 { return -1 }
+    // Windows gives at most 256 KB at a time and says where to go on
+    let room = 262144
+    let buf = mem_new(room)
+    // bytes still needed, rows given, where to go on
+    let v = mem_new(24)
+    write_i64(v, 0)
+    write_i64(v + 8, 0)
+    write_i64(v + 16, 0)
+    let mut found = 0
+    let mut rounds = 0
+    while rounds < 64 {
+        rounds = rounds + 1
+        write_i32(v + 8, 0)
+        // 0: with the process ids. 48: services, not drivers. 1: the ones that run.
+        let ok = win_u32(win_calln(win_a(168, "EnumServicesStatusExW"), [scm, 0, 48, 1, buf, room, v, v + 8, v + 16, 0])) != 0
+        let count = win_u32(read_i32(v + 8))
+        // A row is 56 bytes: two names, then the state, with the process id at 44.
+        let mut i = 0
+        while i < count and (i + 1) * 56 <= room {
+            if win_u32(read_i32(buf + i * 56 + 44)) == pid {
+                found = 1
+                break
+            }
+            i = i + 1
+        }
+        if found == 1 or ok { break }
+        // not all of them fitted: Windows gave some and a place to go on. Anything else is a failure.
+        if count == 0 or win_u32(read_i32(v + 16)) == 0 {
+            found = -1
+            break
+        }
+    }
+    if rounds >= 64 and found == 0 { found = -1 }
+    call1(win_a(169, "CloseServiceHandle"), scm)
+    free_bytes(v, 24)
+    free_bytes(buf, room)
+    return found
+}
+
 // The session a process runs in and when it started, as Windows counts time. Windows' services
 // are in session 0. (-2, 0): there is no such process for us: it has ended, or it is not in
 // Windows' list. (-1, 0): Windows could not be asked at all. The start is 0 when only the

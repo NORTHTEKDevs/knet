@@ -284,7 +284,7 @@ const state = () => {
   if (S.breakEnd && Date.now() >= S.breakEnd) connect({});
   const d = S.down.at(-1) || 0, u = S.up.at(-1) || 0, sv = server(), fr = freeNow(), land = fr ? freeLand() : null, on = S.status === 'on', chosen = S.settings.country;
   return {
-    version: '1.0.2', wanted: S.wanted, retrying: S.retrying, changes: S.changes, local: S.mode === 'everything' && practice(),
+    version: '1.0.3', wanted: S.wanted, retrying: S.retrying, changes: S.changes, local: S.mode === 'everything' && practice(),
     trial: S.trialEnd ? { left: Math.max(1, Math.ceil((S.trialEnd - Date.now()) / 1000)) } : null, now: now(), status: S.status, why: S.why, mode: S.mode, since: S.since ? now() - S.since : 0,
     service: S.service, network: S.network, pause: S.breakEnd ? { left: Math.ceil((S.breakEnd - Date.now()) / 1000) } : null,
     server: { id: sv.id, name: !fr ? sv.name : on ? land[1] : chosen ? landAt(chosen)?.[1] || chosen : 'Fastest free server', kind: sv.kind, flags: sv.flags,

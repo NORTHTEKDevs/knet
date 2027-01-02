@@ -12,33 +12,44 @@ k = Knet().setup(sp, lan=0)
 site = Site('127.77.0.10')
 k.cmd('exit', 'site', 10, '::ffff:127.77.0.0', 112)
 
-# The rule. mine: knet's sign-in. theirs: the caller's; -1 Windows could not be asked, -2 the program
-# is gone or not in Windows' list. started: when the program with that id started; made: when the
-# socket was made; now: the time (all as Windows counts, 10,000,000 a second; 0 not known).
-# The answer: 0 served, 1 turned away as somebody else's, 2 turned away as nobody's.
+# The rule. mine: knet's sign-in. theirs: the caller's; 0 outside any sign-in, where Windows' services
+# run and the programs of people signed in from afar (SSH); -1 Windows could not be asked, -2 the
+# program is gone or not in Windows' list. started: when the program with that id started; made: when
+# the socket was made; now: the time (all as Windows counts, 10,000,000 a second; 0 not known).
+# known, for a caller outside any sign-in: 1 it is a service of Windows or runs under knet's own
+# account, 0 neither.
+# The answer: 0 served, 1 turned away as somebody else's, 2 as nobody's, 3 as a stranger outside any
+# sign-in.
 S = 10_000_000
-for mine, theirs, started, made, now, why, what in (
-        (1, 1, 100 * S, 200 * S, 201 * S, 0, 'a program of the same sign-in'),
-        (1, 0, 100 * S, 200 * S, 201 * S, 0, "one of Windows' services"),
-        (1, 2, 100 * S, 200 * S, 201 * S, 1, 'a program of another sign-in'),
-        (3, 1, 100 * S, 200 * S, 201 * S, 1, 'a program of the first sign-in, seen from the third'),
-        (1, -1, 0, 0, 201 * S, 2, 'a caller about whom Windows could not be asked'),
-        (1, -2, 0, 0, 201 * S, 2, 'a program that is gone or not in the list'),
-        (0, 0, 100 * S, 200 * S, 201 * S, 0, 'a service, when knet itself runs among them'),
-        (-1, 2, 100 * S, 200 * S, 201 * S, 2, 'anybody, when knet does not know its own sign-in'),
-        (-1, 0, 100 * S, 200 * S, 201 * S, 2, 'a service too, then'),
-        (1, 1, 300 * S, 200 * S, 400 * S, 2, 'a program that started after the socket was made (its id belonged to another before)'),
-        (1, 0, 300 * S, 200 * S, 400 * S, 2, 'a service that started after the socket was made'),
-        (1, 2, 300 * S, 200 * S, 400 * S, 1, 'a program of another sign-in that started after the socket was made'),
-        (1, 1, 201 * S, 200 * S, 400 * S, 0, 'a program that seems a second younger than its socket'),
-        (1, 1, 203 * S, 200 * S, 400 * S, 2, 'a program three seconds younger than its socket'),
-        (1, 1, 300 * S, 200 * S, 200 * S, 0, 'a program that starts in the future (the clock was set back: the times say nothing)'),
-        (1, 2, 300 * S, 200 * S, 200 * S, 1, 'a program of another sign-in that starts in the future'),
-        (1, 1, 300 * S, 200 * S, 299 * S, 2, 'a program that starts a second from now, after its socket'),
-        (1, 0, 0, 200 * S, 201 * S, 0, 'a service whose start Windows does not say'),
-        (1, 1, 100 * S, 0, 201 * S, 0, 'a program whose socket has no time')):
-    got = k.cmd('may', mine, theirs, started, made, now)
-    check(got == str(why), f'{what} is {("served", "turned away as somebody else", "turned away as nobody")[why]} [{got}]')
+SAYS = ('served', 'turned away as somebody else', 'turned away as nobody', 'turned away as a stranger outside any sign-in')
+for mine, theirs, started, made, now, known, why, what in (
+        (1, 1, 100 * S, 200 * S, 201 * S, 0, 0, 'a program of the same sign-in'),
+        (1, 0, 100 * S, 200 * S, 201 * S, 1, 0, "one of Windows' services, or a program of knet's own account outside any sign-in"),
+        (1, 0, 100 * S, 200 * S, 201 * S, 0, 3, 'a program outside any sign-in that is neither, as of somebody signed in over SSH'),
+        (2, 0, 100 * S, 200 * S, 201 * S, 0, 3, 'the same seen from the second sign-in'),
+        (1, 2, 100 * S, 200 * S, 201 * S, 1, 1, 'a program of another sign-in'),
+        (3, 1, 100 * S, 200 * S, 201 * S, 1, 1, 'a program of the first sign-in, seen from the third'),
+        (1, -1, 0, 0, 201 * S, 1, 2, 'a caller about whom Windows could not be asked'),
+        (1, -2, 0, 0, 201 * S, 1, 2, 'a program that is gone or not in the list'),
+        (0, 0, 100 * S, 200 * S, 201 * S, 0, 3, 'a stranger outside any sign-in, also when knet itself runs there'),
+        (0, 0, 100 * S, 200 * S, 201 * S, 1, 0, 'a service or a program of its own account, when knet itself runs outside any sign-in'),
+        (0, 1, 100 * S, 200 * S, 201 * S, 1, 1, 'a program of a sign-in at the screen, seen from a knet outside any'),
+        (-1, 2, 100 * S, 200 * S, 201 * S, 1, 2, 'anybody, when knet does not know its own sign-in'),
+        (-1, 0, 100 * S, 200 * S, 201 * S, 1, 2, 'a service too, then'),
+        (1, 1, 300 * S, 200 * S, 400 * S, 1, 2, 'a program that started after the socket was made (its id belonged to another before)'),
+        (1, 0, 300 * S, 200 * S, 400 * S, 1, 2, 'a service that started after the socket was made'),
+        (1, 0, 300 * S, 200 * S, 400 * S, 0, 3, 'a stranger outside any sign-in that started after the socket was made'),
+        (1, 2, 300 * S, 200 * S, 400 * S, 1, 1, 'a program of another sign-in that started after the socket was made'),
+        (1, 1, 201 * S, 200 * S, 400 * S, 1, 0, 'a program that seems a second younger than its socket'),
+        (1, 1, 203 * S, 200 * S, 400 * S, 1, 2, 'a program three seconds younger than its socket'),
+        (1, 1, 300 * S, 200 * S, 200 * S, 1, 0, 'a program that starts in the future (the clock was set back: the times say nothing)'),
+        (1, 2, 300 * S, 200 * S, 200 * S, 1, 1, 'a program of another sign-in that starts in the future'),
+        (1, 0, 300 * S, 200 * S, 200 * S, 0, 3, 'a stranger outside any sign-in that starts in the future'),
+        (1, 1, 300 * S, 200 * S, 299 * S, 1, 2, 'a program that starts a second from now, after its socket'),
+        (1, 0, 0, 200 * S, 201 * S, 1, 0, 'a service whose start Windows does not say'),
+        (1, 1, 100 * S, 0, 201 * S, 1, 0, 'a program whose socket has no time')):
+    got = k.cmd('may', mine, theirs, started, made, now, known)
+    check(got == str(why), f'{what} is {SAYS[why]} [{got}]')
 
 session = ctypes.c_ulong()
 ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session))
@@ -95,6 +106,8 @@ check(len(site.peers) == before, 'nothing of it reached the site')
 k.cmd('set', 286, mine)
 check('sign-in' in k.cmd('refusal', 1) and 'belongs' not in k.cmd('refusal', 1), 'the sentence for somebody else: ' + k.cmd('refusal', 1))
 check('sign-in' in k.cmd('refusal', 2) and 'belongs' in k.cmd('refusal', 2), 'the sentence for a connection that is nobody\'s: ' + k.cmd('refusal', 2))
+check('sign-in' in k.cmd('refusal', 3) and 'SSH' in k.cmd('refusal', 3) and 'belongs' not in k.cmd('refusal', 3), 'the sentence for a stranger outside any sign-in: ' + k.cmd('refusal', 3))
+check(len({k.cmd('refusal', n) for n in (1, 2, 3)}) == 3 and all(k.cmd('refusal', n).endswith('.') and len(k.cmd('refusal', n)) < 300 for n in (1, 2, 3)), 'three sentences, each its own')
 status, tunnelled, _, code, plain = through()
 check(status == 200 and tunnelled and code == 0 and plain == 200, 'and this test is served as before')
 

@@ -170,7 +170,10 @@ number yourself there. Programs you set up yourself need the new number.
 **A program gets "403" from knet, or "not allowed".** knet carries a connection only when Windows
 names the program that made it and that program runs in your sign-in, or is one of Windows'
 services. Everything else is turned away: the programs of somebody else who is signed in to the PC
-at the same time, and a connection for which Windows names no program. "What happened" says so the
+at the same time, at the screen or from afar over SSH, and a connection for which Windows names no
+program. That holds for you too when you sign in to your own PC from afar with an account that has
+administrator rights: Windows does not show knet whose programs those are. "Everything on this PC"
+carries them, as it carries the whole PC. "What happened" says so the
 first time.
 
 **The speed test says it was turned away.** The service behind the test (Cloudflare) refuses some

@@ -163,6 +163,18 @@ fn main() {
         println(line)
         exit(0)
     }
+    if mode == "known" {
+        // for each process id given: "mine:service", as win_pid_mine and win_pid_service say
+        let mut line = ""
+        let mut i = 2
+        while i < len(a) {
+            let pid = parse_int(a[i])
+            line = line + (if i > 2 { " " } else { "" }) + to_string(win_pid_mine(pid)) + ":" + to_string(win_pid_service(pid))
+            i = i + 1
+        }
+        println(line)
+        exit(0)
+    }
     if mode == "session" {
         // this process's session, then the session of each process id given
         let mut line = to_string(win_session())

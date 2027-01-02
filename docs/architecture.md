@@ -102,7 +102,11 @@ or a 403 page (`proxy_why`, `proxy_ours`): a caller from another session; a conn
 names no process, or none it tells about; any caller while knet does not know its own session; and one
 whose process started more than two seconds after the socket was made, since its id then belonged to
 another. A process that seems to start in the future means
-the clock was set back, and then the session alone decides. The first refusal of each kind is noted in
+the clock was set back, and then the session alone decides. Outside any sign-in (session 0) only two kinds are served: a process that
+holds a running service, as the Service Control Manager lists them (`win_pid_service`), and a process of
+knet's own account (`win_pid_mine`). The programs of people signed in from afar, over SSH or the like, run
+there too and are neither: refused as well (`proxy_why` 3). Windows shows an ordinary program no account
+for a process with administrator rights in another logon, so the user's own such sign-in is refused too. The first refusal of each kind is noted in
 What happened. Loopback destinations are refused. Private addresses follow the `lan`
 setting. A request in ordinary web form (`GET /`) gets 400, so a web page cannot use the port.
 
@@ -347,7 +351,7 @@ did answer is still left alone for half a minute.
 - When a server fails: another one in the country, the same one again, then, with `auto_next` on, the
   fastest anywhere. A server that lets knet in and passes nothing on is left alone for 6 hours.
 - Requests to riseup.net, vpngate.net and for the tracker list (adguardteam.github.io) carry
-  `User-Agent: knet/1.0.2 (+https://github.com/NORTHTEKDevs/knet)`.
+  `User-Agent: knet/1.0.3 (+https://github.com/NORTHTEKDevs/knet)`.
 
 ## Files on disk
 

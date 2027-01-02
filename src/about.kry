@@ -6,7 +6,7 @@
 use mem
 
 // package.sh compares this with kryos.toml.
-fn about_version() -> str { return "1.0.2" }
+fn about_version() -> str { return "1.0.3" }
 
 fn about_home() -> str { return "https://github.com/NORTHTEKDevs/knet" }
 

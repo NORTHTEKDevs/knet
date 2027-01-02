@@ -229,7 +229,7 @@ fn t_command(c: i64, w: [str]) -> str {
         g_set(parse_int(w[1]), parse_int(w[2]))
         return "ok"
     }
-    if cmd == "may" { return to_string(proxy_why(parse_int(w[1]), parse_int(w[2]), parse_int(w[3]), parse_int(w[4]), parse_int(w[5]))) }
+    if cmd == "may" { return to_string(proxy_why(parse_int(w[1]), parse_int(w[2]), parse_int(w[3]), parse_int(w[4]), parse_int(w[5]), parse_int(w[6]))) }
     if cmd == "refusal" { return proxy_refusal(parse_int(w[1])) }
     if cmd == "said" {
         // how many events say this word, and the last one

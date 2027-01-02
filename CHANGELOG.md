@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.3
+
+- Somebody who is signed in to the PC from afar, over SSH or the like, can no longer use the local
+  proxy. Their programs run outside any sign-in at the screen. Windows' own services run there
+  too, and until now knet could not tell the two apart and served both. It now asks Windows which
+  of those programs are its services, and serves only them. "What happened" says so the first time
+  somebody is turned away. This holds for you too when you sign in to your own PC from afar with
+  an account that has administrator rights: Windows does not show knet whose programs those are.
+  "Everything on this PC" carries them, as it carries the whole PC.
+
 ## 1.0.2
 
 Two rounds of reading what 1.0.1 added found the weak spots below. This release closes them. The

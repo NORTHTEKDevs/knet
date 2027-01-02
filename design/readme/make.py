@@ -82,13 +82,13 @@ def checked(phone):
         .tick svg { width: 32px; height: 32px; margin-top: 4px; } .row p { font-size: 26px; line-height: 1.3; } .row b { grid-column: 2; font-size: 62px; line-height: 1.1; margin-top: 8px; }
         .foot { font-size: 17px; margin-top: 16px; line-height: 1.6; } .ticket { padding: 40px 34px 32px; }"""
         body = """<div class="head mono">CHECKED, NOT CLAIMED</div><div class=rule></div>%s<div class=rule style="margin-top:0"></div>
-        <p class="foot mono mute">knet 1.0.2<br>the tests are in the repository: python -u test/one.py --all</p>""" % rows
+        <p class="foot mono mute">knet 1.0.3<br>the tests are in the repository: python -u test/one.py --all</p>""" % rows
         return page(640, body, more)
     more = """.head { display: flex; justify-content: space-between; font-size: 21px; } .head b { font-weight: 700; letter-spacing: .04em; } .rule { margin-top: 20px; }
     .row { display: grid; grid-template-columns: 44px 1fr auto; column-gap: 24px; align-items: center; padding: 26px 0; border-bottom: 2px dotted #c3baa9; } .row:last-of-type { border-bottom: 0; }
     .tick svg { width: 40px; height: 40px; } .row p { font-size: 30px; line-height: 1.3; max-width: 640px; } .row b { font-size: 76px; line-height: 1; white-space: nowrap; }
     .foot { display: flex; justify-content: space-between; font-size: 20px; margin-top: 18px; }"""
-    body = """<div class="head mono"><b>CHECKED, NOT CLAIMED</b><span class=mute>knet 1.0.2</span></div><div class=rule></div>%s<div class=rule style="margin-top:0"></div>
+    body = """<div class="head mono"><b>CHECKED, NOT CLAIMED</b><span class=mute>knet 1.0.3</span></div><div class=rule></div>%s<div class=rule style="margin-top:0"></div>
     <div class="foot mono mute"><span>the tests are in the repository: python -u test/one.py --all</span></div>""" % rows
     return page(1200, body, more)
 

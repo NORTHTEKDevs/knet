@@ -335,8 +335,61 @@ def stage_browsers(g):
     check(g.away(ip) and land == st["server"]["country"], "through knet a site sees %s and not us" % land, land)
     check(g.seen()[0] in g.homes, "a program that knet does not carry still goes the normal way")
     check(network(g)["routes"] == g.before["routes"], "no route of Windows changed")
+    afar(g, port)
     g.api("POST", "disconnect")
     check(g.until("off", 20), "off")
+
+
+def afar(g, port):
+    """People signed in from afar, over SSH: their programs run outside any sign-in at the screen, where
+    Windows' services run. knet's proxy turns them away: they are no services, and Windows does not show
+    an ordinary program whose they are."""
+    ask = 'curl.exe -s --max-time 40 -o NUL -w "%%{http_connect} %%{http_code}" -x http://127.0.0.1:%d https://www.cloudflare.com/cdn-cgi/trace' % port
+    where = 'powershell -NoProfile -Command "(Get-Process -Id $PID).SessionId; [Environment]::UserName"'
+    texts = lambda: [e.get("text", "") for e in (g.api("GET", "events?after=0")[1] or []) if isinstance(e, dict)]
+    check(not any("SSH" in x for x in texts()), "nobody was turned away so far", texts()[-3:])
+
+    # somebody else: an account of their own, made for this and taken away again
+    # 14 letters: for a longer one "net user" stops and asks
+    word = "Kn3t-" + os.urandom(4).hex() + "!"
+    made = " ".join(g.sys("net.exe user afar '%s' /add 2>&1 | Out-String; net.exe localgroup 'OpenSSH Users' afar /add 2>&1 | Out-Null; "
+                          "[bool](net.exe user afar 2>$null | Select-String 'Account active\\s+Yes')" % word, 120).split())
+    pass_file = os.path.join(PICTURES, "afar-word.cmd")
+    with open(pass_file, "w") as f:
+        f.write("@echo %s\n" % word)
+    try:
+        def other(command, limit=300):
+            env = dict(os.environ, SSH_ASKPASS=pass_file, SSH_ASKPASS_REQUIRE="force", DISPLAY="none")
+            args = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + os.path.join(winvm.HOME, "known"), "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=20",
+                    "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1", "-p", str(g.m.state["ssh"]), "afar@127.0.0.1", command]
+            return subprocess.run(args, capture_output=True, text=True, timeout=limit, env=env, stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        r = other(where)
+        if check(made.endswith("True") and r.stdout.split() == ["0", "afar"], "somebody else signs in over SSH: their program runs outside any sign-in at the screen, under their own account",
+                 (made + " " + r.stdout + r.stderr).strip()[-300:]):
+            r = other(ask)
+            check(r.stdout.split()[:1] == ["403"], "it asks knet's proxy: turned away", (r.stdout + r.stderr).strip()[-300:])
+            said = [x for x in texts() if "SSH" in x]
+            check(len(said) == 1 and "turned away" in said[0] and said[0].endswith("."), "What happened says so", said or texts()[-3:])
+            r = other(ask.replace("-x http://127.0.0.1:%d" % port, "--socks5-hostname 127.0.0.1:%d" % port).replace("%{http_connect} %{http_code}", "%{exitcode}"))
+            check(r.stdout.split()[:1] == ["97"], "and by the other way in (SOCKS) just the same", (r.stdout + r.stderr).strip()[-300:])
+    finally:
+        os.remove(pass_file)
+        g.sys("net.exe user afar /delete 2>&1 | Out-Null; 'ok'", 120)
+    # The owner of knet, signed in the same way. Their account has administrator rights, and Windows does
+    # not show a program without them whose such a program is: turned away as well.
+    r = g.m.ssh(where, 180)
+    check(r.stdout.split() == ["0", "owner"], "the owner of knet signs in over SSH: outside any sign-in at the screen too", (r.stdout + r.stderr).strip())
+    r = g.m.ssh(ask, 180)
+    check(r.stdout.split()[:1] == ["403"], "and is turned away like anybody from afar", (r.stdout + r.stderr).strip())
+    check(len([x for x in texts() if "SSH" in x]) == 1, "What happened has said it once, however many came")
+    check(g.seen("-x", "http://127.0.0.1:%d" % port)[0] not in [""] + g.homes, "while the owner at the screen is carried as before")
+    # A service of Windows runs outside any sign-in at the screen as well, and is carried as before: the
+    # background transfer service, which the owner asks to fetch a file through knet and nothing else.
+    got = " ".join(g.owner("Remove-Item C:\\t\\bits.txt -ErrorAction SilentlyContinue; try { Start-BitsTransfer -Source http://www.msftconnecttest.com/connecttest.txt -Destination C:\\t\\bits.txt "
+                           "-ProxyUsage Override -ProxyList 'http://127.0.0.1:%d' -ErrorAction Stop; Get-Content C:\\t\\bits.txt -Raw } catch { 'failed: ' + $_.Exception.Message }" % port, 300).split())
+    svc = g.sys("(Get-CimInstance Win32_Service -Filter \"Name='BITS'\").ProcessId", 120)
+    check(got == "Microsoft Connect Test", "a service of Windows, asked by the owner to fetch through knet: carried", "%s (the service runs in process %s)" % (got[:200], svc or "none"))
+    check(len([x for x in texts() if "SSH" in x]) == 1, "and nothing more was said")
 
 
 def stage_asked(g):

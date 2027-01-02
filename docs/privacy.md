@@ -46,7 +46,7 @@ On https sites, the server's operator sees which site you visit, not what you se
 | GitHub (api.github.com) | Once a day, for the newest release, only if you switched on "Look for new versions" (off at the start). When GitHub does not answer, again after an hour, then after two, four and so on, up to a day. While knet is on it goes through the tunnel | An address, and that it is knet |
 | The machine or site you type into a tool | Port check, name lookup, trace, ping | An address of yours or of the server |
 
-Requests to riseup.net, vpngate.net and for the tracker list say `knet/1.0.2` and the address of the project. The
+Requests to riseup.net, vpngate.net and for the tracker list say `knet/1.0.3` and the address of the project. The
 check of what sites see does not name knet.
 
 You can turn off "Check what sites see" in Settings.
