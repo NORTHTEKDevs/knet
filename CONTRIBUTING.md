@@ -1,7 +1,8 @@
 # Contributing
 
 Problems and ideas are welcome as issues. For a larger change, open an issue before you write it.
-Security holes are reported privately, see [SECURITY.md](SECURITY.md).
+Security holes are reported privately, see [SECURITY.md](SECURITY.md). How we treat each other here:
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 **Never post keys, pairing codes, VPN files, passwords or your own addresses**, in an issue, a pull
 request, a log or a test.

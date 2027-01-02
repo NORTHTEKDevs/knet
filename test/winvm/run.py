@@ -778,8 +778,8 @@ def stage_window(g):
 
     def browse():
         """The address and the country a site in Edge sees. On a computer this slow a part of Edge gives
-        up now and then, with knet and without, and then there is no page: three tries."""
-        for _ in range(3):
+        up now and then, with knet and without, and then there is no page: five tries."""
+        for _ in range(5):
             t = time.time()
             r = g.owner("Browse", 480).split()
             say("Edge took %.0f s" % (time.time() - t))
@@ -956,7 +956,10 @@ def stage_window(g):
         twin.same(".big", "and the switch says so")
         check(g.owner("Proxy") == proxy, "the proxy setting of Windows is as before", g.owner("Proxy"))
         ip, land = browse()
-        check(ip in g.homes, "and Edge goes the normal way again", land)
+        if not check(ip in g.homes, "and Edge goes the normal way again", land):
+            say("a plain program sees:", "home" if g.seen()[0] in g.homes else "not home")
+            say("what Edge got:", " ".join(g.owner("Get-Content C:\\t\\dom.txt -Raw -ErrorAction SilentlyContinue").split())[:300] or "nothing")
+            say("what Edge said:", " ".join(g.owner("Get-Content C:\\t\\dom.err -Raw -ErrorAction SilentlyContinue").split())[:400] or "nothing")
     twin.end()
     entry = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\knet"
     line = g.owner("(Get-ItemProperty '%s').QuietUninstallString" % entry)

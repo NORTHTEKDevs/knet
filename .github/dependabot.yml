@@ -1,0 +1,23 @@
+version: 2
+updates:
+  # Workflow actions are pinned to commits; this keeps the pins current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  # The Python packages the tests use. What is inside knet itself is not seen
+  # from here: its lock file is part of runtime/kryos-1.4.1.patch, and
+  # pack/advisories.py asks osv.dev about it before every release.
+  - package-ecosystem: pip
+    directory: /test
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: tests

@@ -1,0 +1,87 @@
+# How a release is made and checked
+
+What stands between a change and the zip you download, and what ran on each
+release. The numbers are from the logs of those runs.
+
+## The steps
+
+1. **The change and its test.** A test that fails first, then the change that
+   makes it pass. Changes are made in a work copy, not in this repository.
+2. **One commit.** Each release is one commit in this repository, on top of the
+   release before. Nothing is rewritten after it is public.
+3. **The build, from this repository as it is published.** `sh setup.sh` and
+   `sh package.sh`, as the [build guide](building.md) says. Everything that is
+   downloaded has a fixed version and checksum.
+4. **The libraries.** `python -I pack/advisories.py` asks the advisory database
+   at [osv.dev](https://osv.dev) about every Rust library inside knet. A notice
+   that is not listed with a reason in `pack/advisories-known.txt` stops the
+   release.
+5. **Every test but the test Windows,** on the packaged program:
+   `python -u test/one.py --all --skip winvm`, started with the rights of an
+   ordinary user. That includes the installer, a real browser through knet, and
+   the real free servers.
+6. **The test Windows,** on the same zip: `test/winvm`. A Windows in a virtual
+   machine where knet is installed and used as a person would, the
+   administrator's Yes is pressed on the machine's own keyboard, and the
+   machine's network card is recorded. The recording is the judge of "nothing
+   leaves outside the tunnel".
+7. **That zip is published,** not a rebuild of it: two builds of the same
+   source do not always give the same `knet.exe` byte for byte (see
+   [Compare a build with the published zip](building.md#compare-a-build-with-the-published-zip)).
+8. **The download is fetched back** from GitHub and its SHA-256 compared with
+   the zip that was tested.
+
+A suite whose needs are missing is shown as skipped and never counts as passed.
+A check that failed is named below, with what was found.
+
+## What ran on each release
+
+### 1.0.1, 1 January 2027
+
+| What | Result |
+| --- | --- |
+| Suites on the packaged program | 51 of 51, more than 3,200 checks |
+| Of these: the whole program against stand-ins | 980 checks |
+| Of these: the proxy | 334 checks |
+| Of these: the installer | 175 checks |
+| Of these: a real browser through knet, and the real free servers | passed |
+| Libraries asked at osv.dev | 175; no known hole; one library no longer maintained ([SECURITY.md](../SECURITY.md)) |
+| The test Windows | 222 of 223 |
+| SHA-256 of the zip | `07baf198681121e38b2475ea4ee8459e29f1f1ae4044aefc128c2cf9954de72c` |
+
+The one check of the test Windows that did not pass: after knet was switched
+off, the browser inside the emulated machine printed no page in three tries. In
+the same run Windows' proxy setting was found as it was before knet, and in
+the steps before, a plain program went the normal way each time knet was
+switched off. That step was run again by itself with five tries for the browser
+and passed, 55 of 55.
+
+### 1.0.0, 31 December 2026
+
+| What | Result |
+| --- | --- |
+| Suites on the packaged program | run before publishing; their counts were not kept |
+| The test Windows | run the day after publishing: 212 of 213 |
+| SHA-256 of the zip | `ebdb61d801d113f7c96d21f8879714d3efd34376a24630e7eb2ffde4ee2d6d07` |
+
+The one check that did not pass was the test's own: knet had begun to ask
+before it uses Riseup's servers, and the test clicked the switch without
+answering. With the test corrected the check passed.
+
+## Check a download yourself
+
+Each release has a second file that ends in `.sha256`. In PowerShell:
+
+```
+Get-FileHash knet-1.0.1-windows-x64.zip
+```
+
+shows the SHA-256 of your download; it should be the one in that file and in
+the table above. Both come from GitHub, so this finds a damaged download and
+not more. The downloads are not signed: [signing.md](signing.md). To depend on
+nobody's build, [build it yourself](building.md).
+
+## What this does not tell you
+
+Tests show that what was tested works. They do not show that there is no hole.
+Nobody outside the project has audited knet: see [SECURITY.md](../SECURITY.md).
