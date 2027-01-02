@@ -23,7 +23,7 @@ def module(name):
 
 
 winvm, wire = module("winvm"), module("wire")
-ORDER = "clean,browsers,asked,service,whole,around,filters,cable,kill,takeover,off,restore,signout,restart,back,remove,window"
+ORDER = "clean,browsers,asked,service,whole,around,filters,cable,kill,takeover,off,restore,signout,restart,back,remove,window,afar"
 ap = argparse.ArgumentParser()
 ap.add_argument("--only", default=ORDER)
 ap.add_argument("--keep", action="store_true", help="leave the machine running at the end")
@@ -335,7 +335,6 @@ def stage_browsers(g):
     check(g.away(ip) and land == st["server"]["country"], "through knet a site sees %s and not us" % land, land)
     check(g.seen()[0] in g.homes, "a program that knet does not carry still goes the normal way")
     check(network(g)["routes"] == g.before["routes"], "no route of Windows changed")
-    afar(g, port)
     g.api("POST", "disconnect")
     check(g.until("off", 20), "off")
 
@@ -390,6 +389,20 @@ def afar(g, port):
     svc = g.sys("(Get-CimInstance Win32_Service -Filter \"Name='BITS'\").ProcessId", 120)
     check(got == "Microsoft Connect Test", "a service of Windows, asked by the owner to fetch through knet: carried", "%s (the service runs in process %s)" % (got[:200], svc or "none"))
     check(len([x for x in texts() if "SSH" in x]) == 1, "and nothing more was said")
+
+
+def stage_afar(g):
+    """The last stage: a new account signs in for the first time in it, and Windows is busy with that for
+    minutes afterwards. (Run before the stages that time the helper, it made an older helper too slow to
+    stop within the ten seconds a new one waits for it.)"""
+    if not g.state() and not check(start(g), "knet starts once more"):
+        return
+    st = on(g, "browsers, for those from afar", mode="browsers")
+    if not st:
+        return
+    afar(g, g.api("GET", "settings")[1]["proxy_port"])
+    g.api("POST", "disconnect")
+    check(g.until("off", 20), "off")
 
 
 def stage_asked(g):

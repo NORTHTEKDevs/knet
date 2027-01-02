@@ -27,7 +27,15 @@ first, so that two people do not write the same thing.
 ## Safer
 
 - Try the rule that keeps other people's programs out of the local proxy with two people really
-  signed in to one PC. It was tested with a stand-in only (see [SECURITY.md](SECURITY.md)).
+  signed in at the screen of one PC. It was tested with a stand-in for that, and with a second
+  person signed in over SSH in a test Windows (see [SECURITY.md](SECURITY.md)).
+- Tell the user's own sign-in from afar from somebody else's when the account has administrator
+  rights. Windows does not show an ordinary program whose such programs are, so knet turns both
+  away; a part of knet that has those rights could ask.
+- Wait longer for an older helper to stop. With "Everything on this PC", a new helper gives an older
+  one ten seconds to end. On a PC that is slow or busy that can be too short: turning knet on again
+  then fails and says so, and the block the older helper held is gone with it. Seen once in the test
+  Windows while it was busy setting up a new account.
 - Signed releases.
 - A review of the code by people outside the project.
 - Start `ssh` and `scp` by their full paths when a server is set up from the window.

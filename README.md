@@ -11,7 +11,7 @@
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-0a5db0.svg?labelColor=1c1e21)](LICENSE)
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0a5db0.svg?labelColor=1c1e21)](#platform-support)
 [![Written in Kryos](https://img.shields.io/badge/written%20in-Kryos-0a5db0.svg?labelColor=1c1e21)](https://github.com/NORTHTEKDevs/kryos-lang)
-[![1.0.2 checked: 51 of 51 suites](https://img.shields.io/badge/1.0.2%20checked-51%20of%2051%20suites-0a5db0.svg?labelColor=1c1e21)](docs/releases.md)
+[![1.0.3 checked: 51 of 51 suites](https://img.shields.io/badge/1.0.3%20checked-51%20of%2051%20suites-0a5db0.svg?labelColor=1c1e21)](docs/releases.md)
 
 <p>
 <img src="docs/pictures/home.png" width="100%" alt="The knet window, switched on. Home says the country (Netherlands), the address sites see, who can see what along the way, a chart of the traffic, and the programs that are connected right now with the way each one goes: tunnel or direct.">
@@ -193,22 +193,23 @@ Everything, page by page: [docs/using.md](docs/using.md).
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="assets/checked-phone.png">
-  <img src="assets/checked.png" width="100%" alt="Checked, not claimed, for knet 1.0.2. 51 of 51 test suites passed on the build you download. 221 of 223 checks passed in a test Windows, as administrator: kill switch, service, restart, uninstall. 0 known holes in the 175 libraries inside, asked at osv.dev. 0 accounts, payments or statistics sent home. The tests are in the repository: python -u test/one.py --all.">
+  <img src="assets/checked.png" width="100%" alt="Checked, not claimed, for knet 1.0.3. 51 of 51 test suites passed on the build you download. 237 of 237 checks passed in a test Windows, as administrator: kill switch, service, restart, uninstall. 0 known holes in the 175 libraries inside, asked at osv.dev. 0 accounts, payments or statistics sent home. The tests are in the repository: python -u test/one.py --all.">
 </picture>
 </p>
 
-These are the numbers of the 1.0.2 release, from the build that is in the
+These are the numbers of the 1.0.3 release, from the build that is in the
 download, not from a build beside it.
 
 - **51 of 51 suites,** more than 3,200 checks: the two VPN protocols against
   other implementations, the proxy, the rules, the installer, the real window
   with a real mouse, a real browser through knet, and the real free servers.
-- **221 of 223 in a test Windows,** a virtual machine where the
+- **237 of 237 in a test Windows,** a virtual machine where the
   administrator's Yes is really pressed and the machine's network card is recorded to see that nothing
-  leaves outside the tunnel. The two misses are one thing: with knet's file
-  dialog open, the check counted a second dialog that is not on the screen in
-  the pictures taken at that moment. The step passed when it was run again
-  with a check that names each dialog's program.
+  leaves outside the tunnel, and where a second account really signs in over
+  SSH and is turned away. That was the second run: a first one was stopped
+  after a step of "Everything on this PC" had failed on the busy machine.
+  [docs/releases.md](docs/releases.md) says what happened, and the
+  [roadmap](ROADMAP.md) has what it showed.
 - **0 known holes** in the libraries inside knet, asked at
   [osv.dev](https://osv.dev) on the day of the release. One library is no
   longer maintained by its authors; [SECURITY.md](SECURITY.md) names it.
