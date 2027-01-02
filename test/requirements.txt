@@ -1,5 +1,5 @@
 # Python packages the tests use: pip install -r test/requirements.txt
 cryptography==51.0.1
-numpy==2.4.1
+numpy==2.6.0
 pillow==13.0.0
 playwright==1.57.0
